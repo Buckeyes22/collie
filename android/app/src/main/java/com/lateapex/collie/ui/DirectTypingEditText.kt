@@ -50,6 +50,12 @@ class DirectTypingEditText @JvmOverloads constructor(
                 return true
             }
 
+            override fun finishComposingText(): Boolean {
+                val result = super.finishComposingText()
+                if (directTypingEnabled) emitDirectKeys(emptyList())
+                return result
+            }
+
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (!directTypingEnabled) return super.deleteSurroundingText(beforeLength, afterLength)
                 val editable = this@DirectTypingEditText.text
@@ -81,23 +87,36 @@ class DirectTypingEditText @JvmOverloads constructor(
             override fun performEditorAction(editorAction: Int): Boolean {
                 if (!directTypingEnabled) return super.performEditorAction(editorAction)
                 if (editorAction !in TERMINAL_EDITOR_ACTIONS) return super.performEditorAction(editorAction)
-                onDirectKeys?.invoke(listOf("Enter"))
+                emitDirectKeys(listOf("Enter"))
                 return true
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 if (!directTypingEnabled) return super.sendKeyEvent(event)
                 val key = terminalKey(event) ?: return super.sendKeyEvent(event)
-                if (event.action == KeyEvent.ACTION_DOWN) onDirectKeys?.invoke(listOf(key))
+                if (event.action == KeyEvent.ACTION_DOWN) emitDirectKeys(listOf(key), flushComposition = key == "Enter")
                 return true
             }
         }
     }
 
+    /** An IME may finish its candidate or press Send without a separate commitText callback.
+     * Deliver that local candidate before Enter in one FIFO batch; clearing it prevents a later
+     * finish callback from duplicating the text. Other named keys keep ordinary composition local. */
+    private fun emitDirectKeys(keys: List<String>, flushComposition: Boolean = true) {
+        val pending = if (flushComposition) text?.toString().orEmpty() else ""
+        if (flushComposition) {
+            text?.let(BaseInputConnection::removeComposingSpans)
+            text?.clear()
+        }
+        val batch = textToKeys(pending) + keys
+        if (batch.isNotEmpty()) onDirectKeys?.invoke(batch)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (directTypingEnabled) {
             terminalKey(event)?.let { key ->
-                onDirectKeys?.invoke(listOf(key))
+                emitDirectKeys(listOf(key), flushComposition = key == "Enter")
                 return true
             }
         } else if (keyCode == KeyEvent.KEYCODE_ENTER && event.hasSendModifier() && onSendShortcut != null) {

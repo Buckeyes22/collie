@@ -5,6 +5,8 @@ Android app releases use `android-vX.Y.Z` tags. The inherited server/PWA history
 
 ## Unreleased
 
+- Keep a stable Claude Reply composer usable while output polling advances. Deliver completed Android keyboard composition before direct-mode Enter so its final text is not omitted.
+
 ## 1.6.1 - 2026-10-15
 
 - Support Android 16 / API 36 alongside Android 17, retaining the current target SDK and build toolchain. Verify native setup, settings, fonts, licenses and system-bar insets on both supported APIs.

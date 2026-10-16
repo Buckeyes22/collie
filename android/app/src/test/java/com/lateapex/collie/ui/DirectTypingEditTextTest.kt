@@ -62,11 +62,71 @@ class DirectTypingEditTextTest {
         input.setComposingText("hi", 1)
         input.deleteSurroundingTextInCodePoints(1, 0)
         assertTrue(emitted.isEmpty())
-        input.finishComposingText()
-        field.text?.clear()
+        // Abandoning a candidate is distinct from committing it by finishComposingText.
+        field.endDirectTyping()
+        field.beginDirectTyping()
         input.deleteSurroundingText(1, 0)
 
         assertEquals(listOf(listOf("Backspace")), emitted)
+    }
+
+    @Test
+    fun finishingImeCompositionDeliversItsTextExactlyOnceBeforeEnter() {
+        val field = DirectTypingEditText(ApplicationProvider.getApplicationContext())
+        val emitted = mutableListOf<List<String>>()
+        field.onDirectKeys = emitted::add
+        field.beginDirectTyping()
+        val input = field.onCreateInputConnection(EditorInfo())!!
+        input.setComposingText("hello", 1)
+        input.finishComposingText()
+        input.finishComposingText()
+        input.performEditorAction(EditorInfo.IME_ACTION_SEND)
+        assertEquals(listOf(listOf("h", "e", "l", "l", "o"), listOf("Enter")), emitted)
+        assertEquals("", field.text?.toString())
+    }
+
+    @Test
+    fun imeSendFlushesTheCurrentCandidateBeforeTheSubmitKey() {
+        val field = DirectTypingEditText(ApplicationProvider.getApplicationContext())
+        val emitted = mutableListOf<List<String>>()
+        field.onDirectKeys = emitted::add
+        field.beginDirectTyping()
+        val input = field.onCreateInputConnection(EditorInfo())!!
+        input.setComposingText("hello", 1)
+        input.performEditorAction(EditorInfo.IME_ACTION_SEND)
+        assertEquals(listOf(listOf("h", "e", "l", "l", "o", "Enter")), emitted)
+        assertEquals("", field.text?.toString())
+    }
+
+    @Test
+    fun imeAndHardwareEnterFlushAnUncommittedCandidateOnce() {
+        for (throughIme in listOf(true, false)) {
+            val field = DirectTypingEditText(ApplicationProvider.getApplicationContext())
+            val emitted = mutableListOf<List<String>>()
+            field.onDirectKeys = emitted::add
+            field.beginDirectTyping()
+            val input = field.onCreateInputConnection(EditorInfo())!!
+            input.setComposingText("hi", 1)
+            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                val event = KeyEvent(action, KeyEvent.KEYCODE_ENTER)
+                if (throughIme) input.sendKeyEvent(event) else field.dispatchKeyEvent(event)
+            }
+            input.finishComposingText()
+            assertEquals(listOf(listOf("h", "i", "Enter")), emitted)
+            assertEquals("", field.text?.toString())
+        }
+    }
+
+    @Test
+    fun normalReplyCompositionStaysInTheLocalDraft() {
+        val field = DirectTypingEditText(ApplicationProvider.getApplicationContext())
+        val emitted = mutableListOf<List<String>>()
+        field.onDirectKeys = emitted::add
+        val input = field.onCreateInputConnection(EditorInfo())!!
+        input.setComposingText("hello", 1)
+        input.finishComposingText()
+        assertEquals("hello", field.text?.toString())
+        assertTrue(emitted.isEmpty())
     }
 
     @Test

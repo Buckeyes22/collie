@@ -1600,6 +1600,54 @@ class PaneViewModelTest {
     }
 
     @Test
+    fun claudeOutputPollDuringComposerVerificationDoesNotRefuseAStableEmptyComposer() = runTest(dispatcher) {
+        val f = fixture(ApiResult.Success(ActionResponse(ok = true), 200), agent = "claude")
+        val rule = "─".repeat(40)
+        val empty = "$rule\n❯\n$rule\nstatus"
+        f.api.pane = f.api.pane.copy(text = "working output\n$empty")
+        f.viewModel.refresh(); advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        var holdNextRead = true
+        f.api.paneHook = {
+            if (holdNextRead) { holdNextRead = false; gate.await() }
+        }
+        f.viewModel.sendReply("hello")
+        runCurrent()
+        f.api.pane = f.api.pane.copy(text = "updated working output\n$empty", revision = 8)
+        f.viewModel.refresh(); runCurrent()
+        f.api.replyHook = { message, submit ->
+            f.api.pane = f.api.pane.copy(text = if (submit) empty else "$rule\n❯ $message\n$rule\nstatus")
+        }
+        gate.complete(Unit); advanceUntilIdle()
+        assertTrue("a stable Claude input must survive a concurrent output poll", f.api.replyCalls > 0)
+        assertTrue(f.viewModel.state.value.clearReplyDraft)
+        assertNull(f.viewModel.state.value.mutationError)
+    }
+
+    @Test
+    fun claudeModalOrAnotherDraftDuringComposerVerificationStillRefusesTheWrite() = runTest(dispatcher) {
+        val rule = "─".repeat(40)
+        for (replacement in listOf(
+            "❯ 1. Yes\n  2. No\nEnter to select · Esc to cancel",
+            "$rule\n❯ another operator draft\n$rule\nstatus",
+        )) {
+            val f = fixture(ApiResult.Success(ActionResponse(ok = true), 200), agent = "claude")
+            f.api.pane = f.api.pane.copy(text = "$rule\n❯\n$rule\nstatus")
+            f.viewModel.refresh(); advanceUntilIdle()
+            val gate = CompletableDeferred<Unit>()
+            var holdNextRead = true
+            f.api.paneHook = { if (holdNextRead) { holdNextRead = false; gate.await() } }
+            f.viewModel.sendReply("hello"); runCurrent()
+            f.api.pane = f.api.pane.copy(text = replacement, revision = 8)
+            f.viewModel.refresh(); runCurrent()
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(0, f.api.replyCalls)
+            assertFalse(f.viewModel.state.value.clearReplyDraft)
+            assertNotNull(f.viewModel.state.value.mutationError)
+        }
+    }
+
+    @Test
     fun modalPollDuringComposerVerificationStillRefusesTheWrite() = runTest(dispatcher) {
         val f = fixture(ApiResult.Success(ActionResponse(ok = true), 200))
         f.viewModel.refresh()

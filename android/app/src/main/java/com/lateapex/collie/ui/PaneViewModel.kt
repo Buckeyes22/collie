@@ -559,7 +559,7 @@ class PaneViewModel(
                 )
                 val expectedPrompt = if (terminalDraftToClear == null) {
                     refreshBinding(displayed, displayedPrompt, { PromptBinding.composerRegion(agent, it) },
-                        wholePane = agent !in setOf("codex", "pi"), actor = writeActor,
+                        wholePane = agent !in setOf("codex", "pi", "claude"), actor = writeActor,
                         expectedColumns = piComposer?.columns)
                 } else {
                     clearTakenOverTerminalDraft(displayed, displayedPrompt, terminalDraftToClear, writeActor, piComposer?.columns)
