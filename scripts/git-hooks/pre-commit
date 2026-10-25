@@ -177,13 +177,13 @@ EOF
 fi
 
 # ---- (C) crew wire ----------------------------------------------------------------------------
-# The script owns the file list and the message; it reads the staged list we already computed.
-STAGED_FILES="$staged" "$ROOT/scripts/check-crew-wire.sh" >/dev/null
+# Each guard reads Git directly: a large staged list can exceed the OS limit for
+# a single environment value even when the guard itself has no matching files.
+"$ROOT/scripts/check-crew-wire.sh" >/dev/null
 
 # ---- (D) flake.lock ---------------------------------------------------------------------------
-# Same shape as (C): the script owns the file list and the message, and reads the staged list we
-# already computed.
-STAGED_FILES="$staged" "$ROOT/scripts/check-flake-lock.sh" >/dev/null
+# Same shape as (C): the script owns the file list and the message.
+"$ROOT/scripts/check-flake-lock.sh" >/dev/null
 
 # ---- (B) lint ---------------------------------------------------------------------------------
 if [ "${SKIP_LINT_CHECK:-}" = "1" ]; then
