@@ -61,7 +61,7 @@ class EncryptedConnectionPublicationTest {
         val old = Connection(CollieOrigin("https://identity.fixture/"), "old-owner", "old-fixture-token")
         val replacement = Connection(old.origin, "replacement-owner", "replacement-fixture-token")
         store.save(old)
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun snapshot(connection: Connection, scope: Scope) = snapshotValue()
             override suspend fun config(connection: Connection, scope: Scope): ApiResult<BridgeConfigResponse> =
                 if (connection === old) ApiResult.Failure(ApiFailure.Http(403, "fixture pairing expired", "pairing.expired",

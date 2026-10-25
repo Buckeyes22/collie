@@ -4,6 +4,14 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.data.ScopedRequestKey
+import com.lateapex.collie.data.CommittedConnectionSnapshot
+import com.lateapex.collie.data.LaneId
+import com.lateapex.collie.data.custodyOwner
+import com.lateapex.collie.data.savedServerCustodyRoute
+import com.lateapex.collie.data.LegacyMigrationSourceProof
+import com.lateapex.collie.data.StartupMigrationSource
+import com.lateapex.collie.data.StartupMigrationStepResult
+import com.lateapex.collie.domain.ServerId
 import com.lateapex.collie.domain.CollieOrigin
 import com.lateapex.collie.domain.Connection
 import com.lateapex.collie.network.AgentStatus
@@ -31,7 +39,229 @@ class NativePanePinsTest {
         session: String? = null) = PaneSummary(id, "w1", space, 1, "t1", "shell", AgentStatus.IDLE,
         "/disposable", false, host = host, session = session)
 
-    @Before fun reset() { preferences.edit().clear().commit() }
+    @Before fun reset() {
+        preferences.edit().clear().commit()
+        listOf("", ".bak", ".new").forEach {
+            java.io.File(context.noBackupFilesDir, "pane-pins-startup-migration-v1$it").delete()
+        }
+    }
+
+    private fun savedActor(server: ServerId, incarnation: String, complete: Boolean = true): ScopedReadContext {
+        val connection = Connection(CollieOrigin("https://collie.example/mount/"), "fixture phone", "fixture-bearer")
+        val lane = LaneId.create()
+        return ScopedReadContext(ScopedRequestKey(connection.origin.value, 1, "fixture-owner", 0, null, null, null, lane),
+            connection, 0, connectionIncarnation = incarnation, committedStore = true,
+            committedSnapshot = if (complete) CommittedConnectionSnapshot(1, incarnation, connection) else null,
+            laneId = lane, committedServerId = server)
+    }
+
+    @Test fun savedIdsPartitionPinsEvenWithEqualOriginalCredentialOwnerAndIncarnation() {
+        val store = NativePanePins(context)
+        val incarnation = java.util.UUID.randomUUID().toString()
+        val a = savedActor(ServerId.random(), incarnation)
+        val b = savedActor(ServerId.random(), incarnation)
+        assertEquals(a.custodyOwner, b.custodyOwner)
+        assertTrue(store.setPinned(pane(), true, emptyList(), a) { true })
+        assertFalse(store.isPinned(pane(), b) { true })
+        assertFalse(store.isPinned(pane(), actor(incarnation = incarnation)) { true })
+        assertTrue(store.setPinned(pane(), true, emptyList(), b) { true })
+        assertTrue(store.dropAfterConfirmedClose(pane(), a) { true })
+        assertFalse(store.isPinned(pane(), a) { true })
+        assertTrue(NativePanePins(context).isPinned(pane(), b) { true })
+        val raw = preferences.getString(NativePanePins.RECORDS, null)!!
+        assertFalse(raw.contains(a.committedServerId!!.value))
+        assertFalse(raw.contains("fixture-bearer"))
+    }
+
+    @Test fun incompleteSavedActorCannotBorrowLegacyPinPartitionOrWrite() {
+        val store = NativePanePins(context)
+        val incarnation = java.util.UUID.randomUUID().toString()
+        assertTrue(store.setPinned(pane(), true, emptyList(), actor(incarnation = incarnation)) { true })
+        val incomplete = savedActor(ServerId.random(), incarnation, complete = false)
+        assertFalse(store.isPinned(pane(), incomplete) { true })
+        assertFalse(store.setPinned(pane(), true, emptyList(), incomplete) { true })
+        assertFalse(store.dropAfterConfirmedClose(pane(), incomplete) { true })
+    }
+
+    @Test fun exactLegacyMappingIsExplicitReadBackAndIdempotentWithoutSiblingAdoption() {
+        val store = NativePanePins(context)
+        val incarnation = java.util.UUID.randomUUID().toString()
+        val legacy = actor(incarnation = incarnation)
+        val saved = savedActor(ServerId.random(), incarnation)
+        val route = saved.savedServerCustodyRoute()!!
+        val sibling = savedActor(ServerId.random(), incarnation)
+        assertTrue(store.setPinned(pane(), true, emptyList(), legacy) { true })
+        val before = preferences.getString(NativePanePins.RECORDS, null)
+        assertFalse(store.isPinned(pane(), saved) { true })
+        assertFalse(store.reconcileLegacyPins(legacy.custodyOwner, null, route))
+        assertFalse(store.reconcileLegacyPins(legacy.custodyOwner, java.util.UUID.randomUUID().toString(), route))
+        val foreign = savedActor(ServerId.random(), java.util.UUID.randomUUID().toString())
+        assertFalse(store.reconcileLegacyPins(legacy.custodyOwner, incarnation, foreign.savedServerCustodyRoute()!!))
+        assertEquals(before, preferences.getString(NativePanePins.RECORDS, null))
+        assertTrue(store.reconcileLegacyPins(legacy.custodyOwner, incarnation, route))
+        assertNull(preferences.getString(NativePanePins.MIGRATION_STAGE, null))
+        assertTrue(NativePanePins(context).isPinned(pane(), saved) { true })
+        assertFalse(store.isPinned(pane(), legacy) { true })
+        assertFalse(store.isPinned(pane(), sibling) { true })
+        val mapped = preferences.getString(NativePanePins.RECORDS, null)
+        assertTrue(store.reconcileLegacyPins(legacy.custodyOwner, incarnation, route))
+        assertEquals(mapped, preferences.getString(NativePanePins.RECORDS, null))
+    }
+
+    @Test fun startupStepPersistsEncryptedProofAcrossMappingAndRestart() {
+        val incarnation = java.util.UUID.randomUUID().toString()
+        val legacy = actor(incarnation = incarnation)
+        val serverId = ServerId.random()
+        val saved = savedActor(serverId, incarnation)
+        val source = StartupMigrationSource("pin-migration-${java.util.UUID.randomUUID()}", serverId, legacy.custodyOwner,
+            incarnation, legacy.connection, LegacyMigrationSourceProof("1".repeat(64), "2".repeat(64), incarnation),
+            com.lateapex.collie.domain.Scope())
+        assertTrue(NativePanePins(context).setPinned(pane(), true, emptyList(), legacy) { true })
+        val firstStore = NativePanePins(context, MigrationCipher())
+        val first = firstStore.reconcileStartup(source) as StartupMigrationStepResult.Reconciled
+        assertEquals("pane-pins", first.receipt.stepId)
+        assertEquals(1, first.receipt.mappedCount)
+        assertTrue(NativePanePins(context).isPinned(pane(), saved) { true })
+        val reopened = NativePanePins(context, MigrationCipher())
+        assertEquals(first.receipt, (reopened.reconcileStartup(source) as StartupMigrationStepResult.Reconciled).receipt)
+        assertTrue(reopened.isPinned(pane(), saved) { true })
+    }
+
+    private class MigrationCipher : com.lateapex.collie.data.SecretCipher {
+        override fun encrypt(plaintext: ByteArray) = com.lateapex.collie.data.CipherEnvelope(byteArrayOf(1), plaintext)
+        override fun decrypt(envelope: com.lateapex.collie.data.CipherEnvelope) = envelope.ciphertext
+    }
+
+    @Test fun throwingCleanupAndFailedRollbackCannotCompleteFromCachedMappedPinsOnRecreation() {
+        val incarnation = java.util.UUID.randomUUID().toString()
+        val legacy = actor(incarnation = incarnation)
+        val saved = savedActor(ServerId.random(), incarnation)
+        val sibling = savedActor(ServerId.random(), incarnation)
+        val siblingPane = pane("sibling-pane", "Sibling")
+        val plain = NativePanePins(context)
+        assertTrue(plain.setPinned(pane(), true, emptyList(), legacy) { true })
+        assertTrue(plain.setPinned(siblingPane, true, emptyList(), sibling) { true })
+        val source = StartupMigrationSource(java.util.UUID.randomUUID().toString(), saved.committedServerId,
+            legacy.custodyOwner, incarnation, legacy.connection,
+            LegacyMigrationSourceProof("3".repeat(64), "4".repeat(64), incarnation), com.lateapex.collie.domain.Scope())
+        val actual = preferences
+        var cleanupThrew = false
+        var failRollback = true
+        var refuseFreshAcknowledgement = true
+        var cleanupAttempts = 0
+        val guarded = object : android.content.SharedPreferences by actual {
+            override fun edit(): android.content.SharedPreferences.Editor {
+                val editor = actual.edit()
+                var records = false
+                var removesStage = false
+                var addsStage = false
+                return object : android.content.SharedPreferences.Editor by editor {
+                    override fun putString(key: String, value: String?): android.content.SharedPreferences.Editor {
+                        if (key == NativePanePins.RECORDS) records = true
+                        if (key == NativePanePins.MIGRATION_STAGE) addsStage = true
+                        editor.putString(key, value); return this
+                    }
+                    override fun remove(key: String): android.content.SharedPreferences.Editor {
+                        if (key == NativePanePins.MIGRATION_STAGE) removesStage = true
+                        editor.remove(key); return this
+                    }
+                    override fun commit(): Boolean {
+                        if (cleanupThrew && records && addsStage && failRollback) throw IllegalStateException("controlled failed rollback")
+                        if (records && removesStage) {
+                            cleanupAttempts++
+                            val committed = editor.commit() // Apply the real delegate's memory mutation first.
+                            if (!cleanupThrew) { cleanupThrew = true; throw IllegalStateException("controlled lost cleanup acknowledgement") }
+                            if (refuseFreshAcknowledgement) return false
+                            return committed
+                        }
+                        return editor.commit()
+                    }
+                }
+            }
+        }
+        val hooked = object : android.content.ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int) = guarded
+        }
+        assertEquals(StartupMigrationStepResult.Unavailable, NativePanePins(hooked, MigrationCipher()).reconcileStartup(source))
+        assertTrue(cleanupThrew)
+        assertNull(actual.getString(NativePanePins.MIGRATION_STAGE, null))
+        fun durableReceiptState(): String {
+            val envelope = JSONObject(java.io.File(context.noBackupFilesDir, "pane-pins-startup-migration-v1").readText())
+            val decoded = android.util.Base64.decode(envelope.getString("ciphertext"), android.util.Base64.NO_WRAP)
+            return JSONObject(decoded.decodeToString()).getJSONArray("receipts").getJSONObject(0).getString("state")
+        }
+        assertEquals("prepared", durableReceiptState())
+        failRollback = false
+        val recreated = NativePanePins(hooked, MigrationCipher())
+        assertEquals(StartupMigrationStepResult.Unavailable, recreated.reconcileStartup(source))
+        assertEquals(2, cleanupAttempts)
+        assertEquals("prepared", durableReceiptState())
+        assertTrue(plain.isPinned(siblingPane, sibling) { true })
+        refuseFreshAcknowledgement = false
+        val result = recreated.reconcileStartup(source) as StartupMigrationStepResult.Reconciled
+        assertEquals(3, cleanupAttempts)
+        assertEquals("complete", durableReceiptState())
+        assertEquals(1, result.receipt.mappedCount)
+        assertTrue(plain.isPinned(pane(), saved) { true })
+        assertFalse(plain.isPinned(pane(), legacy) { true })
+        assertTrue(plain.isPinned(siblingPane, sibling) { true })
+        assertEquals(result, NativePanePins(hooked, MigrationCipher()).reconcileStartup(source))
+    }
+
+    @Test fun mappingCommitFailureRetainsLegacyAndRetryUsesOnlyTheProvenRoute() {
+        val incarnation = java.util.UUID.randomUUID().toString()
+        val legacy = actor(incarnation = incarnation)
+        val saved = savedActor(ServerId.random(), incarnation)
+        assertTrue(NativePanePins(context).setPinned(pane(), true, emptyList(), legacy) { true })
+        val before = preferences.getString(NativePanePins.RECORDS, null)
+        val actual = preferences
+        var refuseMappingCommit = true
+        var observedMappedMemoryBeforeFalse = false
+        val guarded = object : android.content.SharedPreferences by actual {
+            override fun edit(): android.content.SharedPreferences.Editor {
+                val editor = actual.edit()
+                var mapping = false
+                return object : android.content.SharedPreferences.Editor by editor {
+                    override fun putString(key: String, value: String?): android.content.SharedPreferences.Editor {
+                        if (key == NativePanePins.RECORDS) mapping = true
+                        editor.putString(key, value); return this
+                    }
+                    override fun remove(key: String): android.content.SharedPreferences.Editor { editor.remove(key); return this }
+                    override fun commit(): Boolean {
+                        val committed = editor.commit()
+                        if (mapping && refuseMappingCommit) {
+                            // Android updates its memory before a failed disk result. Deliberately
+                            // apply the editor first, rather than refusing before any mutation.
+                            if (actual.getString(NativePanePins.RECORDS, null) != before) observedMappedMemoryBeforeFalse = true
+                            return false
+                        }
+                        return committed
+                    }
+                }
+            }
+        }
+        val hooked = object : android.content.ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int) = guarded
+        }
+        val store = NativePanePins(hooked)
+        val route = saved.savedServerCustodyRoute()!!
+        assertFalse(store.reconcileLegacyPins(legacy.custodyOwner, incarnation, route))
+        assertTrue(observedMappedMemoryBeforeFalse)
+        assertNotNull(actual.getString(NativePanePins.MIGRATION_STAGE, null))
+        assertEquals(before, actual.getString(NativePanePins.RECORDS, null))
+        assertTrue(store.isPinned(pane(), legacy) { true })
+        assertFalse(store.isPinned(pane(), saved) { true })
+        assertTrue(NativePanePins(hooked).isPinned(pane(), legacy) { true })
+        assertFalse("A retry cannot treat memory-visible mapped rows as a successful import",
+            store.reconcileLegacyPins(legacy.custodyOwner, incarnation, route))
+        assertEquals(before, actual.getString(NativePanePins.RECORDS, null))
+        refuseMappingCommit = false
+        assertTrue(store.reconcileLegacyPins(legacy.custodyOwner, incarnation, route))
+        assertTrue(store.isPinned(pane(), saved) { true })
+        assertFalse(store.isPinned(pane(), legacy) { true })
+    }
 
     @Test fun dormantPinReturnsWithoutPollWritesAndReusedWorkspaceDoesNotInheritIt() {
         val store = NativePanePins(context); val actor = actor(); val original = pane()

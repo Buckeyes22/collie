@@ -19,7 +19,7 @@ import kotlinx.coroutines.withContext
 internal class RetentionSettingsSection(
     private val activity: AppCompatActivity,
     private val preferences: NativePreferences,
-    private val repository: CollieRepository,
+    private val repository: CollieRepository?,
 ) {
     private val store get() = preferences.offlineContentStore
     private lateinit var currentChoice: TextView
@@ -66,10 +66,13 @@ internal class RetentionSettingsSection(
         panel.addView(button(R.string.offline_clear_drafts) { perform(preferences::clearRetainedDrafts) })
         legacy = label(R.string.offline_legacy_drafts); panel.addView(legacy)
         panel.addView(button(R.string.offline_migrate_drafts) {
-            val original = repository.readContext()
-            val scope = original?.let(repository::retentionScope)?.takeIf { it.subject != null && !it.viewAll }
-            if (original == null || scope == null || !store.draftsEnabled) { status.setText(R.string.offline_migration_owner_required); return@button }
-            perform { preferences.migrateLegacyDrafts(original.custodyOwner, scope) { repository.isCurrent(original) } }
+            val laneRepository = repository
+            val original = laneRepository?.readContext()
+            val scope = original?.let(laneRepository::retentionScope)?.takeIf { it.subject != null && !it.viewAll }
+            if (laneRepository == null || original == null || scope == null || !store.draftsEnabled) {
+                status.setText(R.string.offline_migration_owner_required); return@button
+            }
+            perform { preferences.migrateLegacyDrafts(original.custodyOwner, scope) { laneRepository.isCurrent(original) } }
         })
         panel.addView(button(R.string.offline_discard_legacy) {
             val sheet = CollieBottomSheetDialog(activity, activity.getString(R.string.offline_discard_legacy), initiallyExpanded = true)

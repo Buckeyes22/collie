@@ -46,6 +46,12 @@ import android.os.Looper
 
 @RunWith(RobolectricTestRunner::class)
 class ChangesActivityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test
     fun workspaceReaderListsOnlyBridgeRowsAndOpensTheSelectedDiffAcrossRecreation() {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
@@ -56,7 +62,7 @@ class ChangesActivityTest {
         }
         val file = ChangedFile("src/a.kt", null, ChangeStatus.MODIFIED, 1, 0, false)
         var diffReads = 0
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                 ApiResult.Success(
                     ChangesListAnswer(target, "Project", null, ChangesListState.Available(
@@ -80,9 +86,7 @@ class ChangesActivityTest {
                 ApiResult.Success(ChangeCommitAnswer(target, "Project", ChangeCommitState.Unavailable("no-commit")), 200)
         }
         val repository = CollieRepository(api, store, app.container.originValidator)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val original = app.container.repository
-        field.set(app.container, repository)
+        legacyActivityFixture.installRepository(repository)
         val controller = Robolectric.buildActivity(
             ChangesActivity::class.java,
             ChangesActivity.intentForWorkspace(app, "workspace", Scope(host = "peer", session = "work"), "Project"),
@@ -110,7 +114,6 @@ class ChangesActivityTest {
             assertEquals(1, diffReads)
         } finally {
             controller.pause().stop().destroy()
-            field.set(app.container, original)
         }
     }
 
@@ -131,7 +134,7 @@ class ChangesActivityTest {
     @Test
     fun dashboardHasAReachableAccessibleChangesPicker() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val activity = Robolectric.buildActivity(MainActivity::class.java).create().get()
+        val activity = Robolectric.buildActivity(DashboardActivity::class.java).create().get()
         val button = activity.findViewById<View>(R.id.dashboard_changes_button)
         assertTrue(button.hasOnClickListeners())
         assertEquals(context.getString(R.string.changes_open_dashboard_accessibility), button.contentDescription)
@@ -146,7 +149,7 @@ class ChangesActivityTest {
         val latestHash = "a".repeat(40)
         var commitDiffReads = 0
         val target = ChangesTarget.Workspace("workspace")
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                 ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
                     "/opaque/root", listOf(ChangedRepo(".", "repo", listOf(file))), false, false, emptyList(),
@@ -164,9 +167,7 @@ class ChangesActivityTest {
                 )), 200).also { commitDiffReads++ }
         }
         val repository = CollieRepository(api, store, app.container.originValidator)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val original = app.container.repository
-        field.set(app.container, repository)
+        legacyActivityFixture.installRepository(repository)
         val controller = Robolectric.buildActivity(
             ChangesActivity::class.java,
             ChangesActivity.intentForWorkspace(app, "workspace", Scope(), "Project"),
@@ -187,7 +188,6 @@ class ChangesActivityTest {
             assertNotNull(findText(activity.findViewById(R.id.changes_content), "   1 │ +committed line"))
         } finally {
             controller.pause().stop().destroy()
-            field.set(app.container, original)
         }
     }
 
@@ -200,7 +200,7 @@ class ChangesActivityTest {
         val commitFile = ChangedFile("src/a.kt", null, ChangeStatus.MODIFIED, 1, 0, false)
         val seen = mutableListOf<String>()
         var detailReads = 0
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                 ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
                     "/opaque/root", emptyList(), false, false, listOf(com.lateapex.collie.network.CleanRepo(".", "repo")),
@@ -232,9 +232,7 @@ class ChangesActivityTest {
             }
         }
         val repository = CollieRepository(api, store, app.container.originValidator)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val original = app.container.repository
-        field.set(app.container, repository)
+        legacyActivityFixture.installRepository(repository)
         val controller = Robolectric.buildActivity(
             ChangesActivity::class.java, ChangesActivity.intentForWorkspace(app, "workspace", Scope(), "Project"),
         ).create().start().resume()
@@ -269,7 +267,6 @@ class ChangesActivityTest {
             assertEquals(listOf(hashes[0], hashes[1], hashes[2]), seen)
         } finally {
             controller.pause().stop().destroy()
-            field.set(app.container, original)
         }
     }
 
@@ -279,7 +276,7 @@ class ChangesActivityTest {
         val target = ChangesTarget.Workspace("workspace")
         val headHash = "a".repeat(40)
         var reads = 0
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                 ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
                     "/opaque/root", emptyList(), false, false, listOf(com.lateapex.collie.network.CleanRepo(".", "repo")),
@@ -298,9 +295,7 @@ class ChangesActivityTest {
             }
         }
         val repository = CollieRepository(api, connectedStore(), app.container.originValidator)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val original = app.container.repository
-        field.set(app.container, repository)
+        legacyActivityFixture.installRepository(repository)
         val controller = Robolectric.buildActivity(ChangesActivity::class.java,
             ChangesActivity.intentForWorkspace(app, "workspace", Scope(), "Project")).create().start().resume()
         try {
@@ -320,7 +315,6 @@ class ChangesActivityTest {
             assertNotNull(findText(content, 9999.toString(16).padStart(40, '0').take(7) + "  revision 9999"))
         } finally {
             controller.pause().stop().destroy()
-            field.set(app.container, original)
         }
     }
 
@@ -334,7 +328,7 @@ class ChangesActivityTest {
             })
         }
         val target = ChangesTarget.Workspace("workspace")
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                 ApiResult.Success(ChangesListAnswer(target, "Project", null,
                     ChangesListState.Available("/opaque/root", repos, false, false, emptyList())), 200)
@@ -345,9 +339,7 @@ class ChangesActivityTest {
                 )), 200)
         }
         val repository = CollieRepository(api, store, app.container.originValidator)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val original = app.container.repository
-        field.set(app.container, repository)
+        legacyActivityFixture.installRepository(repository)
         val controller = Robolectric.buildActivity(
             ChangesActivity::class.java,
             ChangesActivity.intentForWorkspace(app, "workspace", Scope(), "Project"),
@@ -384,7 +376,6 @@ class ChangesActivityTest {
             assertNotNull(findText(content, "Files 101–200 of 20000"))
         } finally {
             controller.pause().stop().destroy()
-            field.set(app.container, original)
         }
     }
 

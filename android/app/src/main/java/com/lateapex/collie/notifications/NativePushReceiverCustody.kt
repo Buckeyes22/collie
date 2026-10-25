@@ -2,7 +2,7 @@ package com.lateapex.collie.notifications
 
 /** The receiver admission core; durable commits precede every Android notification side effect. */
 internal class NativePushReceiverCustody(
-    private val store: NativePushStore,
+    private val store: NativePushEnrollmentStore,
     private val ownerCurrent: (PushEnrollment) -> Boolean,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
@@ -16,13 +16,15 @@ internal class NativePushReceiverCustody(
         val registration = state.registrationId ?: return null
         val payload = NativePushVerifier.verify(content, state.signingPublicKey ?: return null) ?: return null
         if (NativePushVerifier.isRetirement(payload, registration)) {
-            store.write(state.copy(retired = true, endpoint = null, p256dh = null, auth = null, sequences = emptyMap()))
+            val retired = state.copy(retired = true, endpoint = null, p256dh = null, auth = null)
+            if (!store.compareAndSet(state, retired)) return null
             return Accepted.Retired(state)
         }
         val preliminary = NativePushPayload.decode(payload, registration, now()) ?: return null
         val decoded = NativePushPayload.decode(payload, registration, now(), state.sequences[preliminary.slot] ?: 0) ?: return null
         if (!(decoded.slot in state.sequences) && state.sequences.size >= 128) return null
-        store.write(state.copy(sequences = state.sequences + (decoded.slot to decoded.sequence)))
+        val advanced = state.copy(sequences = state.sequences + (decoded.slot to decoded.sequence))
+        if (!store.compareAndSet(state, advanced)) return null
         return Accepted.Display(state, decoded, payload)
     }
 }

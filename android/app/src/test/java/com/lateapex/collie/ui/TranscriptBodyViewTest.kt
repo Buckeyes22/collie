@@ -124,7 +124,7 @@ class TranscriptBodyViewTest {
         val app = ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>()
         val initialConnection = com.lateapex.collie.domain.Connection(com.lateapex.collie.domain.CollieOrigin("https://transcript-files.fixture/"), "phone", "token")
         val repository = com.lateapex.collie.data.CollieRepository(
-            app.container.api,
+            com.lateapex.collie.network.UnavailableFixtureApi,
             object : com.lateapex.collie.data.ConnectionStore {
                 override val connection = kotlinx.coroutines.flow.MutableStateFlow<com.lateapex.collie.domain.Connection?>(initialConnection)
                 override fun save(connection: com.lateapex.collie.domain.Connection) { this.connection.value = connection }

@@ -26,6 +26,12 @@ import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class SpaceActivityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test
     fun savedCopyRefreshFailureKeepsItsAgeAndStaleDispositionVisible() {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -187,7 +193,7 @@ class SpaceActivityTest {
         activity.findViewById<android.view.View>(com.lateapex.collie.R.id.back_button).performClick()
 
         val dashboard = shadowOf(activity).nextStartedActivity
-        assertEquals(MainActivity::class.java.name, dashboard.component?.className)
+        assertEquals(DashboardActivity::class.java.name, dashboard.component?.className)
         assertTrue(dashboard.flags and android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP != 0)
         assertTrue(dashboard.flags and android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP != 0)
         assertTrue(activity.isFinishing)
@@ -208,7 +214,7 @@ class SpaceActivityTest {
         }
 
         assertEquals(
-            MainActivity::class.java.name,
+            DashboardActivity::class.java.name,
             shadowOf(activity).nextStartedActivity.component?.className,
         )
         assertTrue(activity.isFinishing)

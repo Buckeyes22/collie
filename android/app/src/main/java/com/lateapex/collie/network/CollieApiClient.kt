@@ -352,6 +352,8 @@ interface CollieApi {
 class CollieApiClient(
     private val client: OkHttpClient,
     private val json: Json,
+    /** Owner-bound clients fence dispatch and decoded results; legacy/bootstrap clients omit it. */
+    private val ownerActorCurrent: ((com.lateapex.collie.data.ScopedReadContext) -> Boolean)? = null,
 ) : CollieApi {
     override suspend fun files(
         connection: Connection,
@@ -2355,11 +2357,14 @@ class CollieApiClient(
         read: (Response) -> ApiResult<T>,
     ): ApiResult<T> = try {
         val actor = kotlin.coroutines.coroutineContext[com.lateapex.collie.data.OriginalReadActor]
+        // Keep the original API actor even if a proxy interceptor builds a nonce-probe request.
+        val tagged = request.tag(com.lateapex.collie.data.ScopedReadContext::class.java)
         if (actor != null && !actor.permitsDispatch()) throw IOException("Connection, scope or operation admission changed")
         client.newBuilder()
             .addNetworkInterceptor { chain ->
                 // Runs after application interceptor/readiness/TLS waits, immediately before send.
                 if (actor != null && !actor.permitsDispatch()) throw IOException("Connection, scope or operation admission changed")
+                requireOwnerActorCurrent(tagged)
                 chain.proceed(chain.request())
             }
             .followRedirects(false)
@@ -2367,13 +2372,26 @@ class CollieApiClient(
             .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
             .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
             .build()
-            .newCall(request).await(timeoutSeconds, read)
+            .newCall(request).await(timeoutSeconds) { response ->
+                val result = read(response)
+                // Bytes may already have been dispatched, including a mutation. Preserve the
+                // existing uncertain network outcome; never retry or report a dispatch refusal.
+                requireOwnerActorCurrent(tagged)
+                result
+            }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: InterruptedIOException) {
         ApiResult.Failure(ApiFailure.Timeout)
     } catch (io: IOException) {
         ApiResult.Failure(ApiFailure.Network(io.message))
+    }
+
+    private fun requireOwnerActorCurrent(actor: com.lateapex.collie.data.ScopedReadContext?) {
+        val validator = ownerActorCurrent ?: return
+        if (actor != null && !runCatching { validator(actor) }.getOrDefault(false)) {
+            throw IOException("Identity actor retired")
+        }
     }
 
     private fun failure(response: Response, body: String): ApiResult.Failure {

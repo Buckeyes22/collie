@@ -22,6 +22,7 @@ import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.ChangedFile
 import com.lateapex.collie.network.ChangesListState
 import com.lateapex.collie.network.ChangesTarget
+import com.lateapex.collie.data.ScopedReadContext
 import kotlinx.coroutines.launch
 
 /** Read-only view of bridge-listed Git changes. Paths are submitted only as opaque query values. */
@@ -30,9 +31,19 @@ class ChangesActivity : AppCompatActivity() {
     private lateinit var viewModel: ChangesViewModel
     private lateinit var target: ChangesTarget
     private var filePage = 0
+    private var renderedActor: ScopedReadContext? = null
+    private var retirement: AutoCloseable? = null
+    private var presentationGeneration = 0L
+    private var stopped = false
+    private var depthLease: WorktreeUiLease? = null
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as com.lateapex.collie.CollieApplication).container) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) {
+            destination.showUnavailable(this)
+            return
+        }
         filePage = savedInstanceState?.getInt(STATE_FILE_PAGE, 0)?.coerceAtLeast(0) ?: 0
         window.prepareEdgeToEdgeContent()
         binding = ActivityChangesBinding.inflate(layoutInflater)
@@ -40,24 +51,39 @@ class ChangesActivity : AppCompatActivity() {
         binding.root.applyAppTypeface()
         window.applySafeContentInsets(binding.root)
 
-        val paneId = intent.getStringExtra(EXTRA_PANE_ID)?.takeIf(String::isNotBlank)
-        val workspaceId = intent.getStringExtra(EXTRA_WORKSPACE_ID)?.takeIf(String::isNotBlank)
+        val addressed = destination.target
+        val paneId = (addressed?.subjectId ?: intent.getStringExtra(EXTRA_PANE_ID))?.takeIf(String::isNotBlank)
+        val workspaceId = (addressed?.workspaceId ?: intent.getStringExtra(EXTRA_WORKSPACE_ID))?.takeIf(String::isNotBlank)
         target = when {
             paneId != null && workspaceId == null -> ChangesTarget.Pane(paneId)
             workspaceId != null && paneId == null -> ChangesTarget.Workspace(workspaceId)
             else -> { finish(); return }
         }
-        val scope = Scope(
+        val legacyScope = Scope(
             host = intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank),
             session = intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank),
         )
+        if (addressed != null && (addressed.kind != NavigationTargetKind.CHANGES ||
+                (addressed.subjectId != paneId || addressed.workspaceId != workspaceId) ||
+                intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank)?.let { it != addressed.scope.host } == true ||
+                intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank)?.let { it != addressed.scope.session } == true)) {
+            destination.showUnavailable(this)
+            return
+        }
+        val scope = addressed?.scope ?: legacyScope
         val label = intent.getStringExtra(EXTRA_TITLE)?.takeIf(String::isNotBlank)
             ?: if (target is ChangesTarget.Pane) paneId.orEmpty() else workspaceId.orEmpty()
-        binding.changesSubtitle.text = safeDisplay(label)
+        binding.changesSubtitle.text = listOfNotNull(destination.ownerDisplayName, safeDisplay(label)).joinToString(" · ")
+        binding.changesSubtitle.contentDescription = listOfNotNull(destination.ownerDisplayName, safeDisplay(label)).joinToString(". ")
         binding.changesBack.setOnClickListener { onBackPressedDispatcher.onBackPressed() }
         binding.changesRefresh.setOnClickListener { viewModel.refresh() }
-        viewModel = ViewModelProvider(this, ChangesViewModel.Factory(application, target, scope))
+        viewModel = ViewModelProvider(this, ChangesViewModel.Factory(application, target, scope, destination.repository))
             .get(ChangesViewModel::class.java)
+        retirement = destination.repository.onReadContextRetired { event ->
+            if (event.retiresReadActor) withRetirementOnMain(event, { renderedActor ?: viewModel.presentationActor }) {
+                clearPresentation()
+            }
+        }
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 val current = viewModel.state.value
@@ -79,11 +105,43 @@ class ChangesActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    override fun onStart() { stopped = false; super.onStart() }
+    override fun onStop() {
+        stopped = true
+        withMainCustodyAck { clearPresentation() }
+        super.onStop()
+    }
+    override fun onDestroy() {
+        retirement?.close(); retirement = null
+        if (::binding.isInitialized) clearPresentation()
+        super.onDestroy()
+    }
+
+    private fun clearPresentation() {
+        presentationGeneration++
+        depthLease?.close(); depthLease = null
+        if (!::binding.isInitialized) return
+        wipePluginViews(binding.changesContent)
+        binding.changesError.text = ""
+        binding.changesError.isVisible = false
+        binding.changesProgress.isVisible = false
+    }
+
+    private fun callbackCurrent(generation: Long, actor: ScopedReadContext?): Boolean =
+        !stopped && generation == presentationGeneration && actor != null && actor === renderedActor &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && destination.repository.isCurrent(actor)
+
     private fun render(state: ChangesScreenState) {
+        if (stopped || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val actor = viewModel.presentationActor
+        if ((state.list != null || state.detail != null || state.history != null) &&
+            (actor == null || !destination.repository.isCurrent(actor))) { clearPresentation(); return }
+        presentationGeneration++
+        renderedActor = actor
         binding.changesProgress.isVisible = state.loading
         binding.changesError.isVisible = state.error != null
         binding.changesError.text = state.error?.let(::messageFor).orEmpty()
-        binding.changesContent.removeAllViews()
+        wipePluginViews(binding.changesContent)
         val detail = state.detail
         if (detail != null) {
             renderDetail(state, detail)
@@ -184,7 +242,13 @@ class ChangesActivity : AppCompatActivity() {
         detail.currentSource?.let { source ->
             addButton(getString(R.string.changes_open_current_source)) {
                 val handoff = viewModel.sourceHandoff(source) ?: return@addButton
-                startActivity(FilesActivity.intentForAcceptedSource(this, source.target, source.scope, source.path, handoff))
+                startActivity(destination.putOn(
+                    FilesActivity.intentForAcceptedSource(this, source.target, source.scope, source.path, handoff),
+                    NavigationTarget(NavigationTargetKind.FILES, source.scope,
+                        subjectId = (source.target as? com.lateapex.collie.network.FilesTarget.Pane)?.id,
+                        workspaceId = (source.target as? com.lateapex.collie.network.FilesTarget.Workspace)?.id,
+                        resourceId = source.path.value),
+                ))
             }
         }
         detail.sourceNotice?.let { notice ->
@@ -229,19 +293,27 @@ class ChangesActivity : AppCompatActivity() {
 
     private fun addLookupControls(depth: Int, nested: Boolean) {
         addButton(getString(R.string.changes_depth_label, depth)) {
-            androidx.appcompat.app.AlertDialog.Builder(this)
+            val generation = presentationGeneration
+            val actor = renderedActor ?: return@addButton
+            val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
                 .setTitle(R.string.changes_depth_title)
-                .setItems(arrayOf("1", "2", "3", "4")) { _, index -> viewModel.setDepth(index + 1) }
+                .setItems(arrayOf("1", "2", "3", "4")) { _, index ->
+                    if (callbackCurrent(generation, actor)) viewModel.setDepth(index + 1)
+                }
                 .setNegativeButton(R.string.pane_action_cancel, null)
-                .show()
+                .create()
+            val lease = WorktreeUiLease(this, destination.repository, actor).also { depthLease = it }
+            if (lease.bind(dialog)) dialog.show()
         }
+        val generation = presentationGeneration
+        val actor = renderedActor
         val nestedSwitch = com.google.android.material.materialswitch.MaterialSwitch(this).apply {
             text = getString(R.string.changes_nested)
             contentDescription = getString(R.string.changes_nested_accessibility)
             isChecked = nested
             minHeight = dp(48)
             setPadding(dp(8), 0, dp(8), 0)
-            setOnCheckedChangeListener { _, checked -> viewModel.setNested(checked) }
+            setOnCheckedChangeListener { _, checked -> if (callbackCurrent(generation, actor)) viewModel.setNested(checked) }
         }
         binding.changesContent.addView(nestedSwitch, matchRow())
     }
@@ -307,6 +379,8 @@ class ChangesActivity : AppCompatActivity() {
     }
 
     private fun addButton(value: String, action: () -> Unit) {
+        val generation = presentationGeneration
+        val actor = renderedActor
         val button = TextView(this).apply {
             text = value
             textSize = 14f
@@ -317,7 +391,7 @@ class ChangesActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             background = selectableItemBackground()
-            setOnClickListener { action() }
+            setOnClickListener { if (callbackCurrent(generation, actor)) action() }
         }
         binding.changesContent.addView(button, matchRow(4))
     }

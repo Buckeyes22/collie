@@ -1,0 +1,12 @@
+<resources>
+    <string name="ms030_pending_destination">%1$s at %2$s</string>
+    <string name="ms030_remove_cleanup_pending">%1$s was removed from this phone. Some local cleanup still needs your retry.</string>
+    <string name="ms030_repair_cleanup_pending">%1$s has new pairing credentials. Cleanup of its previous local connection still needs your retry.</string>
+    <string name="ms030_retry_cleanup">Retry local cleanup</string>
+    <string name="ms030_cleanup_needs_retry">The original local cleanup needs a retry. Other saved connections are available.</string>
+    <string name="ms030_cleanup_storage_unavailable">Collie could not confirm local cleanup. Open Manage servers to review and retry.</string>
+    <string name="ms030_local_cleanup_complete">Local cleanup is complete.</string>
+    <string name="ms030_remove_changed">The saved connection changed. Review it again before removing it.</string>
+    <string name="ms030_local_home">This server is no longer saved on this phone. Open Servers to choose a destination or review pending cleanup.</string>
+    <string name="ms030_repair_cleanup_qualifier">Some previous local data still needs cleanup. Review it in Manage servers.</string>
+</resources>

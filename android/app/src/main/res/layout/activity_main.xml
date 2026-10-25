@@ -70,54 +70,9 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    android:text="@string/setup_title"
+                    android:text="@string/startup_server_pairing_required"
                     android:textColor="@color/collie_on_background"
                     android:textSize="16sp" />
-
-                <com.google.android.material.textfield.TextInputLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:hint="@string/origin_hint"
-                    app:boxBackgroundMode="outline">
-                    <com.google.android.material.textfield.TextInputEditText
-                        android:id="@+id/origin_input"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:inputType="textUri"
-                        android:maxLines="1" />
-                </com.google.android.material.textfield.TextInputLayout>
-
-                <com.google.android.material.textfield.TextInputLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:hint="@string/device_label_hint"
-                    app:boxBackgroundMode="outline">
-                    <com.google.android.material.textfield.TextInputEditText
-                        android:id="@+id/device_label_input"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:inputType="text"
-                        android:maxLength="48"
-                        android:maxLines="1" />
-                </com.google.android.material.textfield.TextInputLayout>
-
-                <com.google.android.material.textfield.TextInputLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:hint="@string/pairing_code_hint"
-                    app:boxBackgroundMode="outline">
-                    <com.google.android.material.textfield.TextInputEditText
-                        android:id="@+id/pairing_code_input"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:importantForAutofill="no"
-                        android:inputType="textCapCharacters|textNoSuggestions"
-                        android:maxLength="64"
-                        android:maxLines="1"
-                        android:saveEnabled="false" />
-                </com.google.android.material.textfield.TextInputLayout>
 
                 <TextView
                     android:id="@+id/error_text"
@@ -129,16 +84,8 @@
                     android:textSize="12sp"
                     android:visibility="gone" />
 
-                <ProgressBar
-                    android:id="@+id/setup_progress"
-                    android:layout_width="24dp"
-                    android:layout_height="24dp"
-                    android:layout_gravity="center_horizontal"
-                    android:layout_marginTop="10dp"
-                    android:visibility="gone" />
-
                 <com.google.android.material.button.MaterialButton
-                    android:id="@+id/pair_button"
+                    android:id="@+id/saved_pairing_review_button"
                     style="@style/Widget.Collie.Button"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -146,17 +93,7 @@
                     android:minHeight="48dp"
                     android:paddingTop="8dp"
                     android:paddingBottom="8dp"
-                    android:text="@string/pair_and_connect" />
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/connect_button"
-                    style="@style/Widget.Collie.Button.Outlined"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:minHeight="48dp"
-                    android:paddingTop="8dp"
-                    android:paddingBottom="8dp"
-                    android:text="@string/connect_read_only" />
+                    android:text="@string/ms029_servers_title" />
             </LinearLayout>
 
             <TextView
@@ -265,6 +202,12 @@
                     android:textColor="@color/collie_muted"
                     android:textSize="16sp" />
             </LinearLayout>
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/dashboard_servers_button"
+                style="@style/Widget.Collie.Header.Pill"
+                android:drawableStart="@drawable/ic_collie_server"
+                android:contentDescription="@string/ms029_servers_title"
+                android:text="@string/ms029_servers_title" />
             <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/host_switcher"
                 style="@style/Widget.Collie.Header.Pill"

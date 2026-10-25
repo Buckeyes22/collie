@@ -78,6 +78,13 @@ android/.kotlin/
 android/**/build/
 android/**/.cxx/
 android/local.properties
+# Raw local validation captures preserve machine paths, compiler logs and source snapshots.
+# Portable contracts and the checked-in consumer inventory live under android/multi-server/.
+/android/validation/multi-server-waves-0-1/
+/android/validation/multi-server-waves-2-3/
+/android/validation/multi-server-waves-4-5/
+__pycache__/
+*.pyc
 .superpowers/
 
 # Local reference documentation, source inventory, and refresh tooling.

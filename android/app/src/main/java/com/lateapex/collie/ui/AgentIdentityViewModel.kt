@@ -5,7 +5,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.data.AuthorityInvalidation
 import com.lateapex.collie.data.CollieRepository
 import com.lateapex.collie.data.ScopedReadContext
@@ -34,7 +33,8 @@ internal data class AgentIdentityUiState(
 internal class AgentIdentityViewModel(
     application: Application,
     private val address: PaneAddress,
-    private val repository: CollieRepository = (application as CollieApplication).container.repository,
+    private val repository: CollieRepository,
+    private val originalActor: ScopedReadContext? = repository.readContext(address.scope, address.paneId),
 ) : AndroidViewModel(application) {
     private val mutableState = MutableStateFlow(AgentIdentityUiState())
     val state: StateFlow<AgentIdentityUiState> = mutableState.asStateFlow()
@@ -81,8 +81,17 @@ internal class AgentIdentityViewModel(
 
     fun refresh() {
         retire(AgentIdentityProblem.RETIRED)
-        repository.selectSubject(address.scope, address.paneId)
-        val captured = repository.readContext(address.scope, address.paneId)
+        val original = originalActor
+        val candidate = repository.readContext()
+        fun sameOwner(actor: ScopedReadContext?): Boolean = original != null && actor != null &&
+            actor.connection === original.connection && actor.connectionIncarnation == original.connectionIncarnation &&
+            actor.committedServerId == original.committedServerId && actor.laneId === original.laneId
+        // Deliberate retry reacquires read authority for this screen only. Pending retirement
+        // admits no candidate and cannot overwrite its canonical target; credentials never move.
+        val captured = if (sameOwner(candidate) && repository.isCurrent(candidate!!)) {
+            repository.selectSubject(address.scope, address.paneId)
+            repository.readContext(address.scope, address.paneId)?.takeIf { sameOwner(it) && repository.isCurrent(it) }
+        } else null
         val admissionGeneration = requestGeneration.get()
         val actorCurrent = captured != null && repository.isCurrent(captured)
         val loading = synchronized(custodyLock) {
@@ -163,8 +172,7 @@ internal class AgentIdentityViewModel(
         super.onCleared()
     }
 
-    class Factory(private val application: Application, private val address: PaneAddress) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = AgentIdentityViewModel(application, address) as T
+    class Factory(private val application: Application, private val address: PaneAddress, private val repository: CollieRepository, private val originalActor: ScopedReadContext?) : ViewModelProvider.Factory {
+        override fun <T : ViewModel> create(modelClass: Class<T>): T = modelClass.cast(AgentIdentityViewModel(application, address, repository, originalActor))
     }
 }

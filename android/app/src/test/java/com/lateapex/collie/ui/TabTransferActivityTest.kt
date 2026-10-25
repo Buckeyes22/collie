@@ -7,7 +7,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
-import com.lateapex.collie.AppContainer
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.data.CollieRepository
@@ -24,6 +23,7 @@ import com.lateapex.collie.data.PaneTransferRecipeStep
 import com.lateapex.collie.data.PaneTransferStepResult
 import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.data.SecretCipher
+import com.lateapex.collie.data.savedServerCustodyRoute
 import com.lateapex.collie.domain.CollieOrigin
 import com.lateapex.collie.domain.Connection
 import com.lateapex.collie.domain.PaneAddress
@@ -31,7 +31,6 @@ import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -40,6 +39,8 @@ import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -48,6 +49,16 @@ import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class TabTransferActivityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+
+    @Before fun setUpActivityRouting() {
+        legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext())
+    }
+
+    @After fun tearDownActivityRouting() {
+        legacyActivityFixture.close()
+    }
+
     @Test fun ownerScopedWholeTabProgressScreenIsReachableAndFailsClosedWithoutAnActor() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val scope = Scope(host = "host-a", session = "session-a")
@@ -60,7 +71,8 @@ class TabTransferActivityTest {
         val content = activity.findViewById<FrameLayout>(android.R.id.content)
         val root = (content.getChildAt(0) as ScrollView).getChildAt(0) as LinearLayout
         val title = root.getChildAt(0) as TextView
-        assertEquals(activity.getString(R.string.tab_transfer_title), title.text)
+        val owner = ActivityServerDestination.retain(activity, (activity.application as CollieApplication).container).ownerDisplayName
+        assertEquals("${activity.getString(R.string.tab_transfer_title)} · $owner", title.text)
         val controls = root.getChildAt(2) as LinearLayout
         assertTrue((controls.getChildAt(0) as Button).minimumHeight >= activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target))
         assertEquals(activity.getString(R.string.tab_transfer_unavailable), (root.getChildAt(1) as TextView).text)
@@ -71,7 +83,6 @@ class TabTransferActivityTest {
 
     @Test fun supportedCurrentOwnerGetsTheAccessibleTransferExplanation() {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        val oldRepository = app.container.repository
         val scope = Scope(host = "host-a", session = "session-a")
         val fixtureConnection = Connection(CollieOrigin("https://transfer-help.test/"), "fixture", "fixture-token")
         val connections = object : ConnectionStore {
@@ -83,21 +94,23 @@ class TabTransferActivityTest {
             agents = emptyList(), shellPanes = emptyList(),
             workspaces = listOf(WorkspaceSummary("workspace-a", 1, "Source", true, "tab-a", 1, 1, host = "host-a")),
             tabs = listOf(TabSummary("tab-a", "workspace-a", 1, "Source", true, 0, "host-a")), ts = 1)
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(
                 mux = MuxConfigResponse("herdr", mapOf("paneLayout" to true, "paneMove" to true, "tabTransfer" to true)),
                 control = ControlCapabilityResponse(mapOf("controlOperations" to true))), 200)
             override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(fixtureSnapshot, 200)
         }
-        val repository = CollieRepository(api, connections, app.container.originValidator)
-        val repositoryField = AppContainer::class.java.getDeclaredField("repository").apply { isAccessible = true }
-        repositoryField.set(app.container, repository)
+        val responseFixture = CollieRepository(api, connections, app.container.originValidator)
+        legacyActivityFixture.installRepository(responseFixture)
+        responseFixture.dispose()
         try {
-            repository.selectSubject(scope, null)
-            runBlocking { repository.snapshot(scope) }
             val controller = Robolectric.buildActivity(TabTransferActivity::class.java,
-                TabTransferActivity.intent(app, scope, "tab-a", "workspace-a")).create().start().resume()
+                TabTransferActivity.intent(app, scope, "tab-a", "workspace-a")).create()
             val activity = controller.get()
+            val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, legacyActivityFixture.owner, activity)
+            val originalActor = requireNotNull(repository.readContext(scope))
+            runBlocking { assertTrue(repository.snapshot(scope, originalActor) is ApiResult.Success) }
+            controller.start().resume()
             shadowOf(activity.mainLooper).idle()
             val content = activity.findViewById<FrameLayout>(android.R.id.content)
             val root = (content.getChildAt(0) as ScrollView).getChildAt(0) as LinearLayout
@@ -109,14 +122,11 @@ class TabTransferActivityTest {
             assertTrue((root.getChildAt(2) as LinearLayout).getChildAt(0).isEnabled)
             controller.pause().stop().destroy()
         } finally {
-            repositoryField.set(app.container, oldRepository)
         }
     }
 
     @Test fun recoveredSecondStepOffersReceiptLookupAndNeverReplaysOnActivityRecreation() {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        val oldRepository = app.container.repository
-        val oldStore = app.container.paneLayoutIntentStore
         val scope = Scope(host = "host-a", session = "session-a")
         val fixtureConnection = Connection(CollieOrigin("https://transfer.test/"), "fixture", "fixture-token")
         val connections = object : ConnectionStore {
@@ -134,7 +144,7 @@ class TabTransferActivityTest {
                 TabSummary("tab-new", "space-b", 1, "Moved", false, 1, "host-a")), ts = 1)
         var receiptReads = 0
         var writes = 0
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(
                 mux = MuxConfigResponse("herdr", mapOf("paneLayout" to true, "paneMove" to true, "tabTransfer" to true)),
                 control = ControlCapabilityResponse(mapOf("controlOperations" to true))), 200)
@@ -149,63 +159,98 @@ class TabTransferActivityTest {
                 return ApiResult.Failure(ApiFailure.Protocol("unexpected replay"))
             }
         }
-        val repository = CollieRepository(api, connections, app.container.originValidator)
-        val repositoryField = AppContainer::class.java.getDeclaredField("repository").apply { isAccessible = true }
-        val storeField = AppContainer::class.java.getDeclaredField("paneLayoutIntentStore").apply { isAccessible = true }
-        val preferences = app.getSharedPreferences("collie_layout_intents", Context.MODE_PRIVATE)
-        preferences.edit().clear().commit()
-        var store = PaneLayoutIntentStore(app, TestCipher(), Json { ignoreUnknownKeys = true })
-        repositoryField.set(app.container, repository)
-        storeField.set(app.container, store)
+        val responseFixture = CollieRepository(api, connections, app.container.originValidator)
+        val store = app.container.paneLayoutIntentStore
+        val fixtureCipher = app.container.startupCipher("com.lateapex.collie.layout-intents.v1")
+        legacyActivityFixture.installRepository(responseFixture)
+        responseFixture.dispose()
+        val activityIntent = TabTransferActivity.intent(app, scope, "tab-a", "space-a")
+        legacyActivityFixture.owner.envelope(NavigationTarget(
+            NavigationTargetKind.TAB, scope, workspaceId = "space-a", tabId = "tab-a",
+        )).putOn(activityIntent)
+        val controller = Robolectric.buildActivity(TabTransferActivity::class.java, activityIntent).create()
         try {
-            repository.selectSubject(scope, null)
-            runBlocking { repository.snapshot(scope) }
-            val captured: ScopedReadContext = repository.readContext(scope)!!
-            val transferOwner = PaneTransferOwner(captured.key.origin, captured.key.pairedDeviceIdentity, captured.key.host, captured.key.session,
-                captured.key.subjectIdentity, "space-a", "tab-a")
+            var activity = controller.get()
+            val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, legacyActivityFixture.owner, activity)
+            val captured: ScopedReadContext = requireNotNull(repository.readContext(scope))
+            val activityActor = requireNotNull(TabTransferActivity::class.java.getDeclaredField("actor").run {
+                isAccessible = true
+                get(activity) as ScopedReadContext?
+            })
+            assertEquals("The test snapshot and onCreate use the same exact lane/scope actor", captured.key, activityActor.key)
+            assertEquals(captured.connectionIncarnation, activityActor.connectionIncarnation)
+            assertTrue(repository.isCurrent(activityActor))
+            runBlocking { assertTrue(repository.snapshot(scope, captured) is ApiResult.Success) }
+            assertTrue("The actual Activity actor stays current after its owner-scoped fixture snapshot",
+                repository.isCurrent(activityActor))
+            val route = requireNotNull(captured.savedServerCustodyRoute())
+            assertEquals(legacyActivityFixture.owner.serverId, route.serverId)
+            assertEquals(legacyActivityFixture.owner.credentialIncarnation, route.credentialIncarnation)
+            val transferOwner = PaneTransferOwner.from(activityActor, "space-a", "tab-a", route)
+            assertEquals(legacyActivityFixture.owner.serverId, transferOwner.savedServerRoute!!.serverId)
+            assertEquals(legacyActivityFixture.owner.credentialIncarnation, transferOwner.credentialIncarnation)
             val first = PaneTransferMember("pane-1", "a".repeat(64))
             val second = PaneTransferMember("pane-2", "b".repeat(64))
-            val initial = PaneTransferIntent(transferOwner, captured.key.connectionGeneration, captured.key.leadEpoch, "transfer-1", "new_tab", "space-b", "Moved", null,
+            val initial = PaneTransferIntent(transferOwner, activityActor.key.connectionGeneration, activityActor.key.leadEpoch, "transfer-1", "new_tab", "space-b", "Moved", null,
                 listOf(PaneTransferRecipeStep("right", 0.5)), listOf(first, second), sourceLayout = PaneTransferLayout(0, 0, 80, 24, false, "pane-1",
                     listOf(PaneTransferLayoutCell("pane-1", true, 0, 0, 40, 24), PaneTransferLayoutCell("pane-2", false, 40, 0, 40, 24)), emptyList()))
+            val firstChild = PaneLayoutIntent(PaneLayoutIntentOwner.from(activityActor, first.originalPaneId, route), activityActor.key.connectionGeneration,
+                activityActor.key.leadEpoch, "child-1", "plan-1", transferChildAction(initial, firstStep = true).toString(), "tab-a", "space-a")
+            assertEquals(transferOwner.savedServerRoute, firstChild.owner.savedServerRoute)
+            assertEquals(transferOwner.credentialIncarnation, firstChild.owner.credentialIncarnation)
+
+            // Let the real onCreate refresh finish against the empty journal before seeding a
+            // recovered child. The supported stop/start refresh then discovers that child.
+            controller.start().resume()
+            fun awaitNotice(resource: Int) {
+                val expected = activity.getString(resource)
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                fun visible() = descendants(activity.window.decorView).filterIsInstance<TextView>().any { it.text == expected }
+                while (!visible() && System.nanoTime() < deadline) {
+                    shadowOf(activity.mainLooper).idle()
+                    Thread.sleep(10)
+                }
+                shadowOf(activity.mainLooper).idle()
+                assertTrue("Actual TabTransferActivity reaches ${activity.getString(resource)}", visible())
+            }
+            awaitNotice(R.string.tab_transfer_choose_destination)
+            assertTrue("Recovery remains fenced to the Activity's original owner actor", repository.isCurrent(activityActor))
             assertTrue(store.beginTransfer(initial))
-            val firstChild = PaneLayoutIntent(PaneLayoutIntentOwner.from(captured, first.originalPaneId), captured.key.connectionGeneration,
-                captured.key.leadEpoch, "child-1", "plan-1", transferChildAction(initial, firstStep = true).toString(), "tab-a", "space-a")
             assertTrue(store.reserveTransferChild(transferOwner, initial.transferId, firstChild))
             assertTrue(store.completeTransferChild(transferOwner, initial.transferId, firstChild.requestId,
                 PaneTransferStepResult(true, "pane-new-1", "space-b", "tab-new", first.witness, "tab-new")))
             val progressed = store.transfer(transferOwner)!!
-            val secondChild = PaneLayoutIntent(PaneLayoutIntentOwner.from(captured, second.originalPaneId), captured.key.connectionGeneration,
-                captured.key.leadEpoch, "child-2", "plan-2", transferChildAction(progressed, firstStep = false).toString(), "tab-a", "space-a")
+            val secondChild = PaneLayoutIntent(PaneLayoutIntentOwner.from(activityActor, second.originalPaneId, route), activityActor.key.connectionGeneration,
+                activityActor.key.leadEpoch, "child-2", "plan-2", transferChildAction(progressed, firstStep = false).toString(), "tab-a", "space-a")
+            assertEquals(transferOwner.savedServerRoute, secondChild.owner.savedServerRoute)
+            assertEquals(transferOwner.credentialIncarnation, secondChild.owner.credentialIncarnation)
             assertTrue(store.reserveTransferChild(transferOwner, initial.transferId, secondChild))
-
-            val controller = Robolectric.buildActivity(TabTransferActivity::class.java, TabTransferActivity.intent(app, scope, "tab-a", "space-a"))
-                .create().start().resume()
-            var activity = controller.get()
-            shadowOf(activity.mainLooper).idle()
-            assertTrue(descendants(activity.window.decorView).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.tab_transfer_unknown_notice) })
+            controller.pause().stop().start().resume()
+            activity = controller.get()
+            awaitNotice(R.string.tab_transfer_unknown_notice)
             val lookup = descendants(activity.window.decorView).filterIsInstance<Button>().firstOrNull { it.text == activity.getString(R.string.tab_transfer_check_outcome) }
             assertNotNull(lookup)
             lookup!!.performClick()
+            val receiptDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while (receiptReads == 0 && System.nanoTime() < receiptDeadline) {
+                shadowOf(activity.mainLooper).idle()
+                Thread.sleep(10)
+            }
             shadowOf(activity.mainLooper).idle()
             assertEquals(1, receiptReads)
             assertEquals(0, writes)
             assertEquals("pending", store.transfer(transferOwner)?.activeChild?.state)
 
-            store = PaneLayoutIntentStore(app, TestCipher(), Json { ignoreUnknownKeys = true })
-            storeField.set(app.container, store) // A fresh journal instance models process recovery.
             controller.configurationChange()
             shadowOf(activity.mainLooper).idle()
             activity = controller.get()
-            assertTrue(descendants(activity.window.decorView).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.tab_transfer_unknown_notice) })
-            assertEquals("child-2", store.transfer(transferOwner)?.activeChild?.requestId)
-            assertEquals("unknown", store.transfer(transferOwner)?.activeChild?.state)
+            awaitNotice(R.string.tab_transfer_unknown_notice)
+            val reopened = PaneLayoutIntentStore(app, fixtureCipher, app.container.json)
+            assertEquals("child-2", reopened.transfer(transferOwner)?.activeChild?.requestId)
+            assertEquals("unknown", reopened.transfer(transferOwner)?.activeChild?.state)
             assertEquals(0, writes)
             controller.pause().stop().destroy()
         } finally {
-            repositoryField.set(app.container, oldRepository)
-            storeField.set(app.container, oldStore)
-            preferences.edit().clear().commit()
         }
     }
 

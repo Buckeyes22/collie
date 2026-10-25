@@ -3,6 +3,15 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val completionAcceptance = providers.gradleProperty("collieCompletionAcceptance").orNull == "true"
+val fixtureRunId = providers.gradleProperty("collieFixtureRunId").orNull
+require(fixtureRunId == null || Regex("[a-z][a-z0-9_]{0,39}").matches(fixtureRunId)) {
+    "collieFixtureRunId must match [a-z][a-z0-9_]{0,39}"
+}
+require(fixtureRunId == null || completionAcceptance) {
+    "collieFixtureRunId requires collieCompletionAcceptance=true"
+}
+
 android {
     namespace = "com.lateapex.collie"
     compileSdk {
@@ -32,7 +41,10 @@ android {
             }
         }
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "com.lateapex.collie.instrumentation.IsolatedCollieAndroidJUnitRunner"
+        if (fixtureRunId != null) {
+            testInstrumentationRunnerArguments["collieFixtureRunId"] = fixtureRunId
+        }
         // Public builds start unconfigured; the operator supplies their own HTTPS server.
         buildConfigField("String", "DEFAULT_ORIGIN", "\"\"")
         buildConfigField("boolean", "SIDELOAD_INSTALL", "true")
@@ -40,7 +52,11 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = if (providers.gradleProperty("collieCompletionAcceptance").orNull == "true") ".completiontest" else ".debug"
+            applicationIdSuffix = when {
+                fixtureRunId != null -> ".completiontest.fixture.$fixtureRunId"
+                completionAcceptance -> ".completiontest"
+                else -> ".debug"
+            }
             versionNameSuffix = "-debug"
         }
         release {

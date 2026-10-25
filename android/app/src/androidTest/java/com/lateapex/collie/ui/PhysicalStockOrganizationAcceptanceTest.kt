@@ -57,6 +57,8 @@ import java.util.UUID
 /** Physical acceptance for ordinary stock UI organization. Every structural target is created by this test. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalStockOrganizationAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private data class Live(
         val app: CollieApplication,
         val repository: CollieRepository,
@@ -67,9 +69,12 @@ class PhysicalStockOrganizationAcceptanceTest {
         val committed: CommittedConnectionSnapshot,
         val priorScope: Scope,
         val priorSubject: String?,
+        val owner: PhysicalFixturePaths.Owner,
     )
 
-    private fun crewProfile(): Triple<CollieApplication, CollieRepository, Connection> {
+    private data class CrewProfile(val app: CollieApplication, val repository: CollieRepository, val connection: Connection, val owner: PhysicalFixturePaths.Owner)
+
+    private fun crewProfile(): CrewProfile {
         val args = InstrumentationRegistry.getArguments()
         val originInput = args.getString("liveOrigin")
         assumeTrue("liveOrigin was not supplied; Crew dashboard acceptance is opt-in", originInput != null)
@@ -78,10 +83,11 @@ class PhysicalStockOrganizationAcceptanceTest {
             OriginValidator().requireValid(REQUIRED_CREW_ORIGIN), origin)
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Crew dashboard acceptance requires the isolated completion app", app.packageName.endsWith(".completiontest"))
-        val connection = app.container.connectionStore.connection.value
+        val owner = PhysicalFixturePaths.captureOwner(app, origin.value)
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("The existing Crew acceptance pairing must remain installed", connection?.isPaired == true)
         assertEquals("The installed pairing must match the exact completion Crew origin", origin, connection?.origin)
-        return Triple(app, app.container.repository, requireNotNull(connection))
+        return CrewProfile(app, PhysicalFixturePaths.repository(app), requireNotNull(connection), owner)
     }
 
     private fun live(): Live {
@@ -99,11 +105,12 @@ class PhysicalStockOrganizationAcceptanceTest {
 
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Stock organization acceptance requires the isolated completion app", app.packageName.endsWith(".completiontest"))
-        val repository = app.container.repository
-        val connection = app.container.connectionStore.connection.value
+        val owner = PhysicalFixturePaths.captureOwner(app, origin.value)
+        val repository = PhysicalFixturePaths.repository(app)
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("The existing stock completion pairing must remain installed", connection?.isPaired == true)
         assertEquals("The installed pairing must match the exact completion origin", origin, connection?.origin)
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertSame("The durable committed pairing must name the exact active connection", connection, committed.connection)
         assertTrue("The owned fixture requires a durable paired incarnation", committed.incarnationId != null)
         val scope = Scope(
@@ -113,7 +120,7 @@ class PhysicalStockOrganizationAcceptanceTest {
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         assertEquals("The host-owned stock fixture must be selected in the native repository", scope, priorScope)
-        val live = Live(app, repository, scope, requireNotNull(paneId), requireNotNull(root), requireNotNull(connection), committed, priorScope, priorSubject)
+        val live = Live(app, repository, scope, requireNotNull(paneId), requireNotNull(root), requireNotNull(connection), committed, priorScope, priorSubject, owner)
         val actor = requireNotNull(repository.readContext(scope, paneId)) { "Existing fixture pane must have a current actor" }
         val snapshot = snapshot(live, actor)
         val target = exactPane(snapshot, scope, paneId)
@@ -152,6 +159,8 @@ class PhysicalStockOrganizationAcceptanceTest {
         var createdTabId: String? = null
         try {
             ActivityScenario.launch<PaneActivity>(paneIntent(live, live.paneId, target.tabLabel, target.cwd)).use { originalScenario ->
+                originalScenario.onActivity { PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.PANE, live.scope, subjectId = live.paneId), null) }
                 await(originalScenario, "passive read-only pane navigation is live") { activity ->
                     val paneActor = live.repository.readContext(live.scope, live.paneId)
                     val cwd = activity.findViewById<TextView>(R.id.pane_cwd)?.text?.toString()
@@ -161,6 +170,8 @@ class PhysicalStockOrganizationAcceptanceTest {
                         uiPathMatches(live.root, cwd) &&
                         ((create?.isShown == true && create.isEnabled) || (reveal?.isShown == true && reveal.isEnabled))
                 }
+                originalScenario.onActivity { PhysicalFixturePaths.assertPaneActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.PANE, live.scope, subjectId = live.paneId)) }
                 originalScenario.onActivity { activity ->
                     ensureTabStripVisible(activity)
                     assertTrue("Supported createTab must be exposed through the native New tab control",
@@ -269,7 +280,7 @@ class PhysicalStockOrganizationAcceptanceTest {
                 current?.finish()
                 live.repository.selectSubject(live.priorScope, live.priorSubject)
             }
-            assertTrue("Organization test must preserve the exact original pairing", live.app.container.connectionStore.connection.value === live.connection)
+            assertTrue("Organization test must preserve the exact original pairing", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
         }
     }
 
@@ -325,9 +336,9 @@ class PhysicalStockOrganizationAcceptanceTest {
         }
         fun assertOriginalPair(checkpoint: String) {
             assertSame("$checkpoint retains the exact original paired connection", live.connection,
-                live.app.container.connectionStore.connection.value)
+                PhysicalFixturePaths.connectionStore(live.app).connection.value)
             assertEquals("$checkpoint retains the exact original committed pairing incarnation", live.committed,
-                live.app.container.connectionStore.captureCommitted())
+                PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
         }
         fun assertOriginalOwner(actor: ScopedReadContext, checkpoint: String) {
             assertOriginalPair(checkpoint)
@@ -336,7 +347,7 @@ class PhysicalStockOrganizationAcceptanceTest {
             assertTrue("$checkpoint retains the current native UI/read actor", live.repository.isCurrent(actor))
         }
         fun assertSpaceOwner(activity: SpaceActivity, checkpoint: String) {
-            val state = ViewModelProvider(activity)[SpaceViewModel::class.java].state.value
+            val state = PhysicalFixturePaths.existingViewModel(activity, SpaceViewModel::class.java).state.value
             val currentActor = requireNotNull(state.originalReadContext) { "$checkpoint requires the current Space screen read actor" }
             assertEquals("$checkpoint Space actor is scoped to the exact original host/session", live.scope.host to live.scope.session,
                 currentActor.key.host to currentActor.key.session)
@@ -389,10 +400,19 @@ class PhysicalStockOrganizationAcceptanceTest {
         var ownedWorkspaceTabs = -1
         var ownedWorkspacePanes = -1
         try {
-            ActivityScenario.launch<SpaceActivity>(SpaceActivity.intent(live.app, requireNotNull(before.workspaces.singleOrNull { it.workspaceId == target.workspaceId }), live.scope.session)).use { space ->
+            ActivityScenario.launch<SpaceActivity>(PhysicalFixturePaths.ownedIntent(
+                SpaceActivity.intent(live.app, requireNotNull(before.workspaces.singleOrNull { it.workspaceId == target.workspaceId }), live.scope.session), live.owner,
+                NavigationTarget(NavigationTargetKind.WORKSPACE, live.scope, workspaceId = target.workspaceId) )).use { space ->
+                space.onActivity { PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.WORKSPACE, live.scope, workspaceId = target.workspaceId), null) }
                 await(space, "existing fixture workspace exposes its enabled native New space control") { activity ->
                     activity.findViewById<TextView>(R.id.space_subtitle)?.isShown == true &&
                         descendants(activity.window.decorView).any { it.contentDescription == activity.getString(R.string.new_space) && it.isShown && it.isEnabled }
+                }
+                space.onActivity {
+                    val accepted = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(it, "renderedContext"))
+                    PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                        NavigationTarget(NavigationTargetKind.WORKSPACE, live.scope, workspaceId = target.workspaceId), accepted)
                 }
                 space.onActivity { activity -> assertSpaceOwner(activity, "Immediately before native New workspace") }
                 onView(withContentDescription(live.app.getString(R.string.new_space))).perform(click())
@@ -428,7 +448,10 @@ class PhysicalStockOrganizationAcceptanceTest {
 
             val workspaceId = requireNotNull(ownedWorkspaceId)
             val paneId = requireNotNull(ownedPaneId)
-            ActivityScenario.launch<OrganizeSpacesActivity>(OrganizeSpacesActivity.intent(live.app, live.scope)).use { organize ->
+            ActivityScenario.launch<OrganizeSpacesActivity>(PhysicalFixturePaths.ownedIntent(
+                OrganizeSpacesActivity.intent(live.app, live.scope), live.owner, NavigationTarget(NavigationTargetKind.ORGANIZE, live.scope))).use { organize ->
+                organize.onActivity { PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.ORGANIZE, live.scope), null) }
                 fun ownedWorkspaceSummary(activity: OrganizeSpacesActivity, label: String): TextView? =
                     descendants(activity.window.decorView).filterIsInstance<TextView>().singleOrNull { text ->
                         text.text.toString() == activity.getString(R.string.organization_workspace_summary,
@@ -436,6 +459,11 @@ class PhysicalStockOrganizationAcceptanceTest {
                     }
                 await(organize, "native organization shows the exact disposable workspace and its sole pane") { activity ->
                     ownedWorkspaceSummary(activity, ownedLabel) != null
+                }
+                organize.onActivity {
+                    val accepted = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(it, "context"))
+                    PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                        NavigationTarget(NavigationTargetKind.ORGANIZE, live.scope), accepted)
                 }
                 organize.onActivity { activity ->
                     val summary = requireNotNull(ownedWorkspaceSummary(activity, ownedLabel))
@@ -494,7 +522,7 @@ class PhysicalStockOrganizationAcceptanceTest {
                 live.repository.selectSubject(live.priorScope, live.priorSubject)
             }
             assertTrue("Workspace lifecycle acceptance must preserve the exact original pairing",
-                live.app.container.connectionStore.connection.value === live.connection)
+                PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
         }
     }
 
@@ -504,12 +532,16 @@ class PhysicalStockOrganizationAcceptanceTest {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Explicit nativeDashboardCrewScope=true is required for this read-only scope selection",
             args.getString("nativeDashboardCrewScope") == "true")
-        val (app, repository, connection) = crewProfile()
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
+        val (app, repository, connection, owner) = crewProfile()
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertSame("The committed Crew pairing names the exact active connection", connection, committed.connection)
         assertTrue("Crew navigation requires the original durable incarnation", committed.incarnationId != null)
-        val originalDashboardScope = app.container.nativePreferences.dashboardScope
+        val navigation = app.container.dashboardNavigation
+        val originalNavigation = navigation.capture()
+        val originalDashboardScope = originalNavigation.scopes[owner.serverId] ?: Scope()
+        val originalLegacyDashboardScope = app.container.nativePreferences.dashboardScope
         val originalScope = repository.selectedScope.value
+        var latestOwnedNavigationRevision: Long? = null
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         val expectedHostId = requireNotNull(args.getString("expectedCrewHostId")?.takeIf(String::isNotBlank)) {
             "Explicit expectedCrewHostId is required with nativeDashboardCrewScope"
@@ -518,14 +550,14 @@ class PhysicalStockOrganizationAcceptanceTest {
             "Explicit expectedCrewSessionName is required with nativeDashboardCrewScope"
         }
         assertTrue("Scope selection must begin from the exact original Crew pairing",
-            app.container.connectionStore.connection.value === connection)
+            PhysicalFixturePaths.connectionStore(app).connection.value === connection)
         // Snapshot breadth applies to one host; peers stay narrow when host is absent.
         val censusScope = Scope(host = expectedHostId, viewAll = true)
         val globalActor = requireNotNull(repository.readContext(censusScope)) { "The real all-sessions dashboard census actor is required" }
         val globalResult = runBlocking { repository.snapshot(censusScope, globalActor) }
         assertTrue("The official all-sessions snapshot must report real peer hosts and sessions", globalResult is ApiResult.Success)
-        assertSame("Crew census keeps the original connection", connection, app.container.connectionStore.connection.value)
-        assertEquals("Crew census keeps the original committed incarnation", committed, app.container.connectionStore.captureCommitted())
+        assertSame("Crew census keeps the original connection", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
+        assertEquals("Crew census keeps the original committed incarnation", committed, PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertEquals("Crew census actor belongs to the original committed incarnation", committed, globalActor.committedSnapshot)
         val global = (globalResult as ApiResult.Success).value
         val peer = requireNotNull(global.servers.orEmpty().singleOrNull { it.id == expectedHostId }) {
@@ -541,17 +573,20 @@ class PhysicalStockOrganizationAcceptanceTest {
         assertTrue("The named Crew session must already contain a genuine live pane",
             (global.agents + global.shellPanes).any { it.host == expectedHostId && it.session == targetSession.name })
         assertTrue("The original read actor must remain current after checking the official census", repository.isCurrent(globalActor))
-        fun hasCurrentLiveRead(activity: MainActivity, scope: Scope): Boolean {
-            val state = ViewModelProvider(activity)[MainViewModel::class.java].state.value
+        fun hasCurrentLiveRead(activity: DashboardActivity, scope: Scope): Boolean {
+            val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
             val actor = state.originalReadContext
             return state.savedCopy == null && state.lastSuccessAt != null && actor != null &&
-                actor.key.host == scope.host && actor.key.session == scope.session && repository.isCurrent(actor) &&
-                app.container.connectionStore.connection.value === connection &&
-                app.container.connectionStore.captureCommitted() == committed && actor.committedSnapshot == committed
+                actor.key.host == scope.host && actor.key.session == scope.session && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
+                PhysicalFixturePaths.connectionStore(app).connection.value === connection &&
+                PhysicalFixturePaths.connectionStore(app).captureCommitted() == committed && actor.committedSnapshot == committed
         }
 
-        fun assertPeerScope(activity: MainActivity, scope: Scope) {
-            val model = ViewModelProvider(activity)[MainViewModel::class.java]
+        fun assertPeerScope(activity: DashboardActivity, scope: Scope) {
+            val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
+            val accepted = requireNotNull(model.state.value.originalReadContext)
+            PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                NavigationTarget(NavigationTargetKind.SERVER_HOME, originalDashboardScope), accepted, scope)
             assertEquals("Normal dashboard selection must update the repository scope exactly", scope, model.currentScope)
             val host = activity.findViewById<View>(R.id.host_switcher)
             val session = activity.findViewById<TextView>(R.id.session_switcher)
@@ -565,29 +600,31 @@ class PhysicalStockOrganizationAcceptanceTest {
             assertTrue("Reopened dashboard must display an actual pane from the selected Crew host/session",
                 snapshot != null && (snapshot.agents + snapshot.shellPanes).any { it.host == expectedHostId && it.session == expectedSession })
         }
-        fun awaitPeerScope(scenario: ActivityScenario<MainActivity>, scope: Scope, checkpoint: String) =
+        fun awaitPeerScope(scenario: ActivityScenario<DashboardActivity>, scope: Scope, checkpoint: String) =
             await(scenario, checkpoint) { activity ->
-                val model = ViewModelProvider(activity)[MainViewModel::class.java]
+                val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
                 model.currentScope == scope && hasCurrentLiveRead(activity, scope) &&
+                    navigation.capture().scopes[owner.serverId] == scope &&
                     activity.findViewById<View>(R.id.host_switcher)?.isShown == true &&
                     activity.findViewById<View>(R.id.session_switcher)?.let { it.isShown && (it as? TextView)?.text?.toString() == expectedSession } == true &&
                     model.state.value.snapshot?.let { snap -> (snap.agents + snap.shellPanes).any { it.host == expectedHostId && it.session == expectedSession } } == true
             }
 
-        var peerScopeReady = false
         try {
-            ActivityScenario.launch(MainActivity::class.java).use { dashboard ->
-                try {
+            ActivityScenario.launch<DashboardActivity>(dashboardIntent(app, owner, originalDashboardScope)).use { dashboard ->
+                dashboard.onActivity { PhysicalFixturePaths.assertActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, originalDashboardScope), null) }
                 await(dashboard, "current live stock dashboard is ready in the original supplied scope") { activity ->
-                    val model = ViewModelProvider(activity)[MainViewModel::class.java]
+                    val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
                     model.currentScope == originalDashboardScope && hasCurrentLiveRead(activity, originalDashboardScope) &&
+                        navigation.capture().scopes[owner.serverId] == originalDashboardScope &&
                         model.state.value.snapshot?.servers?.any { it.id == expectedHostId } == true
                 }
                 onView(withId(R.id.host_switcher)).perform(click())
                 onView(withText(peer.name.ifBlank { peer.id })).inRoot(isDialog()).perform(click())
                 val hostScope = Scope(host = expectedHostId)
                 await(dashboard, "normal host selector loads the exact peer and its ready real session selector") { activity ->
-                    val model = ViewModelProvider(activity)[MainViewModel::class.java]
+                    val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
                     val selector = activity.findViewById<View>(R.id.session_switcher)
                     val sessions = model.state.value.snapshot?.sessions.orEmpty()
                         .filter { it.host == expectedHostId && it.reachable }
@@ -597,39 +634,57 @@ class PhysicalStockOrganizationAcceptanceTest {
                         sessions.map { it.name }.distinct().size >= 2 &&
                         sessions.singleOrNull { it.name == expectedSession && !it.isPrimary } != null
                 }
+                val hostNavigation = navigation.capture()
+                assertEquals("The native host selector persists the scope under the captured saved server ID", hostScope,
+                    hostNavigation.scopes[owner.serverId])
+                assertTrue("The test owns only the exact revision committed by its UI host selection",
+                    hostNavigation.revision > originalNavigation.revision)
+                latestOwnedNavigationRevision = hostNavigation.revision
                 onView(withId(R.id.session_switcher)).perform(click())
                 onView(withText(expectedSession)).inRoot(isDialog()).perform(click())
                 val selected = Scope(host = expectedHostId, session = expectedSession)
                 awaitPeerScope(dashboard, selected, "normal session selector selects the exact genuinely reported named peer session")
+                val selectedNavigation = navigation.capture()
+                assertEquals("The native session selector persists the exact per-server host/session hint", selected,
+                    selectedNavigation.scopes[owner.serverId])
+                assertTrue("The per-server hint remains at the revision owned by this test", selectedNavigation.revision >= requireNotNull(latestOwnedNavigationRevision))
+                latestOwnedNavigationRevision = selectedNavigation.revision
                 dashboard.recreate()
                 awaitPeerScope(dashboard, selected, "activity recreation restores the exact selected host/session and live pane")
-                peerScopeReady = true
-                } finally {
-                    if (!peerScopeReady) dashboard.onActivity { activity -> ViewModelProvider(activity)[MainViewModel::class.java].selectScope(originalDashboardScope) }
-                }
             }
-            ActivityScenario.launch(MainActivity::class.java).use { reopened ->
-                try {
-                    awaitPeerScope(reopened, Scope(host = expectedHostId, session = expectedSession),
-                        "fresh dashboard launch restores the actual selected Crew peer and named session")
-                    reopened.onActivity { assertPeerScope(it, Scope(host = expectedHostId, session = expectedSession)) }
-                } finally {
-                    reopened.onActivity { activity -> ViewModelProvider(activity)[MainViewModel::class.java].selectScope(originalDashboardScope) }
-                }
+            val reopenedScope = requireNotNull(navigation.capture().scopes[owner.serverId])
+            assertEquals("Fresh Dashboard launch must consume the exact persisted per-server hint", Scope(host = expectedHostId, session = expectedSession), reopenedScope)
+            ActivityScenario.launch<DashboardActivity>(dashboardIntent(app, owner, reopenedScope)).use { reopened ->
+                reopened.onActivity { PhysicalFixturePaths.assertActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, reopenedScope), null) }
+                awaitPeerScope(reopened, Scope(host = expectedHostId, session = expectedSession),
+                    "fresh dashboard launch restores the actual selected Crew peer and named session")
+                reopened.onActivity { assertPeerScope(it, Scope(host = expectedHostId, session = expectedSession)) }
             }
         } finally {
-            // A launch/reopen failure must not leave the user's remembered dashboard scope changed.
-            if (app.container.nativePreferences.dashboardScope != originalDashboardScope) {
-                ActivityScenario.launch(MainActivity::class.java).use { restore ->
-                    restore.onActivity { ViewModelProvider(it)[MainViewModel::class.java].selectScope(originalDashboardScope) }
+            val latestNavigation = navigation.capture()
+            val ownedRevision = latestOwnedNavigationRevision
+            if (ownedRevision != null && latestNavigation.revision == ownedRevision) {
+                when (val restore = navigation.rememberScope(ownedRevision, owner.serverId, originalDashboardScope)) {
+                    is com.lateapex.collie.data.NavigationMutationResult.Committed -> {
+                        assertEquals("Revision-CAS restoration restores this server's original scope hint", originalDashboardScope,
+                            navigation.capture().scopes[owner.serverId])
+                    }
+                    is com.lateapex.collie.data.NavigationMutationResult.Conflict -> {
+                        assertEquals("A newer operator navigation revision is left untouched", restore.current,
+                            navigation.capture())
+                    }
                 }
+            } else if (latestNavigation.revision != originalNavigation.revision) {
+                assertTrue("Concurrent navigation state is preserved when this test no longer owns its exact revision",
+                    latestNavigation.revision > (ownedRevision ?: originalNavigation.revision))
             }
             repository.selectSubject(originalScope, priorSubject)
-            assertEquals("Crew navigation restores the original remembered dashboard scope", originalDashboardScope,
+            assertEquals("Legacy global dashboard preferences remain unchanged", originalLegacyDashboardScope,
                 app.container.nativePreferences.dashboardScope)
-            assertSame("Dashboard scope selection must preserve the exact original pairing", connection, app.container.connectionStore.connection.value)
+            assertSame("Dashboard scope selection must preserve the exact original pairing", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
             assertEquals("Crew navigation must preserve the exact original committed incarnation", committed,
-                app.container.connectionStore.captureCommitted())
+                PhysicalFixturePaths.connectionStore(app).captureCommitted())
         }
     }
 
@@ -639,9 +694,12 @@ class PhysicalStockOrganizationAcceptanceTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Explicit nativeCrewGoneSession=true is required", args.getString("nativeCrewGoneSession") == "true")
-        val (app, repository, connection) = crewProfile()
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
-        val savedDashboardScope = app.container.nativePreferences.dashboardScope
+        val (app, repository, connection, owner) = crewProfile()
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
+        val navigation = app.container.dashboardNavigation
+        val originalNavigation = navigation.capture()
+        val savedDashboardScope = originalNavigation.scopes[owner.serverId] ?: Scope()
+        var latestOwnedNavigationRevision: Long? = null
         assertSame(connection, committed.connection)
         assertTrue("The original Crew pairing must have durable custody", committed.incarnationId != null)
         val host = requireNotNull(args.getString("expectedCrewHostId"))
@@ -653,8 +711,8 @@ class PhysicalStockOrganizationAcceptanceTest {
         val address = PaneAddress(scope, paneId)
         val primary = PaneAddress(Scope(host = host), paneId)
         fun samePair() {
-            assertSame("The same paired connection must remain installed", connection, app.container.connectionStore.connection.value)
-            assertEquals("The original committed incarnation must remain unchanged", committed, app.container.connectionStore.captureCommitted())
+            assertSame("The same paired connection must remain installed", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
+            assertEquals("The original committed incarnation must remain unchanged", committed, PhysicalFixturePaths.connectionStore(app).captureCommitted())
         }
         val censusScope = Scope(host = host, viewAll = true)
         val censusActor = requireNotNull(repository.readContext(censusScope))
@@ -679,21 +737,28 @@ class PhysicalStockOrganizationAcceptanceTest {
             .putExtra(PaneActivity.EXTRA_TITLE, "Owned Crew session disappearance")
             .putExtra(PaneActivity.EXTRA_CWD, target.cwd)
         try {
-            ActivityScenario.launch<PaneActivity>(intent).use { pane ->
+            ActivityScenario.launch<PaneActivity>(PhysicalFixturePaths.ownedIntent(intent, owner,
+                NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = paneId))).use { pane ->
+                pane.onActivity { PhysicalFixturePaths.assertActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = paneId), null) }
                 await(pane, "exact named peer pane has a fresh live read and admitted composer") { activity ->
-                    val state = ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                    val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                     val actor = state.paneReadContext
-                    actor != null && repository.isCurrent(actor) && actor.committedSnapshot == committed &&
+                    actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) && actor.committedSnapshot == committed &&
                         actor.requestScope == scope && actor.key.subjectIdentity == paneId && state.savedCopy == null &&
                         state.lastSuccessAt != null && state.pane?.paneId == paneId &&
                         PaneWriteGate.block(address, state) == null && activity.findViewById<View>(R.id.reply_input).isEnabled
                 }
+                pane.onActivity { PhysicalFixturePaths.assertPaneActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = paneId)) }
                 lateinit var retained: ScopedReadContext
                 lateinit var retainedModel: PaneViewModel
                 lateinit var retainedActivity: PaneActivity
+                lateinit var retainedRepository: com.lateapex.collie.data.CollieRepository
                 pane.onActivity { activity ->
                     retainedActivity = activity
-                    retainedModel = ViewModelProvider(activity)[PaneViewModel::class.java]
+                    retainedRepository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                    retainedModel = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java)
                     retained = requireNotNull(retainedModel.state.value.paneReadContext)
                 }
                 fun primaryRead(): com.lateapex.collie.network.PaneReadResponse {
@@ -705,7 +770,7 @@ class PhysicalStockOrganizationAcceptanceTest {
                     return (result as ApiResult.Success).value.pane
                 }
                 val primaryBefore = primaryRead()
-                assertTrue("The exact named actor remains current before external retirement", repository.isCurrent(retained))
+                assertTrue("The exact named UI actor remains current before external retirement", retainedRepository.isCurrent(retained))
                 instrumentation.sendStatus(2, android.os.Bundle().apply {
                     putString("nativeCrewGoneSession", "READY_REAL_NAMED_PANE")
                     putString("nativeCrewGoneHost", host)
@@ -718,7 +783,7 @@ class PhysicalStockOrganizationAcceptanceTest {
                     samePair()
                     // Ordinary recovery may already have retired the pane actor. A new READ actor
                     // still names only the exact missing session; it never substitutes the primary.
-                    val readActor = retained.takeIf(repository::isCurrent) ?: requireNotNull(repository.readContext(scope, paneId))
+                    val readActor = requireNotNull(repository.readContext(scope, paneId))
                     assertEquals(scope, readActor.requestScope)
                     assertEquals(committed, readActor.committedSnapshot)
                     val read = runBlocking { repository.readPane(address, markSeen = false, conditional = false, expectedContext = readActor) }
@@ -733,11 +798,11 @@ class PhysicalStockOrganizationAcceptanceTest {
                 while (!recovered && SystemClock.uptimeMillis() < recoveryDeadline) {
                     instrumentation.runOnMainSync {
                         val lifecycle = ActivityLifecycleMonitorRegistry.getInstance()
-                        val main = lifecycle.getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().singleOrNull()
+                        val main = lifecycle.getActivitiesInStage(Stage.RESUMED).filterIsInstance<DashboardActivity>().singleOrNull()
                         val livePane = listOf(Stage.CREATED, Stage.STARTED, Stage.RESUMED, Stage.PAUSED, Stage.STOPPED)
                             .flatMap { lifecycle.getActivitiesInStage(it) }.filterIsInstance<PaneActivity>()
                             .any { !it.isDestroyed && !it.isFinishing }
-                        val model = main?.let { ViewModelProvider(it)[MainViewModel::class.java] }
+                        val model = main?.let { PhysicalFixturePaths.existingViewModel(it, MainViewModel::class.java) }
                         val state = model?.state?.value
                         val actor = model?.originalContext
                         val snapshot = state?.snapshot
@@ -747,7 +812,7 @@ class PhysicalStockOrganizationAcceptanceTest {
                         // A named peer snapshot can be a live scoped-empty200 after its session
                         // disappears. That is unavailable, not a fabricated dashboard HTTP error.
                         val scopedEmpty = state != null && state.savedCopy == null && state.lastSuccessAt != null &&
-                            state.originalReadContext?.let { it.requestScope == scope && repository.isCurrent(it) } == true &&
+                            state.originalReadContext?.let { it.requestScope == scope && PhysicalFixturePaths.isCurrentActivityActor(requireNotNull(main), it) } == true &&
                             snapshot != null && snapshot.sessions.none { it.host == host && it.name == session && it.reachable } &&
                             snapshot.panes().none { it.host == host && it.session == session }
                         val dashboardScope = model?.currentScope
@@ -760,7 +825,7 @@ class PhysicalStockOrganizationAcceptanceTest {
                         val resolvedGoneScope = snapshot?.let { DashboardScopePersistence.validate(scope, it) }
                         val freshDashboard = dashboardScope != null && state != null && state.savedCopy == null &&
                             state.lastSuccessAt != null && state.originalReadContext?.let {
-                                it.requestScope == dashboardScope && repository.isCurrent(it)
+                                it.requestScope == dashboardScope && PhysicalFixturePaths.isCurrentActivityActor(requireNotNull(main), it)
                             } == true
                         val supportedReadNavigation = dashboardScope == scope && (visibleFailure || scopedEmpty) ||
                             freshDashboard && (dashboardScope == restoredScope || dashboardScope == resolvedGoneScope)
@@ -768,8 +833,8 @@ class PhysicalStockOrganizationAcceptanceTest {
                             actor.requestScope == dashboardScope && actor.key.host == dashboardScope.host &&
                             actor.key.session == dashboardScope.session && actor.key.subjectIdentity == null &&
                             actor.committedSnapshot == committed && actor.navigationGeneration != retained.navigationGeneration &&
-                            repository.isCurrent(actor)
-                        val retired = repository.isActorRetired(retained)
+                            main != null && PhysicalFixturePaths.isCurrentActivityActor(main, actor)
+                        val retired = retainedRepository.isActorRetired(retained)
                         // This inactive model can retain an old immutable UI state after onCleared;
                         // its gate label is diagnostic only. Retirement and lifecycle own admission.
                         val oldGate = PaneWriteGate.block(address, retainedModel.state.value)?.javaClass?.simpleName ?: "none"
@@ -787,7 +852,7 @@ class PhysicalStockOrganizationAcceptanceTest {
                 val primaryAfter = primaryRead()
                 assertEquals("A gone named session must not alter the colliding primary pane", primaryBefore.text, primaryAfter.text)
                 assertEquals("No terminal bytes may advance the primary pane revision", primaryBefore.revision, primaryAfter.revision)
-                assertTrue("The retired actor remains bound to the original named scope", retained.requestScope == scope && repository.isActorRetired(retained))
+                assertTrue("The retired actor remains bound to the original named scope", retained.requestScope == scope && retainedRepository.isActorRetired(retained))
                 samePair()
                 instrumentation.sendStatus(2, android.os.Bundle().apply {
                     putString("nativeCrewGoneSession", "ACTUAL_SESSION_UNKNOWN_SAFE_PANE_EVICTION_PRIMARY_UNCHANGED")
@@ -795,19 +860,47 @@ class PhysicalStockOrganizationAcceptanceTest {
             }
         } finally {
             // Leave through the ordinary dashboard host selector after the negative assertions.
-            ActivityScenario.launch(MainActivity::class.java).use { dashboard ->
-                await(dashboard, "the normal dashboard offers the actual Crew lead") { activity ->
-                    activity.findViewById<View>(R.id.host_switcher)?.isShown == true &&
-                        ViewModelProvider(activity)[MainViewModel::class.java].state.value.snapshot?.servers?.any { it.id == lead.id } == true
+            try {
+                ActivityScenario.launch<DashboardActivity>(dashboardIntent(app, owner, savedDashboardScope)).use { dashboard ->
+                    dashboard.onActivity { PhysicalFixturePaths.assertActivityOwner(it, owner,
+                        NavigationTarget(NavigationTargetKind.SERVER_HOME, savedDashboardScope), null) }
+                    await(dashboard, "the normal dashboard offers the actual Crew lead") { activity ->
+                        activity.findViewById<View>(R.id.host_switcher)?.isShown == true &&
+                            PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value.snapshot?.servers?.any { it.id == lead.id } == true
+                    }
+                    dashboard.onActivity { PhysicalFixturePaths.assertDashboardActivityOwner(it, owner,
+                        NavigationTarget(NavigationTargetKind.SERVER_HOME, savedDashboardScope)) }
+                    onView(withId(R.id.host_switcher)).perform(click())
+                    onView(withText(lead.name.ifBlank { lead.id })).inRoot(isDialog()).perform(click())
+                    await(dashboard, "ordinary host selection returns to the current lead primary session") { activity ->
+                        val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
+                        val actor = model.state.value.originalReadContext
+                        model.currentScope == Scope() && model.state.value.savedCopy == null &&
+                            model.state.value.lastSuccessAt != null && actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
+                            actor.committedSnapshot == committed
+                    }
+                    dashboard.onActivity { PhysicalFixturePaths.assertDashboardActivityOwner(it, owner,
+                        NavigationTarget(NavigationTargetKind.SERVER_HOME, savedDashboardScope), Scope()) }
+                    val selectedNavigation = navigation.capture()
+                    assertEquals("Normal lead selection persists the exact fixture server hint", Scope(),
+                        selectedNavigation.scopes[owner.serverId])
+                    assertTrue("The UI selection advances the saved navigation revision", selectedNavigation.revision > originalNavigation.revision)
+                    latestOwnedNavigationRevision = selectedNavigation.revision
                 }
-                onView(withId(R.id.host_switcher)).perform(click())
-                onView(withText(lead.name.ifBlank { lead.id })).inRoot(isDialog()).perform(click())
-                await(dashboard, "ordinary host selection returns to the current lead primary session") { activity ->
-                    val model = ViewModelProvider(activity)[MainViewModel::class.java]
-                    val actor = model.state.value.originalReadContext
-                    model.currentScope == Scope() && model.state.value.savedCopy == null &&
-                        model.state.value.lastSuccessAt != null && actor != null && repository.isCurrent(actor) &&
-                        actor.committedSnapshot == committed
+            } finally {
+                val latest = navigation.capture()
+                val ownedRevision = latestOwnedNavigationRevision
+                if (ownedRevision != null && latest.revision == ownedRevision) {
+                    when (val restore = navigation.rememberScope(ownedRevision, owner.serverId, savedDashboardScope)) {
+                        is com.lateapex.collie.data.NavigationMutationResult.Committed -> assertEquals(
+                            "Revision-CAS restores the exact captured dashboard scope hint", savedDashboardScope,
+                            navigation.capture().scopes[owner.serverId])
+                        is com.lateapex.collie.data.NavigationMutationResult.Conflict -> assertEquals(
+                            "Concurrent navigation state is preserved", restore.current, navigation.capture())
+                    }
+                } else if (latest.revision != originalNavigation.revision) {
+                    assertTrue("A newer operator navigation revision is preserved", latest.revision >
+                        (ownedRevision ?: originalNavigation.revision))
                 }
             }
             samePair()
@@ -835,10 +928,18 @@ class PhysicalStockOrganizationAcceptanceTest {
         val originalFavorite = live.root in beforeFolders.favourites
 
         try {
-            ActivityScenario.launch<NewActivity>(NewActivity.intent(live.app, live.scope)).use { scenario ->
+            ActivityScenario.launch<NewActivity>(PhysicalFixturePaths.ownedIntent(
+                NewActivity.intent(live.app, live.scope), live.owner, NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope))).use { scenario ->
+                scenario.onActivity { PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope), null) }
             await(scenario, "native New screen loads its actual folder choices") { activity ->
                 radioChoices(activity).any { it.text.toString() == candidate.label } &&
                     activity.findViewById<View>(android.R.id.content).isShown
+            }
+            scenario.onActivity {
+                val accepted = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(it, "contextKey"))
+                PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope), accepted)
             }
             scenario.onActivity { activity ->
                 val target = radioChoices(activity).single { it.text.toString() == candidate.label }
@@ -908,14 +1009,14 @@ class PhysicalStockOrganizationAcceptanceTest {
         }
         val restoredActor = requireNotNull(live.repository.readContext(live.scope, null)) { "Native New page must retain a current scoped read actor" }
         assertTrue("Native folder interaction must retain its current actor", live.repository.isCurrent(restoredActor))
-        assertTrue("Native folder interaction must preserve the exact installed connection", live.app.container.connectionStore.connection.value === live.connection)
+        assertTrue("Native folder interaction must preserve the exact installed connection", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
         val restoredFolders = runBlocking { live.repository.folders(live.scope, restoredActor) }
         assertTrue("After native favourite restore the host folder list remains readable", restoredFolders is ApiResult.Success)
         val finalFolders = (restoredFolders as ApiResult.Success).value
         assertEquals("Favorite acceptance must restore the fixture path's original favourite state", originalFavorite,
             live.root in finalFolders.favourites)
         assertTrue("Removing a test favourite must leave the fixture in Recent", originalFavorite || live.root in finalFolders.recent)
-        assertTrue("Native folder acceptance must preserve the original pairing", live.app.container.connectionStore.connection.value === live.connection)
+        assertTrue("Native folder acceptance must preserve the original pairing", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
     }
 
     private fun focusThroughNativePaneActions(activity: PaneActivity) {
@@ -956,10 +1057,10 @@ class PhysicalStockOrganizationAcceptanceTest {
             activity.intent.getStringExtra(PaneActivity.EXTRA_SESSION)?.takeIf(String::isNotBlank),
         )
         val paneId = requireNotNull(activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID))
-        val actor = requireNotNull(app.container.repository.readContext(scope, paneId))
-        val result = runBlocking { app.container.repository.snapshot(scope, actor) }
+        val actor = requireNotNull(PhysicalFixturePaths.repository(app).readContext(scope, paneId))
+        val result = runBlocking { PhysicalFixturePaths.repository(app).snapshot(scope, actor) }
         assertTrue("Current live tab inventory must be readable", result is ApiResult.Success)
-        assertTrue("Current pane actor must remain admitted for tab actions", app.container.repository.isCurrent(actor))
+        assertTrue("Current pane actor must remain admitted for tab actions", PhysicalFixturePaths.repository(app).isCurrent(actor))
         return (result as ApiResult.Success).value
     }
 
@@ -1029,13 +1130,18 @@ class PhysicalStockOrganizationAcceptanceTest {
     private fun radioChoices(activity: NewActivity): List<RadioButton> = descendants(activity.findViewById(android.R.id.content))
         .filterIsInstance<RadioButton>().filter { it.isShown }
 
-    private fun paneIntent(live: Live, paneId: String, title: String?, cwd: String?, agent: String = "shell") = Intent(live.app, PaneActivity::class.java)
+    private fun dashboardIntent(app: CollieApplication, owner: PhysicalFixturePaths.Owner, scope: Scope) =
+        PhysicalFixturePaths.ownedIntent(Intent(app, DashboardActivity::class.java), owner,
+            NavigationTarget(NavigationTargetKind.SERVER_HOME, scope))
+
+    private fun paneIntent(live: Live, paneId: String, title: String?, cwd: String?, agent: String = "shell") = PhysicalFixturePaths.ownedIntent(Intent(live.app, PaneActivity::class.java)
         .putExtra(PaneActivity.EXTRA_PANE_ID, paneId)
         .putExtra(PaneActivity.EXTRA_AGENT, agent)
         .putExtra(PaneActivity.EXTRA_HOST, live.scope.host)
         .putExtra(PaneActivity.EXTRA_SESSION, live.scope.session)
         .putExtra(PaneActivity.EXTRA_TITLE, title ?: "Disposable stock organization fixture")
-        .putExtra(PaneActivity.EXTRA_CWD, cwd)
+        .putExtra(PaneActivity.EXTRA_CWD, cwd), live.owner,
+        NavigationTarget(NavigationTargetKind.PANE, live.scope, subjectId = paneId))
 
     private fun awaitSnapshot(live: Live, subject: String, checkpoint: String, ready: (SnapshotResponse) -> Boolean): SnapshotResponse {
         val deadline = SystemClock.uptimeMillis() + WAIT_MS
@@ -1084,7 +1190,15 @@ class PhysicalStockOrganizationAcceptanceTest {
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
                 val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
                     .filterIsInstance<PaneActivity>().singleOrNull()
-                if (activity != null && ready(activity)) found = activity
+                if (activity != null) {
+                    val actor = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext
+                    if (actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) && ready(activity)) {
+                        val app = activity.application as CollieApplication
+                        val target = requireNotNull(PhysicalFixturePaths.existingActivityDestination(activity).target)
+                        PhysicalFixturePaths.assertPaneActivityOwner(activity, PhysicalFixturePaths.lane(app).owner, target)
+                        found = activity
+                    }
+                }
             }
             found?.let { return it }
             SystemClock.sleep(100)

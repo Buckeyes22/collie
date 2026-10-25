@@ -15,6 +15,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
+// Standalone store contracts construct their own cipher and journals; no app startup graph.
+@org.robolectric.annotation.Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class LaunchIntentStoreTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
@@ -42,6 +44,90 @@ class LaunchIntentStoreTest {
         assertEquals(ReserveIntentResult.Mismatch, restored.reserve(intent(canonicalBody = "{\"run\":\"other\"}")))
         assertEquals(ReserveIntentResult.Mismatch, restored.reserve(intent(host = "other-host")))
         assertEquals(ReserveIntentResult.Mismatch, restored.reserve(intent.copy(targetIdentity = "workspace-other")))
+    }
+
+    @Test
+    fun savedServerLaunchRecordsPartitionSameRequestIdAndRetireOnlyTheirRoute() {
+        val store = LaunchIntentStore(context, cipher, Json)
+        val original = intent()
+        val owner = ScopedCustodyOwner(original.origin, original.mount, original.pairedDeviceIdentity)
+        val incarnation = "00000000-0000-0000-0000-000000000001"
+        val routeA = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), incarnation, owner)
+        val routeB = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), incarnation, owner)
+        val bodyA = "{\"command\":\"A\"}"
+        val bodyB = "{\"command\":\"B\"}"
+        val exactA = original.copy(canonicalBody = bodyA, bodySha256 = LaunchIntentStore.sha256(bodyA))
+        val exactB = original.copy(canonicalBody = bodyB, bodySha256 = LaunchIntentStore.sha256(bodyB))
+
+        assertTrue(store.reserve(routeA, exactA) is ReserveIntentResult.Reserved)
+        assertTrue(store.reserve(routeB, exactB) is ReserveIntentResult.Reserved)
+        assertNull(store.get(original.requestId)) // Legacy APIs never adopt routed recovery.
+        assertEquals(exactA, store.get(routeA, original.requestId)?.intent?.copy(credentialIncarnation = null, savedServerRoute = null))
+        assertEquals(exactB, store.get(routeB, original.requestId)?.intent?.copy(credentialIncarnation = null, savedServerRoute = null))
+        assertNotNull(store.transition(routeA, original.requestId, exactA.bodySha256, LaunchIntentState.unknown))
+        assertEquals(LaunchIntentState.pending, store.get(routeB, original.requestId)?.state)
+        assertEquals(1, store.retireSavedServer(routeA))
+        assertNull(store.get(routeA, original.requestId))
+        assertFalse(store.reserve(routeA, exactA) is ReserveIntentResult.Reserved)
+        assertEquals(exactB, store.get(routeB, original.requestId)?.intent?.copy(credentialIncarnation = null, savedServerRoute = null))
+        val restored = LaunchIntentStore(context, cipher, Json)
+        assertFalse(restored.reserve(routeA, exactA) is ReserveIntentResult.Reserved)
+        assertEquals(LaunchIntentState.unknown, restored.get(routeB, original.requestId)?.state)
+    }
+
+    @Test
+    fun sameServerIncarnationWithDifferentOriginalOwnerKeepsIndependentLaunchRecordsAndRetirement() {
+        val store = LaunchIntentStore(context, cipher, Json)
+        val base = intent()
+        val serverId = com.lateapex.collie.domain.ServerId.random()
+        val incarnation = "00000000-0000-4000-8000-000000000001"
+        val routeA = SavedServerCustodyRoute(serverId, incarnation,
+            ScopedCustodyOwner(base.origin, base.mount, base.pairedDeviceIdentity))
+        val otherIdentity = "other-phone-identity"
+        val routeB = SavedServerCustodyRoute(serverId, incarnation,
+            ScopedCustodyOwner(base.origin, base.mount, otherIdentity))
+        val a = base.copy(savedServerRoute = routeA, credentialIncarnation = incarnation)
+        val b = base.copy(pairedDeviceIdentity = otherIdentity, savedServerRoute = routeB, credentialIncarnation = incarnation)
+        assertTrue(store.reserve(routeA, a) is ReserveIntentResult.Reserved)
+        assertTrue(store.reserve(routeB, b) is ReserveIntentResult.Reserved)
+        assertEquals(1, store.retireSavedServer(routeA))
+        val restored = LaunchIntentStore(context, cipher, Json)
+        assertNull(restored.get(routeA, a.requestId))
+        assertEquals(LaunchIntentState.unknown, restored.get(routeB, b.requestId)?.state)
+        assertTrue(restored.reserve(routeA, a) == ReserveIntentResult.Retired)
+    }
+
+    @Test
+    fun routeTombstonesNeverEvictAndExhaustionRefusesAnotherRoute() {
+        val authenticated = AuthenticatedLaunchIntentFixtureCipher()
+        val store = LaunchIntentStore(context, authenticated, Json)
+        val base = intent()
+        val owner = ScopedCustodyOwner(base.origin, base.mount, base.pairedDeviceIdentity)
+        val routes = (0 until 128).map { index ->
+            SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), "00000000-0000-4000-8000-000000000001", owner)
+        }
+        routes.forEach { store.retireSavedServer(it) }
+        val reopened = LaunchIntentStore(context, authenticated, Json)
+        val blocked = base.copy(savedServerRoute = routes.first(), credentialIncarnation = routes.first().credentialIncarnation)
+        assertEquals(ReserveIntentResult.Retired, reopened.reserve(routes.first(), blocked))
+        val overflow = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), routes.first().credentialIncarnation, owner)
+        assertTrue(runCatching { reopened.retireSavedServer(overflow) }.isFailure)
+        assertEquals(ReserveIntentResult.Retired, LaunchIntentStore(context, authenticated, Json).reserve(routes.first(), blocked))
+    }
+
+    @Test
+    fun legacyLaunchIntentBlocksRoutedScopeWithoutBeingAdopted() {
+        val store = LaunchIntentStore(context, cipher, Json)
+        val legacy = intent()
+        val owner = ScopedCustodyOwner(legacy.origin, legacy.mount, legacy.pairedDeviceIdentity)
+        val route = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(),
+            "00000000-0000-0000-0000-000000000001", owner)
+        assertTrue(store.reserve(legacy) is ReserveIntentResult.Reserved)
+        val routed = legacy.copy(requestId = "22222222-2222-4222-8222-222222222222")
+        assertTrue(store.reserve(route, routed) is ReserveIntentResult.Unresolved)
+        assertTrue(store.all(route).isEmpty())
+        assertNull(store.get(route, legacy.requestId))
+        assertEquals(legacy, store.get(legacy.requestId)?.intent)
     }
 
     @Test

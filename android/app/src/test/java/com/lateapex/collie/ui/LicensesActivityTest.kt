@@ -35,7 +35,7 @@ class LicensesActivityTest {
             .edit()
             .clear()
             .commit()
-        (context.applicationContext as CollieApplication).container.connectionStore.clear()
+        assertTrue((context.applicationContext as CollieApplication).container.serverRegistry.capture().records.isEmpty())
     }
 
     @Test

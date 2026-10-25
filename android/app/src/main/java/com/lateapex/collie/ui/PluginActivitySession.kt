@@ -2,7 +2,9 @@ package com.lateapex.collie.ui
 
 import android.os.Bundle
 import com.lateapex.collie.data.CollieRepository
+import com.lateapex.collie.data.SavedServerCustodyRoute
 import com.lateapex.collie.data.ScopedReadContext
+import com.lateapex.collie.data.savedServerCustodyRoute
 import com.lateapex.collie.domain.Scope
 
 /** Process-local write actor plus a strictly read-only actor for matching durable receipts. */
@@ -17,7 +19,8 @@ internal class PluginActivitySession(
     private val receiptActorCache = PluginReceiptActorCache(receiptActor)
 
     fun isWriteCurrent(repository: CollieRepository): Boolean =
-        actor?.let(repository::isCurrent) == true && Scope(host = repository.selectedScope.value.host) == scope
+        actor?.let { repository.isCurrent(it) && it.key.host == scope.host && it.key.session == scope.session &&
+            it.savedServerCustodyRoute() == receiptOwner?.savedServerRoute } == true
 
     /** Process-restored sessions have no write actor; only this fingerprint-gated GET context. */
     fun receiptContext(repository: CollieRepository): ScopedReadContext? = receiptActorCache.resolve(
@@ -46,6 +49,8 @@ internal class PluginActivitySession(
 
     fun save(outState: Bundle) {
         outState.putString(PLUGIN_OWNER_FINGERPRINT, receiptOwner?.pairedIdentity)
+        outState.putString(PLUGIN_ROUTE_HASH, receiptOwner?.savedServerRoute?.routeHash)
+        outState.putString(PLUGIN_ROUTE_OWNER_HASH, receiptOwner?.savedServerRoute?.ownerHash)
         outState.putStringArrayList(PLUGIN_PENDING_REQUESTS, ArrayList(pendingReceipts.map { (id, kind) -> PendingPluginReceipt(id, kind).encode() }))
     }
 
@@ -82,24 +87,36 @@ internal fun restorePluginActivitySession(
     repository: CollieRepository,
     scope: Scope,
     receiptStore: PluginReceiptStore,
+    expectedRoute: SavedServerCustodyRoute? = null,
 ): PluginActivitySession {
     val savedReceipts = savedState?.getStringArrayList(PLUGIN_PENDING_REQUESTS).orEmpty()
         .asSequence().mapNotNull(PendingPluginReceipt::parse).take(MAX_PENDING_REQUESTS).toList()
     val retainedSession = retained as? PluginActivitySession
     if (retainedSession != null) {
+        if (retainedSession.scope != scope || retainedSession.receiptOwner?.savedServerRoute != expectedRoute) {
+            return PluginActivitySession(scope, null, null, null, linkedMapOf(), receiptStore)
+        }
         savedReceipts.forEach { retainedSession.track(it.requestId, it.kind) }
         return retainedSession
     }
 
     if (savedState == null) {
-        val actor = repository.readContext(scope)
-        val owner = actor?.key?.pairedDeviceIdentity?.let { PluginReceiptOwner.create(it, scope) }
+        val candidate = repository.readContext(scope)
+        val actor = candidate?.takeIf { it.savedServerCustodyRoute() == expectedRoute }
+        val owner = actor?.let { PluginReceiptOwner.from(it, scope) }
         val pending = linkedMapOf<String, PluginReceiptKind>().apply { putAll(owner?.let(receiptStore::pending).orEmpty()) }
         return PluginActivitySession(scope, actor, actor, owner, pending, receiptStore)
     }
 
     val pairedIdentity = savedState.getString(PLUGIN_OWNER_FINGERPRINT)
-    val owner = pairedIdentity?.let { PluginReceiptOwner.create(it, scope) }
+    val savedRouteHash = savedState.getString(PLUGIN_ROUTE_HASH)
+    val savedRouteOwnerHash = savedState.getString(PLUGIN_ROUTE_OWNER_HASH)
+    val routeStateMatches = if (expectedRoute == null) savedRouteHash == null && savedRouteOwnerHash == null
+        else savedRouteHash == expectedRoute.routeHash && savedRouteOwnerHash == expectedRoute.ownerHash
+    val owner = pairedIdentity?.takeIf { routeStateMatches }?.let {
+        if (expectedRoute == null) PluginReceiptOwner.create(it, scope)
+        else PluginReceiptOwner.create(it, scope, expectedRoute)
+    }
     val candidate = repository.readContext(scope)
     val receiptActor = matchingCommittedPluginReceiptActor(owner, candidate)
         ?.takeIf(repository::isCurrent)
@@ -119,7 +136,22 @@ internal fun matchingCommittedPluginReceiptActor(
     candidate: ScopedReadContext?,
 ): ScopedReadContext? = candidate?.takeIf { owner?.matches(it, requireCommitted = true) == true }
 
+/** Build the inert receipt route from the Activity's already resolved immutable destination. */
+internal fun pluginReceiptRoute(
+    destination: ActivityServerDestination,
+    repository: CollieRepository,
+    scope: Scope,
+): SavedServerCustodyRoute? {
+    val context = repository.readContext(scope) ?: return null
+    val route = context.savedServerCustodyRoute()
+    val serverId = destination.serverId ?: return null
+    val resolvedRoute = route ?: return null
+    return resolvedRoute.takeIf { it.serverId == serverId && it.credentialIncarnation == destination.credentialIncarnation }
+}
+
 internal const val PLUGIN_PENDING_REQUESTS = "host_plugin_pending_request_ids"
 internal const val PLUGIN_OWNER_FINGERPRINT = "host_plugin_pairing_fingerprint"
+internal const val PLUGIN_ROUTE_HASH = "host_plugin_saved_route_hash"
+internal const val PLUGIN_ROUTE_OWNER_HASH = "host_plugin_saved_route_owner_hash"
 private val PLUGIN_REQUEST_ID = Regex("[A-Za-z0-9_-]{1,128}")
 private const val MAX_PENDING_REQUESTS = 32

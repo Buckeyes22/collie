@@ -8,11 +8,16 @@ import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.data.CollieRepository
 import com.lateapex.collie.data.ScopedReadContext
+import com.lateapex.collie.data.DashboardNavigationStore
+import com.lateapex.collie.data.NavigationMutationResult
+import com.lateapex.collie.data.CredentialPublicationFence
+import com.lateapex.collie.data.DeferredNavigationMutation
 import com.lateapex.collie.data.custodyOwner
 import com.lateapex.collie.data.StoredLaunchIntent
 import com.lateapex.collie.domain.DeviceLabel
 import com.lateapex.collie.domain.PollingBackoff
 import com.lateapex.collie.domain.Scope
+import com.lateapex.collie.domain.ServerId
 import com.lateapex.collie.network.retiresPairing
 import com.lateapex.collie.network.ApiFailure
 import com.lateapex.collie.network.ApiResult
@@ -30,12 +35,16 @@ import com.lateapex.collie.network.WorktreePlanResponse
 import com.lateapex.collie.network.StartTarget
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class MainUiState(
     val configured: Boolean = false,
@@ -62,18 +71,28 @@ data class MainUiState(
     val originalReadContext: ScopedReadContext? = null,
     val savedCopy: com.lateapex.collie.data.SavedCopyProvenance? = null,
     val savedCopyVersion: com.lateapex.collie.data.ScopedCustodyVersion? = null,
+    val dashboardScopeSaveFailed: Boolean = false,
 ) {
     val panes: List<PaneSummary>
         get() = snapshot?.let { it.agents + it.shellPanes }.orEmpty()
 }
 
-class MainViewModel @JvmOverloads constructor(
+class MainViewModel internal constructor(
     application: Application,
-    repositoryOverride: CollieRepository? = null,
+    private val repository: CollieRepository,
     preserveInitialSubject: Boolean = false,
+    initialScope: Scope? = null,
+    private val persistDashboardScope: Boolean = true,
+    private val dashboardNavigation: DashboardNavigationStore? = null,
+    private val dashboardServerId: ServerId? = null,
+    private val scopePersistenceDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
 ) : AndroidViewModel(application) {
-    private val repository: CollieRepository = repositoryOverride
-        ?: (application as CollieApplication).container.repository
+    // A retained saved dashboard never adopts a replacement credential while preparing a hint.
+    private val dashboardCredential = dashboardServerId?.let {
+        repository.connection.value?.let { connection ->
+            repository.committedIncarnationFor(connection)?.let { incarnation -> connection to incarnation }
+        }
+    }
     private val mutableState = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = mutableState.asStateFlow()
     val currentScope: Scope get() = repository.selectedScope.value
@@ -85,6 +104,25 @@ class MainViewModel @JvmOverloads constructor(
     private val pollingBackoff = PollingBackoff()
     private val scopeBackStack = ScopeBackStack()
     private val nativePreferences = NativePreferences(application)
+    private val navigationRevision = java.util.concurrent.atomic.AtomicLong(
+        dashboardNavigation?.let { runCatching { it.capture().revision }.getOrDefault(0L) } ?: 0L,
+    )
+    private val navigationObserver = dashboardNavigation?.let { navigation ->
+        runCatching {
+            navigation.observe { capture -> navigationRevision.updateAndGet { maxOf(it, capture.revision) } }
+        }.getOrNull()
+    }
+    private val scopePersistenceMutex = Mutex()
+    private data class ScopeWrite(val epoch: Long, val presentationEpoch: Long, val scope: Scope,
+        val revision: Long, val actor: ScopedReadContext)
+    private val scopeWriteLock = Any()
+    private var scopeWriteEpoch = 0L
+    private var scopePresentationEpoch = 0L
+    private var scopeWritesClosed = false
+    private var latestScopeWrite: ScopeWrite? = null
+    // One exact immediate predecessor is enough: each gesture observes all completed own writes.
+    // A foreign revision can never be substituted for either endpoint of this link.
+    private var lastOwnScopeCommit: Pair<Long, Long>? = null
     private var scopeValidationPending = true
     private var observedConnection = repository.connection.value
 
@@ -102,6 +140,15 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     private val authorityRegistration = repository.onAuthorityRetired { event ->
+        synchronized(scopeWriteLock) {
+            // Ordinary failed reads report a visible refusal without retiring their actor.
+            // They cannot discard a pending, still-admitted local scope preference.
+            if (event.retiresReadActor && latestScopeWrite?.actor?.let { event.affects(it) } == true) {
+                latestScopeWrite = null
+                if (event.reason != com.lateapex.collie.data.AuthorityInvalidation.SCOPE_CHANGED) lastOwnScopeCommit = null
+                scopePresentationEpoch = Math.addExact(scopePresentationEpoch, 1L)
+            }
+        }
         withRetirementOnMain(event, { originalContext }) {
             val reason = event.reason
             if (reason == com.lateapex.collie.data.AuthorityInvalidation.ACCESS_FROZEN) {
@@ -188,44 +235,54 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     override fun onCleared() {
-        authorityRegistration.close()
-        savedRetirement.close()
+        synchronized(scopeWriteLock) {
+            scopeWritesClosed = true
+            latestScopeWrite = null
+            lastOwnScopeCommit = null
+        }
+        navigationObserver?.close()
+        authorityRegistration?.close()
+        savedRetirement?.close()
         savedClear?.close()
         super.onCleared()
     }
 
     init {
-        if (!preserveInitialSubject) repository.selectSubject(nativePreferences.dashboardScope, null)
-        syncConnection()
-        viewModelScope.launch {
-            restoreSavedDashboard()
-            repository.offlineContentStore?.changes?.collectLatest { if (mutableState.value.savedCopy != null) restoreSavedDashboard() }
-        }
-        viewModelScope.launch {
-            repository.connection.collectLatest { connection ->
-                val adopted = originalContext?.takeIf { !repository.isActorRetired(it) }
-                if (adopted != null && adopted.connection !== connection) return@collectLatest
-                val changed = connection != observedConnection && adopted?.connection !== connection
-                observedConnection = connection
-                if (changed) {
-                    configRequested = false
-                    scopeValidationPending = true
-                }
-                val previous = if (changed) mutableState.value.copy(
-                    snapshot = null, mux = null, muxName = null, launchers = null, lastSuccessAt = null,
-                    refreshing = false, refreshNotice = null,
-                ) else mutableState.value
-                val revoked = previous.configured && previous.paired && connection?.isPaired == false
-                mutableState.value = previous.copy(
-                    configured = connection != null,
-                    origin = connection?.origin?.value,
-                    label = connection?.label,
-                    paired = connection?.isPaired == true,
-                    writeAuthorized = repository.writesAllowed(),
-                    pairingRequired = revoked || (previous.pairingRequired && connection?.isPaired != true),
-                )
+
+            if (!preserveInitialSubject) repository.selectSubject(initialScope ?:
+                dashboardServerId?.let { runCatching { dashboardNavigation?.capture()?.scopes?.get(it) }.getOrNull() }
+                ?: initialScope ?: Scope(), null)
+            syncConnection()
+            viewModelScope.launch {
+                restoreSavedDashboard()
+                repository.offlineContentStore?.changes?.collectLatest { if (mutableState.value.savedCopy != null) restoreSavedDashboard() }
             }
-        }
+            viewModelScope.launch {
+                repository.connection.collectLatest { connection ->
+                    val adopted = originalContext?.takeIf { !repository.isActorRetired(it) }
+                    if (adopted != null && adopted.connection !== connection) return@collectLatest
+                    val changed = connection != observedConnection && adopted?.connection !== connection
+                    observedConnection = connection
+                    if (changed) {
+                        configRequested = false
+                        scopeValidationPending = true
+                    }
+                    val previous = if (changed) mutableState.value.copy(
+                        snapshot = null, mux = null, muxName = null, launchers = null, lastSuccessAt = null,
+                        refreshing = false, refreshNotice = null,
+                    ) else mutableState.value
+                    val revoked = previous.configured && previous.paired && connection?.isPaired == false
+                    mutableState.value = previous.copy(
+                        configured = connection != null,
+                        origin = connection?.origin?.value,
+                        label = connection?.label,
+                        paired = connection?.isPaired == true,
+                        writeAuthorized = repository.writesAllowed(),
+                        pairingRequired = revoked || (previous.pairingRequired && connection?.isPaired != true),
+                    )
+                }
+            }
+
     }
 
     fun startPolling(refreshBridge: Boolean = true) {
@@ -247,95 +304,11 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     fun stopPolling() {
+        // A valid scope gesture may finish its original persistence CAS while stopped, but its
+        // delayed acknowledgment cannot publish into a later presentation of this ViewModel.
+        synchronized(scopeWriteLock) { scopePresentationEpoch = Math.addExact(scopePresentationEpoch, 1L) }
         pollingJob?.cancel()
         pollingJob = null
-    }
-
-    fun connectReadOnly(origin: String, label: String) {
-        val labelError = validateLabel(label)
-        if (labelError != null) {
-            mutableState.value = mutableState.value.copy(error = labelError)
-            return
-        }
-        viewModelScope.launch {
-            mutableState.value = mutableState.value.copy(loading = true, error = null)
-            val probe = try {
-                repository.probe(origin, label.trim())
-            } catch (error: IllegalArgumentException) {
-                mutableState.value = mutableState.value.copy(loading = false, error = originError(error))
-                return@launch
-            }
-            when (probe) {
-                is ApiResult.Success -> {
-                    repository.connectReadOnly(origin, label.trim())
-                    scopeValidationPending = true
-                    syncConnection()
-                    loadSnapshot(isManual = true)
-                    startPolling()
-                }
-                is ApiResult.Failure -> mutableState.value = mutableState.value.copy(
-                    loading = false,
-                    error = describe(getApplication<Application>().resources, probe.error),
-                )
-                is ApiResult.NotModified -> mutableState.value = mutableState.value.copy(
-                    loading = false,
-                    error = getApplication<Application>().getString(R.string.health_empty),
-                )
-            }
-        }
-    }
-
-    fun pair(origin: String, label: String, code: String, admission: (() -> Boolean)? = null) {
-        val labelError = validateLabel(label)
-        if (labelError != null) {
-            mutableState.value = mutableState.value.copy(error = labelError)
-            return
-        }
-        if (code.isBlank()) {
-            mutableState.value = mutableState.value.copy(
-                error = getApplication<Application>().getString(R.string.pairing_code_required),
-            )
-            return
-        }
-        viewModelScope.launch {
-            mutableState.value = mutableState.value.copy(loading = true, error = null)
-            val result = try {
-                repository.pair(origin, label.trim(), code.trim(), admission)
-            } catch (error: IllegalArgumentException) {
-                mutableState.value = mutableState.value.copy(loading = false, error = originError(error))
-                return@launch
-            }
-            when (result) {
-                is ApiResult.Success -> when (val pair = result.value) {
-                    is PairResult.Paired -> {
-                        scopeValidationPending = true
-                        syncConnection()
-                        loadSnapshot(isManual = true)
-                        startPolling()
-                    }
-                    is PairResult.Refused -> mutableState.value = mutableState.value.copy(
-                        loading = false,
-                        error = getApplication<Application>().getString(R.string.pairing_refused, pair.reason),
-                    )
-                }
-                is ApiResult.Failure -> mutableState.value = mutableState.value.copy(
-                    loading = false,
-                    error = if (
-                        result.error is ApiFailure.Timeout ||
-                        result.error is ApiFailure.Network ||
-                        result.error is ApiFailure.Protocol
-                    ) {
-                        getApplication<Application>().getString(R.string.pairing_uncertain)
-                    } else {
-                        describe(getApplication<Application>().resources, result.error)
-                    },
-                )
-                is ApiResult.NotModified -> mutableState.value = mutableState.value.copy(
-                    loading = false,
-                    error = getApplication<Application>().getString(R.string.pairing_empty),
-                )
-            }
-        }
     }
 
     fun refresh(expectedContext: ScopedReadContext? = null) {
@@ -405,9 +378,10 @@ class MainViewModel @JvmOverloads constructor(
     }
 
     private fun applyScope(scope: Scope) {
+        val gestureRevision = navigationRevision.get()
         stopPolling()
         repository.selectScope(scope)
-        nativePreferences.dashboardScope = scope
+        if (persistDashboardScope) rememberDashboardScope(scope, gestureRevision)
         configRequested = false
         mutableState.value = mutableState.value.copy(
             loading = true,
@@ -422,23 +396,99 @@ class MainViewModel @JvmOverloads constructor(
         startPolling()
     }
 
+    private fun rememberDashboardScope(scope: Scope, gestureRevision: Long = navigationRevision.get()): Job? {
+        val serverId = dashboardServerId
+        val navigation = dashboardNavigation
+        if (serverId == null) return null
+        if (navigation == null) {
+            mutableState.update { it.copy(dashboardScopeSaveFailed = true) }
+            return null
+        }
+        val credential = dashboardCredential ?: return null
+        val actor = repository.readContext(scope, null)?.takeIf {
+            it.committedServerId == serverId && it.connection === credential.first &&
+                it.connectionIncarnation == credential.second
+        } ?: return null
+        val request = synchronized(scopeWriteLock) {
+            if (scopeWritesClosed) return null
+            scopeWriteEpoch = Math.addExact(scopeWriteEpoch, 1L)
+            ScopeWrite(scopeWriteEpoch, scopePresentationEpoch, scope, gestureRevision, actor).also {
+                latestScopeWrite = it
+                mutableState.update { state -> state.copy(dashboardScopeSaveFailed = false) }
+            }
+        }
+        // Freeze the gesture's revision before dispatch. A delayed task must not borrow a newer
+        // revision observed from another task, even when both tasks display the same saved ID.
+        return viewModelScope.launch(scopePersistenceDispatcher) {
+            scopePersistenceMutex.withLock {
+                val expectedRevision = synchronized(scopeWriteLock) {
+                    if (scopeWritesClosed || latestScopeWrite?.epoch != request.epoch) return@withLock
+                    lastOwnScopeCommit?.takeIf { it.first == request.revision }?.second ?: request.revision
+                }
+                var deferred: DeferredNavigationMutation? = null
+                runCatching {
+                    repository.acknowledgeLocalCustody(request.actor) {
+                        CredentialPublicationFence.withLock {
+                            // Credential replacement may have won before the fence was acquired.
+                            if (!repository.isCurrent(request.actor)) false else {
+                                deferred = navigation.rememberScopeDeferred(expectedRevision, serverId, request.scope)
+                                val committed = deferred?.result as? NavigationMutationResult.Committed
+                                if (committed != null) synchronized(scopeWriteLock) {
+                                    navigationRevision.updateAndGet { maxOf(it, committed.capture.revision) }
+                                    if (!scopeWritesClosed && committed.capture.revision > expectedRevision) {
+                                        lastOwnScopeCommit = expectedRevision to committed.capture.revision
+                                    }
+                                }
+                                true
+                            }
+                        }
+                    }
+                }
+                // No store observer is invoked inside repository or credential admission.
+                deferred?.publish()
+                val result = deferred?.result
+                if (result is NavigationMutationResult.Conflict) {
+                    navigationRevision.updateAndGet { maxOf(it, result.current.revision) }
+                }
+                runCatching {
+                    repository.acknowledgeLocalCustody(request.actor) {
+                        CredentialPublicationFence.withLock {
+                            if (!repository.isCurrent(request.actor)) false else synchronized(scopeWriteLock) {
+                                if (!scopeWritesClosed && latestScopeWrite?.epoch == request.epoch &&
+                                    scopePresentationEpoch == request.presentationEpoch && repository.selectedScope.value == request.scope) {
+                                    mutableState.update { it.copy(dashboardScopeSaveFailed = result !is NavigationMutationResult.Committed) }
+                                }
+                                true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun disconnect() {
+        val gestureRevision = navigationRevision.get()
         stopPolling()
         scopeBackStack.clear()
-        nativePreferences.dashboardScope = Scope()
         repository.selectScope(Scope())
+        val actor = if (dashboardServerId != null) repository.readContext(Scope(), null) else null
+        val scopeWrite = if (persistDashboardScope) rememberDashboardScope(Scope(), gestureRevision) else null
         scopeValidationPending = true
         viewModelScope.launch {
-            repository.disconnect()
+            // Finish the original owner's hint reset before deliberately retiring that owner.
+            scopeWrite?.join()
+            if (actor == null || !repository.disconnect(actor)) return@launch
             configRequested = false
             mutableState.value = MainUiState()
         }
     }
 
-    suspend fun createWorkspace(label: String?, cwd: String?, scope: Scope = currentScope): ApiResult<CreateResponse> =
-        repository.createWorkspace(scope = scope, label = label, cwd = cwd)
+    suspend fun createWorkspace(label: String?, cwd: String?, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null): ApiResult<CreateResponse> =
+        repository.createWorkspace(scope = scope, label = label, cwd = cwd, expectedContext = expectedContext)
 
-    suspend fun launch(command: String): ApiResult<CreateResponse> = repository.launch(command)
+    suspend fun launch(command: String, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null): ApiResult<CreateResponse> =
+        repository.launch(command, scope, expectedContext = expectedContext)
 
     suspend fun launchIntent(
         target: StartTarget,
@@ -446,25 +496,26 @@ class MainViewModel @JvmOverloads constructor(
         cwd: String?,
         confirmedNoPrompts: Boolean,
         scope: Scope = currentScope,
+        expectedContext: ScopedReadContext? = null,
     ): ApiResult<CreateResponse> {
-        val actor = repository.readContext(scope)
-        val result = repository.startLaunchIntent(scope, target, requestId, cwd, confirmedNoPrompts)
+        val actor = expectedContext ?: repository.readContext(scope)
+        val result = repository.startLaunchIntent(scope, target, requestId, cwd, confirmedNoPrompts, actor)
         if (actor != null && !repository.isCurrent(actor)) return staleScopeResult()
         if (scope == currentScope) refreshLaunchIntentState(scope)
         return result
     }
 
-    suspend fun retryLaunchIntent(requestId: String, scope: Scope = currentScope): ApiResult<CreateResponse> {
-        val actor = repository.readContext(scope)
-        val result = repository.retryLaunchIntent(scope, requestId)
+    suspend fun retryLaunchIntent(requestId: String, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null): ApiResult<CreateResponse> {
+        val actor = expectedContext ?: repository.readContext(scope)
+        val result = repository.retryLaunchIntent(scope, requestId, actor)
         if (actor != null && !repository.isCurrent(actor)) return staleScopeResult()
         if (scope == currentScope) refreshLaunchIntentState(scope)
         return result
     }
 
-    fun abandonLaunchIntent(requestId: String, scope: Scope = currentScope): ApiResult<ActionResponse> {
-        val actor = repository.readContext(scope)
-        val result = repository.abandonLaunchIntent(scope, requestId)
+    fun abandonLaunchIntent(requestId: String, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null): ApiResult<ActionResponse> {
+        val actor = expectedContext ?: repository.readContext(scope)
+        val result = repository.abandonLaunchIntent(scope, requestId, actor)
         if (actor != null && !repository.isCurrent(actor)) return staleScopeResult()
         if (scope == currentScope) refreshLaunchIntentState(scope)
         return result
@@ -488,9 +539,9 @@ class MainViewModel @JvmOverloads constructor(
         return result
     }
 
-    suspend fun retryWorktreeIntent(requestId: String, scope: Scope = currentScope): ApiResult<WorktreeOpenResponse> {
-        val actor = repository.readContext(scope)
-        val result = repository.retryWorktreeIntent(scope, requestId)
+    suspend fun retryWorktreeIntent(requestId: String, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null): ApiResult<WorktreeOpenResponse> {
+        val actor = expectedContext ?: repository.readContext(scope)
+        val result = repository.retryWorktreeIntent(scope, requestId, actor)
         if (actor != null && !repository.isCurrent(actor)) return staleScopeResult()
         if (scope == currentScope) refreshLaunchIntentState(scope)
         return result
@@ -504,9 +555,9 @@ class MainViewModel @JvmOverloads constructor(
         return result
     }
 
-    suspend fun retryAddedLauncherIntent(requestId: String, scope: Scope = currentScope): ApiResult<AddedLauncherResponse> {
-        val actor = repository.readContext(scope)
-        val result = repository.retryAddedLauncherIntent(scope, requestId)
+    suspend fun retryAddedLauncherIntent(requestId: String, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null): ApiResult<AddedLauncherResponse> {
+        val actor = expectedContext ?: repository.readContext(scope)
+        val result = repository.retryAddedLauncherIntent(scope, requestId, actor)
         if (actor != null && !repository.isCurrent(actor)) return staleScopeResult()
         if (scope == currentScope) refreshLaunchIntentState(scope)
         return result
@@ -573,10 +624,13 @@ class MainViewModel @JvmOverloads constructor(
     suspend fun removeWorktreeIntent(workspaceId: String, requestId: String, planToken: String, force: Boolean, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null, plan: com.lateapex.collie.network.WorktreeRemovePlanResponse? = null): ApiResult<com.lateapex.collie.network.WorktreeRemoveResponse> =
         repository.removeWorktreeIntent(workspaceId, requestId, planToken, force, scope, expectedContext, plan)
 
-    suspend fun retryWorktreeRemovalIntent(requestId: String, scope: Scope = currentScope): ApiResult<com.lateapex.collie.network.WorktreeRemoveResponse> =
-        repository.retryWorktreeRemovalIntent(scope, requestId).also {
-            if (scope == currentScope) refreshLaunchIntentState(scope)
-        }
+    suspend fun retryWorktreeRemovalIntent(requestId: String, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null): ApiResult<com.lateapex.collie.network.WorktreeRemoveResponse> {
+        val actor = expectedContext ?: repository.readContext(scope)
+        val result = repository.retryWorktreeRemovalIntent(scope, requestId, actor)
+        if (actor != null && !repository.isCurrent(actor)) return staleScopeResult()
+        if (scope == currentScope) refreshLaunchIntentState(scope)
+        return result
+    }
 
     fun report(error: String?) {
         mutableState.value = mutableState.value.copy(error = error, snapshotFailed = false, authError = false)
@@ -609,6 +663,7 @@ class MainViewModel @JvmOverloads constructor(
     ) {
         if (!isManual && manualRefreshPending.get()) return
         if (!requestInFlight.compareAndSet(false, true)) return
+        val scopePersistenceRevision = navigationRevision.get()
         try {
             mutableState.value = mutableState.value.copy(
                 loading = mutableState.value.snapshot == null,
@@ -634,7 +689,7 @@ class MainViewModel @JvmOverloads constructor(
                 scopeValidationPending = false
                 if (restore.scope != requestedScope) {
                     repository.selectScope(restore.scope)
-                    nativePreferences.dashboardScope = restore.scope
+                    if (persistDashboardScope) rememberDashboardScope(restore.scope, scopePersistenceRevision)
                     configRequested = false
                     mutableState.value = mutableState.value.copy(launchers = null)
                 }
@@ -730,11 +785,7 @@ class MainViewModel @JvmOverloads constructor(
         return pollingBackoff.delayAfter(base)
     }
 
-    private fun validateLabel(label: String): String? = when {
-        label.isBlank() -> getApplication<Application>().getString(R.string.device_label_required)
-        DeviceLabel.normalize(label).length > DeviceLabel.MAX_CHARS -> getApplication<Application>().getString(R.string.device_label_too_long)
-        else -> null
-    }
+
 
     private fun originError(error: IllegalArgumentException): String =
         error.message?.substringAfter("Invalid Collie origin: ", "")?.takeIf(String::isNotBlank)?.let {

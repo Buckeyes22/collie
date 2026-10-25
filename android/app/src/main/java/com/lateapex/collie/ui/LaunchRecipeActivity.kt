@@ -51,6 +51,7 @@ import kotlinx.serialization.json.jsonPrimitive
 /** Native recipe manager and one-off Run surface; all commands remain host-owned HTTP inputs. */
 class LaunchRecipeActivity : AppCompatActivity() {
     private lateinit var repository: CollieRepository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
     private lateinit var form: LaunchRecipeViewModel
     private lateinit var scope: Scope
     private lateinit var root: LinearLayout
@@ -80,17 +81,26 @@ class LaunchRecipeActivity : AppCompatActivity() {
     private var running = false
     private var mode = MODE_ALL
     private var noticeAfterLoad: String? = null
+    private var modalLease: WorktreeUiLease? = null
+    private var modalActor: ScopedReadContext? = null
+    private var modalDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.prepareEdgeToEdgeContent()
-        if (!::repository.isInitialized) repository = (application as CollieApplication).container.repository
+        val addressed = destination.target
+        if (!destination.available || (intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION) &&
+                addressed?.kind != NavigationTargetKind.NEW_LAUNCH)) {
+            destination.showUnavailable(this)
+            return
+        }
+        repository = destination.repository
         form = ViewModelProvider(this)[LaunchRecipeViewModel::class.java]
-        scope = Scope(
+        scope = addressed?.scope ?: Scope(
             host = intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank),
             session = intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank),
         )
-        mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_ALL
+        mode = intent.getStringExtra(EXTRA_MODE)?.takeIf { it in setOf(MODE_ALL, MODE_RECIPES, MODE_RUN) } ?: MODE_ALL
         buildContent()
         window.applySafeContentInsets(root)
         authoritySubscription = repository.onAuthorityRetired { event ->
@@ -101,7 +111,11 @@ class LaunchRecipeActivity : AppCompatActivity() {
                     // A transport failure freezes writes without retiring the captured actor.
                     // Keep the in-flight token so its durable UNKNOWN acknowledgement can render.
                     val actorRetired = reason != AuthorityInvalidation.ACCESS_FROZEN || contextKey?.let(repository::isActorRetired) != false
-                    if (actorRetired) { operation++; running = false }
+                    if (actorRetired) {
+                        operation++; running = false
+                        form.runText = ""; form.cwd = ""
+                        runInput.setText(""); cwdInput.setText("")
+                    }
                     scopedReady = false
                     runCheck = null
                     catalog = null
@@ -138,7 +152,7 @@ class LaunchRecipeActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(this@LaunchRecipeActivity, R.color.collie_foreground))
         }, params())
         scopeLabel = TextView(this).apply {
-            text = getString(R.string.new_machine_scope, scope.host ?: getString(R.string.new_this_machine), scope.session ?: getString(R.string.new_default_session))
+            text = destinationLabel()
             textSize = 13f
             setTextIsSelectable(true)
             setTextColor(ContextCompat.getColor(this@LaunchRecipeActivity, R.color.collie_muted))
@@ -345,7 +359,7 @@ class LaunchRecipeActivity : AppCompatActivity() {
     }
 
     private fun renderRecipeRows() {
-        recipeRows.removeAllViews()
+        wipePluginViews(recipeRows)
         val data = catalog ?: return
         val adding = data.adding
         if (data.launchers.isEmpty() && adding?.off.isNullOrEmpty()) {
@@ -378,7 +392,7 @@ class LaunchRecipeActivity : AppCompatActivity() {
     }
 
     private fun renderRecentRuns() {
-        recentRows.removeAllViews()
+        wipePluginViews(recentRows)
         val recent = catalog?.recentRuns
         if (recent == null) {
             recentRows.addView(label(getString(R.string.recipes_recent_unavailable)), params())
@@ -405,7 +419,7 @@ class LaunchRecipeActivity : AppCompatActivity() {
     }
 
     private fun showPendingIntents() {
-        recoveryRows.removeAllViews()
+        wipePluginViews(recoveryRows)
         ownedUnresolvedIntents().forEach { saved ->
             when (saved.intent.operation) {
                 "launch.run" -> {
@@ -461,8 +475,8 @@ class LaunchRecipeActivity : AppCompatActivity() {
         }
         val warning = if (checked.noPrompts) "\n\n${getString(R.string.recipes_run_no_prompts_warning)}" else ""
         AlertDialog.Builder(this)
-            .setTitle(getString(R.string.recipes_run_confirm_title, scope.host ?: getString(R.string.new_this_machine)))
-            .setMessage(getString(R.string.recipes_run_confirm_body, scope.host ?: getString(R.string.new_this_machine), exactLine, exactCwd ?: catalog?.home.orEmpty()) + warning)
+            .setTitle(getString(R.string.recipes_run_confirm_title, destinationLabel()))
+            .setMessage(getString(R.string.recipes_run_confirm_body, destinationLabel(), exactLine, exactCwd ?: catalog?.home.orEmpty()) + warning)
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(if (checked.noPrompts) R.string.recipes_no_prompt_ack else R.string.recipes_run) { _, _ ->
                 if (!repository.isCurrent(captured) || exactLine != runInput.text.toString() || exactCwd != cwdInput.text.toString().takeIf(String::isNotBlank)) {
@@ -470,7 +484,7 @@ class LaunchRecipeActivity : AppCompatActivity() {
                 }
                 val requestId = UUID.randomUUID().toString()
                 submitRun(captured, exactLine, exactCwd, requestId, checked.noPrompts)
-            }.show()
+            }.create().also { showOwnedDialog(captured, it) }
     }
 
     private fun submitRun(captured: ScopedReadContext, line: String, folder: String?, requestId: String, noPrompts: Boolean) {
@@ -506,11 +520,12 @@ class LaunchRecipeActivity : AppCompatActivity() {
     private fun confirmRetryRun(requestId: String, canonicalBody: String) {
         val captured = contextKey ?: return
         val run = runCatching { Json.parseToJsonElement(canonicalBody).jsonObject["run"]?.jsonPrimitive?.content }.getOrNull().orEmpty()
-        AlertDialog.Builder(this).setTitle(R.string.recipes_run_unknown).setMessage(getString(R.string.recipes_retry_run_confirm) + "\n\n" + run)
+        AlertDialog.Builder(this).setTitle("${destinationLabel()} · ${getString(R.string.recipes_run_unknown)}")
+            .setMessage("${destinationLabel()}\n\n${getString(R.string.recipes_retry_run_confirm)}\n\n$run")
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.recipes_retry_run) { _, _ ->
                 if (repository.isCurrent(captured) && repository.writesAllowed(scope)) retryRun(captured, requestId)
-            }.show()
+            }.create().also { showOwnedDialog(captured, it) }
     }
 
     private fun retryRun(captured: ScopedReadContext, requestId: String) {
@@ -532,7 +547,7 @@ class LaunchRecipeActivity : AppCompatActivity() {
 
     private fun openPane(response: CreateResponse) {
         val pane = response.pane ?: return
-        startActivity(Intent(this, PaneActivity::class.java).apply {
+        val paneIntent = Intent(this, PaneActivity::class.java).apply {
             putExtra(PaneActivity.EXTRA_PANE_ID, pane.paneId)
             putExtra(PaneActivity.EXTRA_HOST, scope.host)
             putExtra(PaneActivity.EXTRA_SESSION, scope.session)
@@ -543,22 +558,25 @@ class LaunchRecipeActivity : AppCompatActivity() {
             putExtra(PaneActivity.EXTRA_TAB_LABEL, pane.tabId)
             putExtra(PaneActivity.EXTRA_STATUS, "unknown")
             putExtra(PaneActivity.EXTRA_FRESH_PANE, true)
-        })
+        }
+        startActivity(destination.putOn(paneIntent, NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = pane.paneId)))
         finish()
     }
 
     private fun chooseRecipe() {
+        val captured = contextKey?.takeIf(repository::isCurrent) ?: return
         val adding = catalog?.adding ?: return
         if (!canWrite() || !LaunchRecipeModel.mayAddRecipe(adding)) return
         val recipes = adding.recipes
         if (recipes.isEmpty()) { status.setText(R.string.recipes_old_server); return }
         AlertDialog.Builder(this).setTitle(R.string.recipes_add).setItems(recipes.map { "${it.label} · ${it.binary}" }.toTypedArray()) { _, index ->
-            chooseRecipeOptions(recipes[index])
-        }.setNegativeButton(android.R.string.cancel, null).show()
+            chooseRecipeOptions(recipes[index], captured)
+        }.setNegativeButton(android.R.string.cancel, null).create().also { showOwnedDialog(captured, it) }
     }
 
-    private fun chooseRecipeOptions(recipe: com.lateapex.collie.network.RecipeWire) {
-        if (recipe.options.isEmpty()) { submitRecipe(recipe, emptyList()); return }
+    private fun chooseRecipeOptions(recipe: com.lateapex.collie.network.RecipeWire, captured: ScopedReadContext) {
+        if (!repository.isCurrent(captured)) return
+        if (recipe.options.isEmpty()) { submitRecipe(recipe, emptyList(), captured); return }
         val checked = BooleanArray(recipe.options.size)
         AlertDialog.Builder(this).setTitle(recipe.label).setMultiChoiceItems(recipe.options.map { it.label }.toTypedArray(), checked) { _, which, value -> checked[which] = value }
             .setNegativeButton(android.R.string.cancel, null)
@@ -568,24 +586,26 @@ class LaunchRecipeActivity : AppCompatActivity() {
                     status.setText(R.string.recipes_exclusive_options)
                     return@setPositiveButton
                 }
-                submitRecipe(recipe, ids)
-            }.show()
+                submitRecipe(recipe, ids, captured)
+            }.create().also { showOwnedDialog(captured, it) }
     }
 
-    private fun submitRecipe(recipe: com.lateapex.collie.network.RecipeWire, optionIds: List<String>) {
+    private fun submitRecipe(recipe: com.lateapex.collie.network.RecipeWire, optionIds: List<String>, captured: ScopedReadContext) {
+        if (!repository.isCurrent(captured)) return
         val noPrompts = recipe.options.any { it.id in optionIds && it.noPrompts }
         val body = buildJsonObject {
             put("requestId", UUID.randomUUID().toString())
             putJsonObject("recipe") { put("harness", recipe.harness); putJsonArray("options") { optionIds.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } } }
         }.toString()
-        val action = { addLauncher(body, confirmedNoPrompts = noPrompts, expectedRecipe = recipe) }
+        val action = { addLauncher(body, confirmedNoPrompts = noPrompts, expectedRecipe = recipe, expectedContext = captured) }
         if (noPrompts) AlertDialog.Builder(this).setTitle(R.string.recipes_no_prompts_confirm_title)
-            .setMessage(getString(R.string.recipes_no_prompts_confirm_body, scope.host ?: getString(R.string.new_this_machine), recipe.binary + " " + recipe.options.filter { it.id in optionIds }.joinToString(" ") { it.args }))
-            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_add_confirm) { _, _ -> action() }.show()
+            .setMessage(getString(R.string.recipes_no_prompts_confirm_body, destinationLabel(), recipe.binary + " " + recipe.options.filter { it.id in optionIds }.joinToString(" ") { it.args }))
+            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_add_confirm) { _, _ -> action() }.create().also { showOwnedDialog(captured, it) }
         else action()
     }
 
     private fun chooseTypedLauncher() {
+        val captured = contextKey?.takeIf(repository::isCurrent) ?: return
         val adding = catalog?.adding ?: return
         if (!canWrite() || !LaunchRecipeModel.mayAddFreeText(adding)) return
         val kinds = buildList {
@@ -594,12 +614,13 @@ class LaunchRecipeActivity : AppCompatActivity() {
         }.toTypedArray()
         AlertDialog.Builder(this).setTitle(R.string.recipes_add_text).setItems(kinds) { _, which ->
             val agentAvailable = adding.recipes.isNotEmpty()
-            typedLauncherDialog(if (agentAvailable && which == 0) "agent" else "command")
+            typedLauncherDialog(if (agentAvailable && which == 0) "agent" else "command", captured)
         }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(android.R.string.cancel, null).create().also { showOwnedDialog(captured, it) }
     }
 
-    private fun typedLauncherDialog(kind: String) {
+    private fun typedLauncherDialog(kind: String, captured: ScopedReadContext) {
+        if (!repository.isCurrent(captured)) return
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
         val command = EditText(this).apply {
             hint = getString(R.string.recipes_command); isSingleLine = true
@@ -629,23 +650,24 @@ class LaunchRecipeActivity : AppCompatActivity() {
                             labelField.text.toString().trim().takeIf(String::isNotEmpty)?.let { put("label", it) }
                             if (kind == "agent") recipeCatalog.getOrNull(harness.selectedItemPosition)?.let { put("harness", it.harness) }
                         }.toString()
-                        val send = { addLauncher(request, confirmedNoPrompts = noPrompts.isChecked) }
+                        val confirmedNoPrompts = noPrompts.isChecked
+                        val send = { addLauncher(request, confirmedNoPrompts = confirmedNoPrompts, expectedContext = captured) }
                         if (noPrompts.isChecked) AlertDialog.Builder(this@LaunchRecipeActivity).setTitle(R.string.recipes_no_prompts_confirm_title)
-                            .setMessage(getString(R.string.recipes_no_prompts_confirm_body, scope.host ?: getString(R.string.new_this_machine), text))
-                            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_add_confirm) { _, _ -> send() }.show()
+                            .setMessage(getString(R.string.recipes_no_prompts_confirm_body, destinationLabel(), text))
+                            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_add_confirm) { _, _ -> send() }.create().also { showOwnedDialog(captured, it) }
                         else send()
                         dialog.dismiss()
                     }
                 }
-                dialog.show()
+                showOwnedDialog(captured, dialog, layout)
             }
     }
 
-    private fun addLauncher(canonicalBody: String, confirmedNoPrompts: Boolean = false, expectedRecipe: com.lateapex.collie.network.RecipeWire? = null) {
-        val captured = contextKey ?: return
+    private fun addLauncher(canonicalBody: String, confirmedNoPrompts: Boolean = false, expectedRecipe: com.lateapex.collie.network.RecipeWire? = null, expectedContext: ScopedReadContext? = null) {
+        val captured = expectedContext ?: contextKey ?: return
         if (!repository.isCurrent(captured) || !canWrite()) return
         val id = runCatching { Json.parseToJsonElement(canonicalBody).jsonObject.getValue("requestId").jsonPrimitive.content }.getOrNull() ?: return
-        performMutation { captured ->
+        performMutation(captured) { captured ->
             when (val result = repository.addLauncherIntent(
                 scope, id, canonicalBody, expectedContext = captured,
                 confirmedNoPrompts = confirmedNoPrompts, expectedRecipe = expectedRecipe,
@@ -672,7 +694,7 @@ class LaunchRecipeActivity : AppCompatActivity() {
     private fun retryAdd(requestId: String) {
         val captured = contextKey ?: return
         if (!repository.isCurrent(captured) || !canWrite()) return
-        performMutation {
+        performMutation(captured) {
             when (val result = repository.retryAddedLauncherIntent(scope, requestId, captured)) {
                 is ApiResult.Success -> if (result.value.ok) load() else if (ownedUnresolvedIntents().any { it.intent.requestId == requestId }) {
                     status.setText(R.string.recipes_mutation_unknown)
@@ -685,21 +707,22 @@ class LaunchRecipeActivity : AppCompatActivity() {
     }
 
     private fun promptRename(id: String, oldLabel: String) {
+        val captured = contextKey?.takeIf(repository::isCurrent) ?: return
         if (!canWrite()) return
         val input = EditText(this).apply { setText(oldLabel); setSelection(text.length); filters = arrayOf(android.text.InputFilter.LengthFilter(60)) }
-        AlertDialog.Builder(this).setTitle(R.string.recipes_rename_title).setView(input).setNegativeButton(android.R.string.cancel, null)
+        AlertDialog.Builder(this).setTitle("${destinationLabel()} · ${getString(R.string.recipes_rename_title)}").setView(input).setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.recipes_rename, null).create().also { dialog ->
                 dialog.setOnShowListener {
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                         val label = input.text.toString()
                         if (label.isBlank()) { input.error = getString(R.string.recipes_check_problem_empty); return@setOnClickListener }
-                        dialog.dismiss(); renameLauncher(id, label)
+                        dialog.dismiss(); renameLauncher(id, label, captured)
                     }
-                }; dialog.show()
+                }; showOwnedDialog(captured, dialog, input)
             }
     }
 
-    private fun renameLauncher(id: String, label: String) = performMutation { captured ->
+    private fun renameLauncher(id: String, label: String, captured: ScopedReadContext) = performMutation(captured) { captured ->
         when (val result = repository.renameAddedLauncher(scope, id, label, captured)) {
             is ApiResult.Success -> if (result.value.ok) load() else status.text = result.value.error ?: getString(R.string.recipes_mutation_unknown)
             is ApiResult.Failure -> { noticeAfterLoad = getString(R.string.recipes_mutation_unknown); load() }
@@ -708,31 +731,34 @@ class LaunchRecipeActivity : AppCompatActivity() {
     }
 
     private fun confirmRemoveLauncher(id: String, label: String) {
+        val captured = contextKey?.takeIf(repository::isCurrent) ?: return
         if (!canWrite()) return
-        AlertDialog.Builder(this).setTitle(R.string.recipes_remove_title).setMessage("$label\n\n${getString(R.string.recipes_remove_body)}")
+        AlertDialog.Builder(this).setTitle("${destinationLabel()} · ${getString(R.string.recipes_remove_title)}")
+            .setMessage("${destinationLabel()}\n\n$label\n\n${getString(R.string.recipes_remove_body)}")
             .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_remove_confirm) { _, _ ->
-                performMutation { captured ->
+                performMutation(captured) { captured ->
                     when (val result = repository.removeAddedLauncher(scope, id, captured)) {
                         is ApiResult.Success -> if (result.value.ok && (result.value.removed ?: 0) == 1) load() else status.text = result.value.error ?: getString(R.string.recipes_mutation_unknown)
                         is ApiResult.Failure -> { noticeAfterLoad = getString(R.string.recipes_mutation_unknown); load() }
                         is ApiResult.NotModified -> status.setText(R.string.recipes_mutation_unknown)
                     }
                 }
-            }.show()
+            }.create().also { showOwnedDialog(captured, it) }
     }
 
     private fun confirmRemoveRecent(item: RecentRun) {
+        val captured = contextKey?.takeIf(repository::isCurrent) ?: return
         if (!canWrite()) return
-        AlertDialog.Builder(this).setTitle(R.string.recipes_recent_remove_title)
-            .setMessage(getString(R.string.recipes_recent_remove_body, scope.host ?: getString(R.string.new_this_machine), item.line))
+        AlertDialog.Builder(this).setTitle("${destinationLabel()} · ${getString(R.string.recipes_recent_remove_title)}")
+            .setMessage(getString(R.string.recipes_recent_remove_body, destinationLabel(), item.line))
             .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.recipes_recent_remove) { _, _ -> removeRecent(item) }
-            .show()
+            .setPositiveButton(R.string.recipes_recent_remove) { _, _ -> removeRecent(item, captured) }
+            .create().also { showOwnedDialog(captured, it) }
     }
 
-    private fun removeRecent(item: RecentRun) {
+    private fun removeRecent(item: RecentRun, captured: ScopedReadContext) {
         if (!canWrite()) return
-        performMutation { captured ->
+        performMutation(captured) { captured ->
             when (val result = repository.removeRecentRun(scope, item.line, captured)) {
                 is ApiResult.Success -> if (result.value.ok && (result.value.removed ?: 0) >= 0) load() else status.text = result.value.error ?: getString(R.string.recipes_recent_mutation_failed, "server refusal")
                 is ApiResult.Failure -> { noticeAfterLoad = getString(R.string.recipes_recent_mutation_failed, MainViewModel.describe(resources, result.error)); load() }
@@ -742,22 +768,23 @@ class LaunchRecipeActivity : AppCompatActivity() {
     }
 
     private fun confirmClearRecent() {
+        val captured = contextKey?.takeIf(repository::isCurrent) ?: return
         if (!canWrite()) return
-        AlertDialog.Builder(this).setTitle(R.string.recipes_recent_clear_title).setMessage(R.string.recipes_recent_clear_body)
+        AlertDialog.Builder(this).setTitle("${destinationLabel()} · ${getString(R.string.recipes_recent_clear_title)}")
+            .setMessage("${destinationLabel()}\n\n${getString(R.string.recipes_recent_clear_body)}")
             .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_recent_clear) { _, _ ->
-                performMutation { captured ->
+                performMutation(captured) { captured ->
                     when (val result = repository.clearRecentRuns(scope, captured)) {
                         is ApiResult.Success -> if (result.value.ok) load() else status.text = result.value.error ?: getString(R.string.recipes_recent_mutation_failed, "server refusal")
                         is ApiResult.Failure -> { noticeAfterLoad = getString(R.string.recipes_recent_mutation_failed, MainViewModel.describe(resources, result.error)); load() }
                         is ApiResult.NotModified -> status.setText(R.string.recipes_mutation_unknown)
                     }
                 }
-            }.show()
+            }.create().also { showOwnedDialog(captured, it) }
     }
 
-    private fun performMutation(block: suspend (ScopedReadContext) -> Unit) {
-        if (!canWrite() || running) return
-        val captured = contextKey ?: return
+    private fun performMutation(captured: ScopedReadContext, block: suspend (ScopedReadContext) -> Unit) {
+        if (!repository.isCurrent(captured) || !canWrite() || running) return
         val token = ++operation
         running = true; progress.isVisible = true; renderActions()
         lifecycleScope.launch {
@@ -769,7 +796,26 @@ class LaunchRecipeActivity : AppCompatActivity() {
         }
     }
 
+    /** Modal copies keep their original actor and are wiped on retirement or presentation stop. */
+    private fun showOwnedDialog(captured: ScopedReadContext, dialog: AlertDialog, body: View? = null) {
+        val existing = modalLease?.takeIf { modalActor === captured && it.current() }
+        val lease = existing ?: WorktreeUiLease(this, repository, captured).also {
+            modalLease = it; modalActor = captured
+        }
+        // A nested chooser continues the same original review. Do not tear down its parent view
+        // while Android's item/click dispatch is still on that view's stack.
+        modalDialog?.takeIf { it.isShowing && existing != null }?.let(lease::handoff)
+        if (lease.bind(dialog, body) { if (modalDialog === dialog) modalDialog = null }) {
+            modalDialog = dialog
+            dialog.show()
+        }
+    }
+
     private fun canWrite(): Boolean = scopedReady && repository.writesAllowed(scope) && catalog?.adding != null
+    private fun destinationLabel(): String = listOfNotNull(
+        destination.ownerDisplayName,
+        getString(R.string.new_machine_scope, scope.host ?: getString(R.string.new_this_machine), scope.session ?: getString(R.string.new_default_session)),
+    ).joinToString(" · ")
     private fun scopeKey(): String = "${scope.host.orEmpty()}\u0000${scope.session.orEmpty()}\u0000${contextKey?.key?.connectionGeneration ?: -1L}"
     private fun button(text: Int, action: () -> Unit) = MaterialButton(this).apply { setText(text); isAllCaps = false; minHeight = dp(48); setOnClickListener { action() } }
     private fun label(text: String) = TextView(this).apply { this.text = text; setTextColor(ContextCompat.getColor(this@LaunchRecipeActivity, R.color.collie_foreground)); textSize = 14f }

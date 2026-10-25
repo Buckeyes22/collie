@@ -45,12 +45,15 @@ import java.util.UUID
 /** Opt-in, native-only acceptance around an operator-launched vendor journal fixture. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalVendorJournalAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     /** Start the one configured harmless Codex fixture only through the normal native New UI. */
     @Test
     fun nativeNewStartsConfiguredVendorJournalFixtureOnce() {
         val app = appForCompletion()
         val connection = requireExistingPair(app)
-        val repository = app.container.repository
+        val owner = PhysicalFixturePaths.captureOwner(app)
+        val repository = PhysicalFixturePaths.repository(app)
         val args = InstrumentationRegistry.getArguments()
         val scope = scopeFromArgs()
         val root = requireFixtureRoot()
@@ -66,18 +69,23 @@ class PhysicalVendorJournalAcceptanceTest {
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         var createdPaneId: String? = null
         try {
-            ActivityScenario.launch<MainActivity>(MainActivity::class.java).use { main ->
+            ActivityScenario.launch<DashboardActivity>(PhysicalFixturePaths.ownedIntent(
+                Intent(app, DashboardActivity::class.java), owner, NavigationTarget(NavigationTargetKind.SERVER_HOME, scope))).use { main ->
+                main.onActivity { activity -> PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, scope), null) }
                 awaitMain(main, "live dashboard and native New control") { activity ->
-                    val model = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java]
+                    val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
                     val state = model.state.value
                     model.currentScope == scope && state.snapshot != null && state.savedCopy == null && state.writeAuthorized &&
                         activity.findViewById<View>(R.id.new_workflow_button)?.let { it.isShown && it.isEnabled } == true
                 }
+                main.onActivity { PhysicalFixturePaths.assertDashboardActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, scope)) }
                 val before = snapshotForMain(app, scope)
                 val beforeIds = before.panes().filter { it.host == scope.host && it.session == scope.session }
                     .map(PaneSummary::paneId).toSet()
                 main.onActivity { activity ->
-                    val model = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java]
+                    val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
                     assertEquals("Native New must use the supplied exact host/session scope", scope, model.currentScope)
                     assertTrue("The dashboard must be live before launching the fixture", model.state.value.savedCopy == null)
                     assertPairAndActor(app, connection, repository, launcherActor, "immediately before native New")
@@ -86,9 +94,14 @@ class PhysicalVendorJournalAcceptanceTest {
                 }
 
                 val newActivity = awaitResumedNewActivity()
+                PhysicalFixturePaths.assertActivityOwner(newActivity, owner,
+                    NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope), null)
                 awaitNew(newActivity, "the one configured vendor launcher and native Start are ready") { activity ->
                     launcherChoice(activity) != null && startButton(activity)?.isEnabled == true
                 }
+                PhysicalFixturePaths.assertActivityOwner(newActivity, owner,
+                    NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope),
+                    requireNotNull(PhysicalFixturePaths.existingAcceptedActor(newActivity, "contextKey")))
                 InstrumentationRegistry.getInstrumentation().runOnMainSync {
                     assertEquals("Native New must retain the exact supplied scope", scope, newActivity.intentScope())
                     val choice = requireNotNull(launcherChoice(newActivity))
@@ -108,9 +121,10 @@ class PhysicalVendorJournalAcceptanceTest {
 
                 val paneActivity = awaitResumedPane("native New opens its created fixture pane", beforeIds) { activity ->
                     val paneId = activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)
-                    val actor = paneId?.let { repository.readContext(scope, it) }
-                    paneId != null && actor != null && repository.isCurrent(actor) &&
-                        activity.intent.getStringExtra(PaneActivity.EXTRA_CWD) == root
+                    val actor = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext
+                    paneId != null && actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
+                        actor.committedServerId == owner.serverId && actor.connectionIncarnation == owner.credentialIncarnation &&
+                        actor.key.subjectIdentity == paneId && activity.intent.getStringExtra(PaneActivity.EXTRA_CWD) == root
                 }
                 createdPaneId = requireNotNull(paneActivity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID))
                 val actor = requireNotNull(repository.readContext(scope, createdPaneId))
@@ -127,11 +141,11 @@ class PhysicalVendorJournalAcceptanceTest {
         } finally {
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
                 ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
-                    .singleOrNull { it is PaneActivity || it is NewActivity || it is MainActivity }?.finish()
+                    .singleOrNull { it is PaneActivity || it is NewActivity || it is DashboardActivity }?.finish()
                 repository.selectSubject(priorScope, priorSubject)
             }
         }
-        assertTrue("Vendor fixture launch must preserve the exact installed pairing", app.container.connectionStore.connection.value === connection)
+        assertTrue("Vendor fixture launch must preserve the exact installed pairing", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
     }
 
     /** Read-only check after the parent/operator binds the real vendor UUID through the stock API. */
@@ -139,6 +153,7 @@ class PhysicalVendorJournalAcceptanceTest {
     fun readsActualVendorSessionChatAndHistoryWithoutSending() {
         val app = appForCompletion()
         val connection = requireExistingPair(app)
+        val owner = PhysicalFixturePaths.captureOwner(app)
         val args = InstrumentationRegistry.getArguments()
         val scope = scopeFromArgs()
         val root = requireFixtureRoot()
@@ -150,7 +165,7 @@ class PhysicalVendorJournalAcceptanceTest {
         val expectedSessionId = UUID.fromString(requireNotNull(sessionId)).toString()
         assertEquals("The supplied session must be a canonical UUID", expectedSessionId, sessionId)
         val address = PaneAddress(scope, requireNotNull(paneId))
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val (actor, committed) = awaitOriginalPaneReadActor(app, connection, scope, address.paneId)
         val firstSnapshot = runBlocking { repository.snapshot(scope, actor) }
         assertTrue(
@@ -159,9 +174,9 @@ class PhysicalVendorJournalAcceptanceTest {
         )
         assertTrue("The original pane actor remains current after the first live snapshot", repository.isCurrent(actor))
         assertSame("The original installed connection remains selected after the first live snapshot",
-            connection, app.container.connectionStore.connection.value)
+            connection, PhysicalFixturePaths.connectionStore(app).connection.value)
         assertEquals("The original committed pairing incarnation remains unchanged after the first live snapshot",
-            committed, app.container.connectionStore.captureCommitted())
+            committed, PhysicalFixturePaths.connectionStore(app).captureCommitted())
         val snapshot = (firstSnapshot as ApiResult.Success).value
         val pane = exactPane(snapshot, scope, address.paneId)
         assertEquals("The exact supplied pane must still be a Codex pane", "codex", pane.agent.lowercase())
@@ -183,7 +198,7 @@ class PhysicalVendorJournalAcceptanceTest {
         assertNotNull("The real Chat API must contain exactly one exact literal vendor reply", assistantTurn)
         assertIdentitySession(app, address, actor, expectedSessionId, "after Chat read")
         assertTrue("Chat actor must remain current after read", repository.isCurrent(actor))
-        assertTrue("Read-only transcript UI must retain the original installed profile", app.container.connectionStore.connection.value === connection)
+        assertTrue("Read-only transcript UI must retain the original installed profile", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
 
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
@@ -196,12 +211,19 @@ class PhysicalVendorJournalAcceptanceTest {
                 putExtra(PaneActivity.EXTRA_TITLE, "Vendor journal acceptance")
                 putExtra(PaneActivity.EXTRA_CWD, root)
             }
-            ActivityScenario.launch<PaneActivity>(intent).use { scenario ->
+            ActivityScenario.launch<PaneActivity>(PhysicalFixturePaths.ownedIntent(intent, owner,
+                NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId))).use { scenario ->
+                scenario.onActivity { activity -> PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId), null) }
                 awaitPane(scenario, "actual Codex PaneActivity has loaded the fixture pane") { activity ->
-                    val paneActor = repository.readContext(scope, address.paneId)
-                    paneActor != null && repository.isCurrent(paneActor) &&
+                    val paneActor = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext
+                    paneActor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, paneActor) &&
+                        paneActor.committedServerId == owner.serverId && paneActor.connectionIncarnation == owner.credentialIncarnation &&
+                        paneActor.key.subjectIdentity == address.paneId &&
                         activity.findViewById<View>(R.id.body_mode_row)?.isShown == true
                 }
+                scenario.onActivity { PhysicalFixturePaths.assertPaneActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)) }
                 scenario.onActivity { activity ->
                     assertEquals("Native Chat must remain bound to the exact supplied pane", address.paneId,
                         activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID))
@@ -214,20 +236,29 @@ class PhysicalVendorJournalAcceptanceTest {
                     val body = activity.findViewById<View>(R.id.transcript_body)
                     body?.isShown == true && visibleText(body).any { it == expectedReply }
                 }
-                val uiActor = requireNotNull(repository.readContext(scope, address.paneId))
-                assertTrue("Native transcript UI must retain a current exact pane actor", repository.isCurrent(uiActor))
+                lateinit var uiRepository: com.lateapex.collie.data.CollieRepository
+                lateinit var uiActor: ScopedReadContext
+                scenario.onActivity {
+                    uiRepository = PhysicalFixturePaths.existingActivityDestination(it).repository
+                    uiActor = requireNotNull(PhysicalFixturePaths.existingViewModel(it, PaneViewModel::class.java).state.value.paneReadContext)
+                    check(PhysicalFixturePaths.isCurrentActivityActor(it, uiActor))
+                }
+                assertTrue("Native transcript UI must retain a current exact pane actor", uiRepository.isCurrent(uiActor))
                 assertIdentitySession(app, address, uiActor, expectedSessionId, "before opening native History")
                 scenario.onActivity { activity ->
                     val label = activity.findViewById<TextView>(R.id.body_mode_label)
                     assertTrue("Open full journal through the actual Transcript label", label.isShown && label.isEnabled && label.performClick())
                 }
                 val history = awaitResumedHistory()
+                val historyActor = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(history, "custodyActor"))
+                PhysicalFixturePaths.assertActivityOwner(history, owner,
+                    NavigationTarget(NavigationTargetKind.HISTORY, address.scope, subjectId = address.paneId), historyActor)
                 awaitHistory(history, "History displays the exact actual vendor reply") {
                     it.intent.getStringExtra("pane_id") == address.paneId &&
                         visibleText(it.findViewById<View>(R.id.history_entries)).any { text -> text == expectedReply }
                 }
                 assertIdentitySession(app, address, uiActor, expectedSessionId, "after native History read")
-                assertTrue("Read-only vendor journal acceptance preserves the installed pairing", app.container.connectionStore.connection.value === connection)
+                assertTrue("Read-only vendor journal acceptance preserves the installed pairing", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
                 InstrumentationRegistry.getInstrumentation().runOnMainSync { history.finish() }
             }
         } finally {
@@ -238,7 +269,7 @@ class PhysicalVendorJournalAcceptanceTest {
             }
         }
         Log.i(TAG, "vendorPaneId=${address.paneId} codexSessionId=$expectedSessionId exactReplyPresent=true nativeHistoryPresent=true writes=0")
-        assertTrue("Read-only vendor journal acceptance preserves the exact installed pairing", app.container.connectionStore.connection.value === connection)
+        assertTrue("Read-only vendor journal acceptance preserves the exact installed pairing", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
     }
 
     /** Read-only native Find and genuine older-range navigation on the existing owned Codex journal. */
@@ -247,7 +278,8 @@ class PhysicalVendorJournalAcceptanceTest {
         assumeTrue("Explicit nativeVendorHistoryFind=true is required", args.getString("nativeVendorHistoryFind") == "true")
         val app = appForCompletion()
         val connection = requireExistingPair(app)
-        val repository = app.container.repository
+        val owner = PhysicalFixturePaths.captureOwner(app)
+        val repository = PhysicalFixturePaths.repository(app)
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val scope = scopeFromArgs()
         assertEquals("Only the owned stock scope may supply this journal", Scope(), scope)
@@ -257,7 +289,7 @@ class PhysicalVendorJournalAcceptanceTest {
         val query = args.getString("liveHistoryFindTerm") ?: "COLLIE_CC13_VENDOR_"
         assertTrue("Search only known genuine fixture source text", query in setOf("COLLIE_CC13_VENDOR_", DEFAULT_EXPECTED_REPLY, FOLLOWUP_REPLY))
         val address = PaneAddress(scope, FOLLOWUP_PANE)
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertSame("The installed committed pair owns the journal", connection, committed.connection)
         assertNotNull("The real committed pairing incarnation is required", committed.incarnationId)
         val priorScope = repository.selectedScope.value
@@ -270,25 +302,31 @@ class PhysicalVendorJournalAcceptanceTest {
             putExtra(PaneActivity.EXTRA_CWD, FOLLOWUP_ROOT)
         }
         try {
-            ActivityScenario.launch<PaneActivity>(intent).use { scenario ->
+            ActivityScenario.launch<PaneActivity>(PhysicalFixturePaths.ownedIntent(intent, owner,
+                NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId))).use { scenario ->
+                scenario.onActivity { activity -> PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId), null) }
                 var accepted: ScopedReadContext? = null
                 awaitPane(scenario, "the actual original Codex pane actor and native History entry point") { activity ->
-                    val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                    val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                     val actor = state.paneReadContext
-                    if (state.pane?.paneId == address.paneId && actor != null && repository.isCurrent(actor) &&
+                    if (state.pane?.paneId == address.paneId && actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
                         actor.connection === connection && actor.committedSnapshot == committed && state.savedCopy == null &&
-                        (repository.readSource.value as? ReadSourceState.Live)?.key == actor.key &&
+                        (PhysicalFixturePaths.existingActivityDestination(activity).repository.readSource.value as? ReadSourceState.Live)?.key == actor.key &&
                         activity.findViewById<View>(R.id.body_mode_row)?.isShown == true) accepted = actor
                     accepted != null
                 }
                 val actor = requireNotNull(accepted)
+                val paneRepository = PhysicalFixturePaths.actorRepository(app, actor)
+                scenario.onActivity { PhysicalFixturePaths.assertPaneActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)) }
                 fun current() {
-                    assertSame("Read-only History preserves the original credential instance", connection, app.container.connectionStore.connection.value)
-                    assertEquals("Read-only History preserves the original committed incarnation", committed, app.container.connectionStore.captureCommitted())
-                    assertTrue("The original exact pane actor remains current", repository.isCurrent(actor) && actor.key.subjectIdentity == address.paneId &&
+                    assertSame("Read-only History preserves the original credential instance", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
+                    assertEquals("Read-only History preserves the original committed incarnation", committed, PhysicalFixturePaths.connectionStore(app).captureCommitted())
+                    assertTrue("The original exact pane actor remains current", paneRepository.isCurrent(actor) && actor.key.subjectIdentity == address.paneId &&
                         actor.key.host == null && actor.key.session == null && actor.connectionIncarnation == committed.incarnationId)
-                    assertEquals("The original local scope remains selected", scope, repository.selectedScope.value)
-                    assertTrue("History uses the original live source rather than a saved copy", (repository.readSource.value as? ReadSourceState.Live)?.key == actor.key)
+                    assertEquals("The original local scope remains selected", scope, paneRepository.selectedScope.value)
+                    assertTrue("History uses the original live source rather than a saved copy", (paneRepository.readSource.value as? ReadSourceState.Live)?.key == actor.key)
                 }
                 current()
                 val pane = exactPane(snapshot(app, scope, actor), scope, address.paneId)
@@ -297,7 +335,7 @@ class PhysicalVendorJournalAcceptanceTest {
                 assertIdentitySession(app, address, actor, FOLLOWUP_SESSION, "before native History Find")
                 fun page(before: String? = null): com.lateapex.collie.network.PaneHistoryResponse {
                     current()
-                    val result = runBlocking { repository.history(address, limit = HistoryActivity.HISTORY_PAGE_SIZE, before = before, expectedContext = actor) }
+                    val result = runBlocking { paneRepository.history(address, limit = HistoryActivity.HISTORY_PAGE_SIZE, before = before, expectedContext = actor) }
                     current()
                     assertTrue("Actual original-actor journal history must be readable", result is ApiResult.Success)
                     val value = (result as ApiResult.Success).value
@@ -306,7 +344,7 @@ class PhysicalVendorJournalAcceptanceTest {
                 }
                 fun terminal(): Pair<String, Long> {
                     current()
-                    val result = runBlocking { repository.readPane(address, markSeen = false, conditional = false, expectedContext = actor) }
+                    val result = runBlocking { paneRepository.readPane(address, markSeen = false, conditional = false, expectedContext = actor) }
                     current()
                     assertTrue("Actual terminal readback must succeed", result is ApiResult.Success)
                     return (result as ApiResult.Success).value.pane.let { it.text to it.revision }
@@ -314,7 +352,7 @@ class PhysicalVendorJournalAcceptanceTest {
                 val before = page()
                 assertTrue("The actual vendor journal must contain its known genuine reply", before.entries.any { textOf(it) == DEFAULT_EXPECTED_REPLY })
                 val terminalBefore = terminal()
-                val launchJournalBefore = app.container.launchIntentStore.all()
+                val launchJournalBefore = app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(app))
                 scenario.onActivity { activity ->
                     val mode = activity.findViewById<MaterialButton>(R.id.body_mode_switch)
                     if (mode.isShown && mode.text.toString() == activity.getString(R.string.pane_body_switch_to_transcript)) {
@@ -390,7 +428,7 @@ class PhysicalVendorJournalAcceptanceTest {
                 assertEquals("Native History and Find cannot mutate the genuine journal", before, page())
                 olderPage?.let { assertEquals("Older navigation cannot mutate its actual source page", it, page(before.entries.first().uuid)) }
                 assertEquals("Native History and Find cannot mutate terminal text or revision", terminalBefore, terminal())
-                assertEquals("Read-only History navigation preserves the launch journal", launchJournalBefore, app.container.launchIntentStore.all())
+                assertEquals("Read-only History navigation preserves the launch journal", launchJournalBefore, app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(app)))
                 instrumentation.sendStatus(2, android.os.Bundle().apply {
                     putBoolean("nativeHistoryFindPassed", true)
                     putBoolean("nativeHistoryOlderAvailable", hasOlderRange)
@@ -417,7 +455,8 @@ class PhysicalVendorJournalAcceptanceTest {
             args.getString("nativeVendorFollowup") == "true")
         val app = appForCompletion()
         val connection = requireExistingPair(app)
-        val repository = app.container.repository
+        val owner = PhysicalFixturePaths.captureOwner(app)
+        val repository = PhysicalFixturePaths.repository(app)
         val scope = scopeFromArgs()
         assertEquals("The write fixture belongs only to the local stock scope", Scope(), scope)
         assertEquals("Only the owned stock pane may receive the follow-up", FOLLOWUP_PANE, args.getString("livePaneId"))
@@ -425,7 +464,7 @@ class PhysicalVendorJournalAcceptanceTest {
             args.getString("liveCodexSessionId"))
         assertEquals("Only the exact disposable Git fixture may receive input", FOLLOWUP_ROOT, requireFixtureRoot())
         val address = PaneAddress(scope, FOLLOWUP_PANE)
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertSame("The original committed profile must own the installed pair", connection, committed.connection)
         assertNotNull("The installed pair must have a committed incarnation", committed.incarnationId)
         val priorScope = repository.selectedScope.value
@@ -439,41 +478,48 @@ class PhysicalVendorJournalAcceptanceTest {
             putExtra(PaneActivity.EXTRA_CWD, FOLLOWUP_ROOT)
         }
         try {
-            ActivityScenario.launch<PaneActivity>(intent).use { scenario ->
+            ActivityScenario.launch<PaneActivity>(PhysicalFixturePaths.ownedIntent(intent, owner,
+                NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId))).use { scenario ->
+                scenario.onActivity { activity -> PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId), null) }
                 var displayedActor: ScopedReadContext? = null
                 awaitPane(scenario, "the actual live owned Codex composer is admitted") { activity ->
                     assertSame("Waiting for the composer cannot adopt another connection", connection,
-                        app.container.connectionStore.connection.value)
+                        PhysicalFixturePaths.connectionStore(app).connection.value)
                     assertEquals("Waiting for the composer cannot adopt another incarnation", committed,
-                        app.container.connectionStore.captureCommitted())
-                    val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                        PhysicalFixturePaths.connectionStore(app).captureCommitted())
+                    val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                     val actor = state.paneReadContext
                     val summary = state.panes.singleOrNull {
                         it.paneId == address.paneId && it.host == scope.host && it.session == scope.session
                     }
-                    val ready = actor != null && repository.isCurrent(actor) && actor.connection === connection &&
+                    val ready = actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) && actor.connection === connection &&
                         actor.committedSnapshot == committed && actor.key.subjectIdentity == address.paneId &&
                         actor.requestScope == scope && state.pane?.paneId == address.paneId &&
                         summary != null && summary.cwd == FOLLOWUP_ROOT && summary.agent.equals("codex", ignoreCase = true) &&
                         state.savedCopy == null && state.lastSuccessAt != null && state.canWrite && state.composerReady &&
-                        !state.sending && state.mutationError == null && repository.writesAllowed(scope, address.paneId) &&
+                        !state.sending && state.mutationError == null &&
+                        PhysicalFixturePaths.existingActivityDestination(activity).repository.writesAllowed(scope, address.paneId) &&
                         activity.findViewById<EditText>(R.id.reply_input)?.let { it.isShown && it.isEnabled } == true
                     if (ready) displayedActor = actor
                     ready
                 }
                 val actor = requireNotNull(displayedActor)
+                val paneRepository = PhysicalFixturePaths.actorRepository(app, actor)
+                scenario.onActivity { PhysicalFixturePaths.assertPaneActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)) }
                 fun original() {
-                    assertSame("The follow-up keeps the exact installed pair", connection, app.container.connectionStore.connection.value)
+                    assertSame("The follow-up keeps the exact installed pair", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
                     assertEquals("The follow-up keeps the exact committed incarnation", committed,
-                        app.container.connectionStore.captureCommitted())
-                    assertTrue("The one captured displayed actor must remain current", repository.isCurrent(actor))
+                        PhysicalFixturePaths.connectionStore(app).captureCommitted())
+                    assertTrue("The one captured displayed actor must remain current", paneRepository.isCurrent(actor))
                 }
                 fun liveState(activity: PaneActivity): PaneUiState {
                     original()
-                    val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                    val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                     val current = requireNotNull(state.paneReadContext)
                     assertTrue("The displayed pane cannot adopt a successor actor", sameActorWitness(actor, current))
-                    assertTrue("The displayed actor remains current", repository.isCurrent(current))
+                    assertTrue("The displayed actor remains current", PhysicalFixturePaths.existingActivityDestination(activity).repository.isCurrent(current))
                     assertEquals("The displayed pane remains exact", address.paneId, state.pane?.paneId)
                     val summary = state.panes.single { it.paneId == address.paneId && it.host == scope.host && it.session == scope.session }
                     assertEquals("The live pane remains in the owned root", FOLLOWUP_ROOT, summary.cwd)
@@ -499,7 +545,8 @@ class PhysicalVendorJournalAcceptanceTest {
                 scenario.onActivity { activity ->
                     val state = liveState(activity)
                     assertTrue("Draft preparation requires fresh native write admission",
-                        state.canWrite && state.composerReady && !state.sending && repository.writesAllowed(scope, address.paneId))
+                        state.canWrite && state.composerReady && !state.sending &&
+                            PhysicalFixturePaths.existingActivityDestination(activity).repository.writesAllowed(scope, address.paneId))
                     assertTrue("No attachment can be accidentally submitted",
                         !activity.findViewById<View>(R.id.composer_attachment_chip).isShown)
                     val input = activity.findViewById<EditText>(R.id.reply_input)
@@ -513,7 +560,7 @@ class PhysicalVendorJournalAcceptanceTest {
                     assertTrue("A mutation error must stop this attempt", state.mutationError == null)
                     val input = activity.findViewById<EditText>(R.id.reply_input)
                     state.canWrite && state.composerReady && !state.sending &&
-                        repository.writesAllowed(scope, address.paneId) && input.text.toString() == FOLLOWUP_PROMPT &&
+                        PhysicalFixturePaths.existingActivityDestination(activity).repository.writesAllowed(scope, address.paneId) && input.text.toString() == FOLLOWUP_PROMPT &&
                         activity.findViewById<View>(R.id.send_button).let { it.isShown && it.isEnabled }
                 }
                 assertIdentitySession(app, address, actor, FOLLOWUP_SESSION, "immediately before the sole Send")
@@ -521,7 +568,7 @@ class PhysicalVendorJournalAcceptanceTest {
                     val state = liveState(activity)
                     assertTrue("The sole click requires the original fresh write admission",
                         state.canWrite && state.composerReady && !state.sending && state.mutationError == null &&
-                            repository.writesAllowed(scope, address.paneId))
+                            PhysicalFixturePaths.existingActivityDestination(activity).repository.writesAllowed(scope, address.paneId))
                     assertTrue("The final phone draft remains exactly the harmless prompt",
                         activity.findViewById<EditText>(R.id.reply_input).text.toString() == FOLLOWUP_PROMPT)
                     assertTrue("The sole Send must use ordinary composer mode",
@@ -591,7 +638,7 @@ class PhysicalVendorJournalAcceptanceTest {
 
     private fun requireExistingPair(app: CollieApplication): com.lateapex.collie.domain.Connection {
         val expected = OriginValidator().requireValid(requireNotNull(InstrumentationRegistry.getArguments().getString("liveDurableOrigin")))
-        val connection = app.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("Acceptance must use the already-installed paired profile", connection?.isPaired == true)
         assertEquals("The existing pair must match the exact supplied stock origin", expected, connection?.origin)
         return requireNotNull(connection)
@@ -613,7 +660,7 @@ class PhysicalVendorJournalAcceptanceTest {
     }
 
     private fun snapshotForMain(app: CollieApplication, scope: Scope): SnapshotResponse {
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val actor = requireNotNull(repository.readContext(scope, null)) { "Live dashboard needs its current scoped actor" }
         val result = runBlocking { repository.snapshot(scope, actor) }
         assertTrue("Live dashboard snapshot must come from the real paired origin", result is ApiResult.Success)
@@ -622,9 +669,9 @@ class PhysicalVendorJournalAcceptanceTest {
     }
 
     private fun snapshot(app: CollieApplication, scope: Scope, actor: ScopedReadContext): SnapshotResponse {
-        val result = runBlocking { app.container.repository.snapshot(scope, actor) }
+        val result = runBlocking { PhysicalFixturePaths.actorRepository(app, actor).snapshot(scope, actor) }
         assertTrue("Exact scoped live snapshot must succeed (failureType=${safeFailureType(result)})", result is ApiResult.Success)
-        assertTrue("The supplied read actor must remain current", app.container.repository.isCurrent(actor))
+        assertTrue("The supplied read actor must remain current", PhysicalFixturePaths.actorRepository(app, actor).isCurrent(actor))
         return (result as ApiResult.Success).value
     }
 
@@ -634,8 +681,8 @@ class PhysicalVendorJournalAcceptanceTest {
         scope: Scope,
         paneId: String,
     ): Pair<ScopedReadContext, com.lateapex.collie.data.CommittedConnectionSnapshot> {
-        val store = app.container.connectionStore
-        val repository = app.container.repository
+        val store = PhysicalFixturePaths.connectionStore(app)
+        val repository = PhysicalFixturePaths.repository(app)
         val deadline = SystemClock.uptimeMillis() + WAIT_MS
         var committed: com.lateapex.collie.data.CommittedConnectionSnapshot? = null
         var accepted: ScopedReadContext? = null
@@ -688,13 +735,13 @@ class PhysicalVendorJournalAcceptanceTest {
     ): Pair<SnapshotResponse, PaneSummary> {
         val deadline = SystemClock.uptimeMillis() + WAIT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            assertTrue("Codex startup observation must keep the original pane actor current", app.container.repository.isCurrent(actor))
-            val result = runBlocking { app.container.repository.snapshot(scope, actor) }
+            assertTrue("Codex startup observation must keep the original pane actor current", PhysicalFixturePaths.repository(app).isCurrent(actor))
+            val result = runBlocking { PhysicalFixturePaths.repository(app).snapshot(scope, actor) }
             if (result is ApiResult.Success) {
                 val snapshot = result.value
                 val pane = snapshot.panes().singleOrNull { it.paneId == paneId && it.host == scope.host && it.session == scope.session }
                 if (pane != null && pane.cwd == root && pane.agent.equals("codex", ignoreCase = true)) {
-                    assertTrue("The original actor must remain current after Codex startup read", app.container.repository.isCurrent(actor))
+                    assertTrue("The original actor must remain current after Codex startup read", PhysicalFixturePaths.repository(app).isCurrent(actor))
                     return snapshot to pane
                 }
             }
@@ -710,7 +757,7 @@ class PhysicalVendorJournalAcceptanceTest {
         actor: ScopedReadContext,
         checkpoint: String,
     ) {
-        assertTrue("Installed connection must remain unchanged $checkpoint", app.container.connectionStore.connection.value === connection)
+        assertTrue("Installed connection must remain unchanged $checkpoint", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
         assertTrue("Original launcher actor must remain current $checkpoint", repository.isCurrent(actor))
     }
 
@@ -721,10 +768,10 @@ class PhysicalVendorJournalAcceptanceTest {
         expectedSessionId: String,
         checkpoint: String,
     ) {
-        assertTrue("Original read actor must remain current $checkpoint", app.container.repository.isCurrent(actor))
-        val result = runBlocking { app.container.repository.paneAgentIdentity(address, actor) }
+        assertTrue("Original read actor must remain current $checkpoint", PhysicalFixturePaths.actorRepository(app, actor).isCurrent(actor))
+        val result = runBlocking { PhysicalFixturePaths.actorRepository(app, actor).paneAgentIdentity(address, actor) }
         assertTrue("Read-only public pane identity must succeed $checkpoint", result is ApiResult.Success)
-        assertTrue("Pane actor must remain current after identity read $checkpoint", app.container.repository.isCurrent(actor))
+        assertTrue("Pane actor must remain current after identity read $checkpoint", PhysicalFixturePaths.actorRepository(app, actor).isCurrent(actor))
         val identity = (result as ApiResult.Success).value
         assertTrue("Public identity response must be successful $checkpoint", identity.ok)
         assertEquals("Public identity must still report this exact pane $checkpoint", address.paneId, identity.paneId)
@@ -742,8 +789,8 @@ class PhysicalVendorJournalAcceptanceTest {
     private fun awaitLiveReply(app: CollieApplication, address: PaneAddress, actor: ScopedReadContext, expectedReply: String): PaneChatResponse {
         val deadline = SystemClock.uptimeMillis() + WAIT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            assertTrue("Bounded Chat polling must keep the original pane actor current", app.container.repository.isCurrent(actor))
-            val result = runBlocking { app.container.repository.chat(address, limit = 200, expectedContext = actor) }
+            assertTrue("Bounded Chat polling must keep the original pane actor current", PhysicalFixturePaths.repository(app).isCurrent(actor))
+            val result = runBlocking { PhysicalFixturePaths.repository(app).chat(address, limit = 200, expectedContext = actor) }
             if (result is ApiResult.Success) {
                 val page = result.value
                 assertTrue("Actual vendor conversation must be available from the paired origin", page.available)
@@ -757,7 +804,7 @@ class PhysicalVendorJournalAcceptanceTest {
 
     private fun textOf(turn: TranscriptEntry): String = turn.parts.filter { it.kind == "text" }.joinToString("\n") { it.text.orEmpty() }
 
-    private fun awaitMain(scenario: ActivityScenario<MainActivity>, checkpoint: String, ready: (MainActivity) -> Boolean) {
+    private fun awaitMain(scenario: ActivityScenario<DashboardActivity>, checkpoint: String, ready: (DashboardActivity) -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + WAIT_MS
         var observed = false
         while (!observed && SystemClock.uptimeMillis() < deadline) {

@@ -40,6 +40,14 @@ import android.widget.CheckBox
 
 @RunWith(RobolectricTestRunner::class)
 class LaunchRecipeActivityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<CollieApplication>())
+    }
+
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test
     fun historySelectionOnlyFillsExactCommandAndNeverDispatchesAutomatically() {
         val fixture = fixture(runEnabled = true)
@@ -244,6 +252,54 @@ class LaunchRecipeActivityTest {
         } finally { fixture.controller.destroy() }
     }
 
+    @Test fun stoppedRenameReviewWipesCopiedLabelAndCannotDispatchItsOldPositive() {
+        val fixture = fixture(runEnabled = true)
+        try {
+            val activity = fixture.activity
+            allViews(activity.window.decorView).filterIsInstance<MaterialButton>()
+                .first { it.text == activity.getString(R.string.recipes_rename) }.performClick()
+            val dialog = latestDialog()
+            val input = allViews(dialog.window!!.decorView).filterIsInstance<EditText>().single()
+            input.setText("private old label")
+            val oldPositive = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+            fixture.controller.pause().stop()
+            idleMain()
+            assertFalse(dialog.isShowing)
+            assertEquals("", input.text.toString())
+            oldPositive.performClick()
+            idleMain()
+            assertEquals(0, fixture.api.renameDispatches)
+        } finally { fixture.controller.destroy() }
+    }
+
+    @Test fun retiredRenameReviewCannotBorrowFreshSameOwnerActorAfterReload() {
+        val fixture = fixture(runEnabled = true)
+        try {
+            val activity = fixture.activity
+            allViews(activity.window.decorView).filterIsInstance<MaterialButton>()
+                .first { it.text == activity.getString(R.string.recipes_rename) }.performClick()
+            val dialog = latestDialog()
+            val input = allViews(dialog.window!!.decorView).filterIsInstance<EditText>().single()
+            val oldPositive = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+            input.setText("stale catalog label")
+            val repository = LaunchRecipeActivity::class.java.getDeclaredField("repository").run {
+                isAccessible = true; get(activity) as CollieRepository
+            }
+            val oldActor = repository.readContext(Scope())!!
+            repository.selectScope(Scope(host = "other"))
+            repository.selectScope(Scope())
+            LaunchRecipeActivity::class.java.getDeclaredMethod("load").apply { isAccessible = true }.invoke(activity)
+            awaitMain { allViews(activity.window.decorView).filterIsInstance<MaterialButton>()
+                .any { it.text == activity.getString(R.string.recipes_rename) && it.isEnabled } }
+            assertFalse(repository.isCurrent(oldActor))
+            assertFalse(dialog.isShowing)
+            assertEquals("", input.text.toString())
+            oldPositive.performClick()
+            idleMain()
+            assertEquals(0, fixture.api.renameDispatches)
+        } finally { fixture.controller.destroy() }
+    }
+
     private data class Fixture(
         val controller: org.robolectric.android.controller.ActivityController<LaunchRecipeActivity>,
         val api: TestApi,
@@ -259,8 +315,8 @@ class LaunchRecipeActivityTest {
         val repository = CollieRepository(
             api, store, OriginValidator(), launchIntentStore = LaunchIntentStore(app, TestCipher(), Json), intentJson = Json,
         )
+        legacyActivityFixture.installRepository(repository)
         val controller = Robolectric.buildActivity(LaunchRecipeActivity::class.java, LaunchRecipeActivity.intent(app, Scope(), LaunchRecipeActivity.MODE_RUN))
-        LaunchRecipeActivity::class.java.getDeclaredField("repository").apply { isAccessible = true }.set(controller.get(), repository)
         controller.create().start().resume().visible()
         idleMain()
         return Fixture(controller, api, store)

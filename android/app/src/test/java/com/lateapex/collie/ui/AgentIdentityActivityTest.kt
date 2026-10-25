@@ -36,6 +36,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
@@ -50,10 +52,13 @@ import org.robolectric.Shadows.shadowOf
 class AgentIdentityActivityTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val app: CollieApplication get() = context.applicationContext as CollieApplication
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+
+    @Before fun setUpActivityRouting() { legacyActivityFixture = LegacyActivityFixture(app) }
+    @After fun tearDownActivityRouting() { legacyActivityFixture.close() }
 
     @Test
     fun connectionRetirementListenersRunOutsideTheRepositoryMonitorAndReturnFreshContext() {
-        val original = app.container.repository
         val store = object : ConnectionStore {
             override val connection = MutableStateFlow<Connection?>(
                 Connection(CollieOrigin("https://identity.fixture/"), "fixture", "old-token"),
@@ -61,10 +66,10 @@ class AgentIdentityActivityTest {
             override fun save(connection: Connection) { this.connection.value = connection }
             override fun clear() { connection.value = null }
         }
-        val repository = install(agentApi(
+        val repository = CollieRepository(agentApi(
             BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))),
             ApiResult.Failure(ApiFailure.Network("unused")),
-        ) {}, store)
+        ) {}, store, app.container.originValidator)
         val oldContext = repository.readContext(Scope(), "w1:p1")!!
         var monitorHeld = true
         var callbacks = 0
@@ -82,15 +87,13 @@ class AgentIdentityActivityTest {
             assertTrue(repository.isCurrent(context!!))
         } finally {
             registration.close()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun atomicCompletionRejectsTheExactOldLoadingAfterPublicRetirementAndAdmitsOnlyFreshLoading() {
-        val original = app.container.repository
         val response = CompletableDeferred<ApiResult<AgentIdentityResponse>>()
-        val repository = install(object : CollieApi by app.container.api {
+        val repository = install(object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(
                 BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))), 200,
             )
@@ -135,13 +138,11 @@ class AgentIdentityActivityTest {
             assertEquals("fresh-agent", vm.state.value.identity?.agent)
         } finally {
             vm.screenStopped()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun displaysOwnerReportedFactsAndExplicitUnknownAuthorityWithoutFocusOrMutationControls() {
-        val original = app.container.repository
         var reads = 0
         install(agentApi(
             BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))),
@@ -175,13 +176,11 @@ class AgentIdentityActivityTest {
             assertFalse(visible.contains("Release"))
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun knownStatusWithUnknownOptionalFactsRemainsReachableInTheActualActivity() {
-        val original = app.container.repository
         install(agentApi(
             BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))),
             ApiResult.Success(AgentIdentityResponse(true, "w1:p1", "codex", AgentStatus.WORKING,
@@ -200,13 +199,11 @@ class AgentIdentityActivityTest {
             assertTrue(visible.contains("State authority: not exposed"))
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun unsupportedRuntimeExplainsRefusalWithoutRequestingAgentDetails() {
-        val original = app.container.repository
         var reads = 0
         install(agentApi(
             BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to false))),
@@ -224,16 +221,14 @@ class AgentIdentityActivityTest {
             assertEquals(0, reads)
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun retiredCapturedReadCannotRenderAfterAReplacementSubjectIsSelected() {
-        val original = app.container.repository
         val response = CompletableDeferred<ApiResult<AgentIdentityResponse>>()
         var reads = 0
-        install(object : CollieApi by app.container.api {
+        install(object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(
                 BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))), 200,
             )
@@ -247,15 +242,17 @@ class AgentIdentityActivityTest {
                 ), 200)
             }
         })
+        val owner = legacyActivityFixture.owner
         val controller = Robolectric.buildActivity(
             AgentIdentityActivity::class.java,
             AgentIdentityActivity.intent(context, PaneAddress(Scope(), "w1:p1")),
         ).create().start().resume().visible()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
         try {
             val activity = controller.get()
             shadowOf(activity.mainLooper).idle()
             assertEquals(1, reads)
-            app.container.repository.selectSubject(Scope(), "replacement-pane")
+            repository.selectSubject(Scope(), "replacement-pane")
             response.complete(ApiResult.Success(AgentIdentityResponse(
                 ok = true, paneId = "w1:p1", agent = "private-old-agent", status = AgentStatus.WORKING,
                 session = AgentIdentitySession("codex", "codex", "id", "private-old-session"),
@@ -273,15 +270,13 @@ class AgentIdentityActivityTest {
             assertFalse(collectText(activity.window.decorView).contains("private-old-session"))
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun visibleIdentityCanRetryTransientFailureAndReachASecondCurrentRead() {
-        val original = app.container.repository
         var reads = 0
-        install(object : CollieApi by app.container.api {
+        install(object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(
                 BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))), 200,
             )
@@ -311,16 +306,14 @@ class AgentIdentityActivityTest {
             assertTrue(collectText(activity.window.decorView).contains("retry-session"))
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun stoppedScreenClearsPrivateTextAndCannotRenderItsLateReply() {
-        val original = app.container.repository
         val late = CompletableDeferred<ApiResult<AgentIdentityResponse>>()
         var reads = 0
-        install(object : CollieApi by app.container.api {
+        install(object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(
                 BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))), 200,
             )
@@ -355,15 +348,13 @@ class AgentIdentityActivityTest {
             assertFalse(collectText(activity.window.decorView).contains("late-private-session"))
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun authRefusalIsDistinctAndDoesNotDeleteThePairedCredential() {
-        val original = app.container.repository
         var reads = 0
-        install(object : CollieApi by app.container.api {
+        install(object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(
                 BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))), 200,
             )
@@ -376,11 +367,14 @@ class AgentIdentityActivityTest {
                 )
             }
         })
-        val configuredToken = app.container.repository.connection.value?.token
+        val owner = legacyActivityFixture.owner
         val controller = Robolectric.buildActivity(
             AgentIdentityActivity::class.java,
             AgentIdentityActivity.intent(context, PaneAddress(Scope(), "w1:p1")),
-        ).create().start().resume().visible()
+        ).create()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
+        val configuredToken = repository.connection.value?.token
+        controller.start().resume().visible()
         try {
             val activity = controller.get()
             shadowOf(activity.mainLooper).idle()
@@ -392,18 +386,19 @@ class AgentIdentityActivityTest {
             shadowOf(activity.mainLooper).idle()
             assertEquals(2, reads)
             assertTrue(collectText(activity.window.decorView).contains("recovered-after-auth"))
-            assertEquals(configuredToken, app.container.repository.connection.value?.token)
+            assertEquals(configuredToken, repository.connection.value?.token)
+            val storedOwner = app.container.serverRegistry.find(owner.serverId)
+            assertEquals(owner.credentialIncarnation, storedOwner?.credentialIncarnationId)
+            assertEquals(configuredToken, storedOwner?.activeConnection?.token)
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun refreshDuringAnAcknowledgedButUnfinishedSelectionCannotAdmitOldIdentity() {
-        val original = app.container.repository
         var reads = 0
-        val repository = install(agentApi(
+        install(agentApi(
             BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))),
             ApiResult.Success(AgentIdentityResponse(true, "w1:p1", "codex", AgentStatus.WORKING,
                 AgentIdentitySession("codex", "codex", "id", "current-private-session"),
@@ -412,6 +407,7 @@ class AgentIdentityActivityTest {
         val controller = Robolectric.buildActivity(AgentIdentityActivity::class.java,
             AgentIdentityActivity.intent(context, PaneAddress(Scope(), "w1:p1")))
             .create().start().resume().visible()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, legacyActivityFixture.owner, controller.get())
         val afterAck = CountDownLatch(1)
         val release = CountDownLatch(1)
         var armed = true
@@ -472,13 +468,11 @@ class AgentIdentityActivityTest {
             replacement.join(2_000)
             registration.close()
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun offMainAuthorityRetirementAcknowledgesOnlyAfterQueuedMainThreadWipe() {
-        val original = app.container.repository
         install(agentApi(
             BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))),
             ApiResult.Success(AgentIdentityResponse(
@@ -489,13 +483,16 @@ class AgentIdentityActivityTest {
         ) {})
         var armed = false
         val retirementObserved = CountDownLatch(1)
-        val registration = app.container.repository.onReadContextInvalidated {
-            if (armed) retirementObserved.countDown()
-        }
+        val owner = legacyActivityFixture.owner
         val controller = Robolectric.buildActivity(
             AgentIdentityActivity::class.java,
             AgentIdentityActivity.intent(context, PaneAddress(Scope(), "w1:p1")),
-        ).create().start().resume().visible()
+        ).create()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
+        val registration = repository.onReadContextInvalidated {
+            if (armed) retirementObserved.countDown()
+        }
+        controller.start().resume().visible()
         try {
             val activity = controller.get()
             shadowOf(activity.mainLooper).idle()
@@ -505,38 +502,43 @@ class AgentIdentityActivityTest {
             armed = true
             val returned = CountDownLatch(1)
             val invalidator = Thread {
-                app.container.repository.selectSubject(Scope(), "replacement")
+                repository.selectSubject(Scope(), "replacement")
                 returned.countDown()
             }
             invalidator.start()
-            assertTrue("authority listener entered", retirementObserved.await(2, TimeUnit.SECONDS))
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            while (invalidator.state != Thread.State.WAITING && invalidator.isAlive && System.nanoTime() < deadline) {
-                Thread.yield()
+            var waitingForActivityAck = false
+            while (!waitingForActivityAck && invalidator.isAlive && System.nanoTime() < deadline) {
+                val stack = invalidator.stackTrace
+                waitingForActivityAck = invalidator.state == Thread.State.WAITING && stack.any { frame ->
+                    frame.className.endsWith("OriginalOwnerRetirementKt") &&
+                        frame.methodName in setOf("withMainCustodyAck", "withRetirementOnMain")
+                }
+                if (!waitingForActivityAck) Thread.yield()
             }
-            assertEquals("listener must wait for the queued wipe acknowledgement", Thread.State.WAITING, invalidator.state)
+            assertTrue("the actual Activity listener is waiting for its queued main-thread wipe ACK", waitingForActivityAck)
             assertEquals("selectSubject cannot return before the main looper runs the wipe", 1L, returned.count)
+            assertEquals("later listeners cannot pass the earlier Activity ACK", 1L, retirementObserved.count)
             assertTrue("the paused main looper has not run the wipe yet", collectText(activity.window.decorView).contains("off-main-private-session"))
             shadowOf(activity.mainLooper).idle()
-            assertTrue("retirement listener returns only after the main-thread wipe", returned.await(2, TimeUnit.SECONDS))
+            assertTrue("the later listener runs only after the Activity ACK", retirementObserved.await(2, TimeUnit.SECONDS))
+            assertTrue("retirement returns only after the main-thread wipe", returned.await(2, TimeUnit.SECONDS))
             invalidator.join(2_000)
             assertFalse(collectText(activity.window.decorView).contains("off-main-private-session"))
         } finally {
             registration.close()
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun implicitSharedCallsCaptureTheCurrentTargetAfterACompletedHostSessionSelection() {
-        val original = app.container.repository
         val requests = CopyOnWriteArrayList<Pair<String, Scope>>()
         fun <T> answer(method: String, scope: Scope, value: T): ApiResult<T> {
             requests.add(method to scope)
             return ApiResult.Success(value, 200)
         }
-        val repository = install(object : CollieApi by app.container.api {
+        val repository = install(object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) =
                 answer("config", scope, BridgeConfigResponse(mux = MuxConfigResponse(name = scope.host.orEmpty())))
             override suspend fun snapshot(connection: Connection, scope: Scope) = answer("snapshot", scope,
@@ -623,15 +625,13 @@ class AgentIdentityActivityTest {
             }
         } finally {
             repository.beforeReadContextCaptureForTesting = {}
-            restoreRepository(original)
         }
     }
 
     @Test
     fun anImplicitSharedReadCapturedBeforeReplacementCannotDispatchAndFreshExplicitWideReadsRemainValid() {
-        val original = app.container.repository
         val scopes = CopyOnWriteArrayList<Scope>()
-        val repository = install(object : CollieApi by app.container.api {
+        val repository = install(object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<SnapshotResponse> {
                 scopes.add(scope)
                 return ApiResult.Success(SnapshotResponse(scope.host.orEmpty(), agents = emptyList(),
@@ -686,7 +686,6 @@ class AgentIdentityActivityTest {
             releaseAdmission.countDown()
             worker.join(2_000)
             repository.beforeReadAdmissionForTesting = {}
-            restoreRepository(original)
         }
     }
 
@@ -697,18 +696,18 @@ class AgentIdentityActivityTest {
             override fun save(connection: Connection) = Unit
             override fun clear() = Unit
         }
-        return CollieRepository(api, store, app.container.originValidator).also { restoreRepository(it) }
-    }
-
-    private fun restoreRepository(repository: CollieRepository) {
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository)
+        val responseFixture = CollieRepository(api, store, app.container.originValidator)
+        legacyActivityFixture.installRepository(responseFixture)
+        // Direct ViewModel contracts use this explicitly supplied repository. Activities resolve
+        // their own exact production lane after creation through activityBoundRepository.
+        return responseFixture
     }
 
     private fun agentApi(
         config: BridgeConfigResponse,
         result: ApiResult<AgentIdentityResponse>,
         read: () -> Unit,
-    ): CollieApi = object : CollieApi by app.container.api {
+    ): CollieApi = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
         override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(config, 200)
         override suspend fun paneAgentIdentity(connection: Connection, address: PaneAddress): ApiResult<AgentIdentityResponse> {
             read()

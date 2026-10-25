@@ -5,6 +5,7 @@ import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.network.*
 import com.lateapex.collie.ui.NativePreferences
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -84,6 +85,110 @@ class OfflineContentStoreTest {
         assertNotNull(f.cold().pane(f.pane))
     }
 
+    @Test fun savedServerRoutesPartitionReadsAndDraftsAndRouteRetirementLeavesSibling() = Fixture().use { f ->
+        val owner = f.pane.owner
+        val routeA = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), f.pane.incarnation, owner)
+        val routeB = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), f.pane.incarnation, owner)
+        val a = f.pane.copy(savedServerRoute = routeA)
+        val b = f.pane.copy(savedServerRoute = routeB)
+        assertTrue(f.store.chooseRetention(OfflineContentStore.Retention.ONE_DAY))
+        assertTrue(f.store.chooseDrafts(true))
+        assertTrue(f.store.retainPane(a, mirror(), entries()) { true })
+        assertTrue(f.store.retainPane(b, mirror(), entries()) { true })
+        assertTrue(f.store.saveDraft("same-draft", "server A", owner, a))
+        assertTrue(f.store.saveDraft("same-draft", "server B", owner, b))
+        assertEquals("server A", f.cold().draft("same-draft", owner, a))
+        assertEquals("server B", f.cold().draft("same-draft", owner, b))
+
+        // Original owner retirement still applies only to legacy untagged rows.
+        assertTrue(f.store.retireOwner(owner))
+        assertNotNull(f.cold().pane(a)); assertNotNull(f.cold().pane(b))
+        assertTrue(f.cold().retireSavedServer(routeA))
+        assertNull(f.cold().pane(a)); assertNull(f.cold().draft("same-draft", owner, a))
+        assertNotNull(f.cold().pane(b)); assertEquals("server B", f.cold().draft("same-draft", owner, b))
+    }
+
+    @Test fun zeroRowSavedServerTombstoneSurvivesRestartAndRejectsLateEncryptedWrite() = Fixture().use { f ->
+        assertTrue(f.store.chooseRetention(OfflineContentStore.Retention.ONE_DAY))
+        val route = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), f.pane.incarnation, f.pane.owner)
+        val scope = f.pane.copy(savedServerRoute = route)
+        val key = RetainedReadDatabase.digest("read:${scope.target}")
+        val owner = scope.owner.storageIdentity
+        val oldEpoch = f.storeDatabaseEpoch(key, owner, scope.target, route)
+        assertTrue(f.store.retireSavedServer(route)) // No row existed; the tombstone is still durable.
+        val restarted = f.cold()
+        assertFalse(f.lateWrite(key, owner, scope.target, route, oldEpoch))
+        assertNull(restarted.pane(scope))
+    }
+
+    @Test fun nativePreferencesNeverAdoptsLegacyTextIntoAExplicitRouteAndRetiresOnlyThatRamPartition() = Fixture().use { f ->
+        assertTrue(f.store.chooseDrafts(true))
+        val owner = f.pane.owner
+        val routeA = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), f.pane.incarnation, owner)
+        val routeB = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), f.pane.incarnation, owner)
+        val a = f.pane.copy(savedServerRoute = routeA)
+        val b = f.pane.copy(savedServerRoute = routeB)
+        val native = NativePreferences(f.context, f.store) { f.clock }
+        val oldKey = legacyKey(f.pane)
+        f.context.getSharedPreferences(NativePreferences.PREFERENCES, Context.MODE_PRIVATE)
+            .edit().putString("pane_draft:$oldKey", "ambiguous old text").commit()
+
+        native.savePaneDraft("same", "A text", owner, a)
+        native.savePaneDraft("same", "B text", owner, b)
+        assertEquals("A text", native.paneDraft("same", owner, a))
+        assertEquals("B text", native.paneDraft("same", owner, b))
+        assertEquals("", native.paneDraft(oldKey, owner, a)) // explicit route never probes the untagged key
+        native.retireSavedServerContent(routeA)
+        assertEquals("", native.paneDraft("same", owner, a))
+        assertEquals("B text", native.paneDraft("same", owner, b))
+    }
+
+    @Test fun untaggedRetainedScopeTargetKeepsTheLegacyDigestAndOmitsNullRoute() {
+        val scope = RetainedReadScope(
+            ScopedCustodyOwner("https://retention.test/mount/", "https://retention.test/mount/", "paired-fixture"),
+            "00000000-0000-0000-0000-000000000001", "peer-a", "session-a", "pane-1",
+        )
+        val oldJson = "{\"owner\":{\"origin\":\"https://retention.test/mount/\",\"mount\":\"https://retention.test/mount/\",\"pairedDeviceIdentity\":\"paired-fixture\"},\"incarnation\":\"00000000-0000-0000-0000-000000000001\",\"host\":\"peer-a\",\"session\":\"session-a\",\"subject\":\"pane-1\"}"
+        assertEquals(RetainedReadDatabase.digest(oldJson), scope.target)
+        assertFalse(Json.encodeToString(RetainedReadScope.serializer(), scope).contains("savedServerRoute"))
+    }
+
+    @Test fun retiredRouteCannotRepublishRamDraftAfterZeroRowRetirementWithPersistenceDisabled() = Fixture().use { f ->
+        val owner = f.pane.owner
+        val route = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), f.pane.incarnation, owner)
+        val scope = f.pane.copy(savedServerRoute = route)
+        val native = NativePreferences(f.context, f.store) { f.clock }
+        assertFalse(f.store.draftsEnabled)
+        native.savePaneDraft("ram-only", "valid local draft", owner, scope)
+        assertEquals("valid local draft", native.paneDraft("ram-only", owner, scope))
+        assertTrue(f.cold().retireSavedServer(route)) // No ciphertext draft was ever written.
+        native.savePaneDraft("late", "late callback secret", owner, scope, current = { true })
+        assertEquals("", native.paneDraft("late", owner, scope))
+        assertEquals("", native.paneDraft("ram-only", owner, scope))
+        val restartedFacade = NativePreferences(f.context, f.cold()) { f.clock }
+        restartedFacade.savePaneDraft("restart-late", "late after restart", owner, scope, current = { true })
+        assertEquals("", restartedFacade.paneDraft("restart-late", owner, scope))
+        assertEquals("", restartedFacade.paneDraft("ram-only", owner, scope))
+    }
+
+    @Test fun savedServerRamRetirementRejectsLateCallbacksAndPreservesExactSiblingOwner() = Fixture().use { f ->
+        val owner = f.pane.owner
+        val routeA = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), f.pane.incarnation, owner)
+        // Even conflicting original-owner provenance must not erase a different exact RAM row.
+        val ownerB = owner.copy(pairedDeviceIdentity = "other-original-owner")
+        val routeB = routeA.copy(originalScopedCustodyOwner = ownerB)
+        val a = f.pane.copy(savedServerRoute = routeA)
+        val b = f.pane.copy(owner = ownerB, savedServerRoute = routeB)
+        val native = NativePreferences(f.context, f.store) { f.clock }
+        native.savePaneDraft("same", "A text", owner, a)
+        native.savePaneDraft("same", "B text", ownerB, b)
+        native.retireSavedServerContent(routeA)
+        native.savePaneDraft("same", "late A secret", owner, a, current = { true })
+        assertEquals("", native.paneDraft("same", owner, a))
+        assertEquals("B text", native.paneDraft("same", ownerB, b))
+        assertEquals("", native.paneDraft("same", owner, b))
+    }
+
     @Test fun perPaneAndTotalCiphertextQuotasPruneOldestWithoutDroppingNewCurrentCopy() = Fixture().use { f ->
         f.store.chooseRetention(OfflineContentStore.Retention.SEVEN_DAYS)
         for (index in 0..120) {
@@ -114,6 +219,36 @@ class OfflineContentStoreTest {
         assertNull(cold.pane(f.pane)); assertEquals(0L to 0, cold.storageUsage())
         assertFalse(cold.retainPane(f.pane, mirror(), entries()) { true })
         assertFalse(File(f.directory, "owner-${f.pane.owner.storageIdentity}.wipe").exists())
+    }
+
+    @Test fun conflictingOwnerRetirementCannotOverwriteAnInterruptedExactRouteWipe() = Fixture().use { f ->
+        assertTrue(f.store.chooseRetention(OfflineContentStore.Retention.ONE_DAY))
+        val routeA = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), f.pane.incarnation, f.pane.owner)
+        val ownerB = f.pane.owner.copy(pairedDeviceIdentity = "different-original-owner")
+        val routeB = routeA.copy(originalScopedCustodyOwner = ownerB)
+        val a = f.pane.copy(savedServerRoute = routeA)
+        val b = f.pane.copy(owner = ownerB, savedServerRoute = routeB)
+        val sibling = f.pane.copy(savedServerRoute = routeA.copy(serverId = com.lateapex.collie.domain.ServerId.random()))
+        assertTrue(f.store.retainPane(a, mirror(), entries()) { true })
+        assertTrue(f.store.retainPane(b, mirror(), entries()) { true })
+        assertTrue(f.store.retainPane(sibling, mirror(), entries()) { true })
+
+        val path = File(f.directory, "content.db")
+        val backup = File(f.directory, "held-ciphertext.db")
+        assertTrue(path.renameTo(backup)); assertTrue(path.mkdir())
+        assertFalse(f.store.retireSavedServer(routeA)) // The durable intent exists; SQLite cannot open.
+        val pendingA = File(f.directory, "route-${routeA.routeHash}-${routeA.ownerHash}.wipe")
+        assertTrue(pendingA.isFile)
+        assertTrue(path.delete()); assertTrue(backup.renameTo(path))
+
+        // A second destructive operation may recover this facade, but must preserve A's intent.
+        assertTrue(f.store.retireSavedServer(routeB))
+        assertTrue(pendingA.isFile)
+        val cold = f.cold()
+        assertNull(cold.pane(a)); assertNull(cold.pane(b)); assertNotNull(cold.pane(sibling))
+        assertFalse(cold.retainPane(a, mirror(), entries()) { true })
+        assertFalse(cold.retainPane(b, mirror(), entries()) { true })
+        assertFalse(pendingA.exists())
     }
 
     @Test fun originalOwnerRetirementPreservesSuccessorAndPasswordClearsOnlyItsPaneAndDraft() = Fixture().use { f ->
@@ -276,6 +411,12 @@ class OfflineContentStoreTest {
         val dashboard = RetainedReadScope(ScopedCustodyOwner("https://retention.test/mount/", "https://retention.test/mount/", "paired-fixture"), "00000000-0000-0000-0000-000000000001", "peer-a", "session-a", null)
         val pane = dashboard.copy(subject = "pane-1")
         fun cold() = OfflineContentStore(RetainedReadDatabase(context, cipher, { clock }, directory), { clock })
+        fun storeDatabaseEpoch(key: String, owner: String, target: String, route: SavedServerCustodyRoute): String =
+            RetainedReadDatabase(context, cipher, { clock }, directory).epoch(key, owner, target, "read", route)!!
+        fun lateWrite(key: String, owner: String, target: String, route: SavedServerCustodyRoute,
+            epoch: String): Boolean = RetainedReadDatabase(context, cipher, { clock }, directory).write(
+            key, owner, target, "read", "{}", clock + 24L * 60 * 60 * 1000, 24L * 60 * 60 * 1000, epoch, route,
+        ) { true }
         override fun close() { directory.deleteRecursively() }
     }
     companion object {

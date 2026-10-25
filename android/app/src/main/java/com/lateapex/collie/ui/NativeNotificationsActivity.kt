@@ -1,46 +1,51 @@
 package com.lateapex.collie.ui
 
-import android.content.Intent
-import android.provider.Settings
-import android.widget.ScrollView
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.button.MaterialButton
-import com.lateapex.collie.R
 import com.lateapex.collie.CollieApplication
+import com.lateapex.collie.R
+import com.lateapex.collie.domain.ServerId
 import kotlinx.coroutines.launch
 
-/** Existing server notification preferences/snooze remain in Settings; this owns native enrollment. */
+/** Native delivery enrollment is managed independently for each committed server owner. */
 class NativeNotificationsActivity : AppCompatActivity() {
-    private val runtime get() = (application as CollieApplication).container.nativePush
-    private lateinit var status: TextView
+    private val app get() = (application as CollieApplication).container
+    private val runtime get() = app.nativePush
+    private lateinit var content: LinearLayout
+    private var pendingServerId: ServerId? = null
+    private var pendingServerIncarnation: String? = null
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) enable() else status.text = getString(R.string.native_notifications_permission)
+        val saved = pendingServerId
+        val incarnation = pendingServerIncarnation
+        clearPendingPermission()
+        if (granted) {
+            if (saved != null && incarnation != null && app.serverRegistry.find(saved)?.let {
+                    it.credentialIncarnationId == incarnation && it.activeConnection?.isPaired == true
+                } == true) enable(saved, incarnation)
+
+        }
+        refresh()
     }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.prepareEdgeToEdgeContent()
         title = getString(R.string.native_notifications_title)
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(24)) }
-        status = TextView(this).apply { text = runtime.status(); textSize = 18f }
-        content.addView(status)
+        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(24)) }
         content.addView(TextView(this).apply { text = getString(R.string.native_notifications_setup) })
-        content.addView(MaterialButton(this).apply { text = getString(R.string.native_notifications_enable); setOnClickListener {
-            if (ContextCompat.checkSelfPermission(this@NativeNotificationsActivity, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) enable()
-            else permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } })
-        content.addView(MaterialButton(this).apply { text = getString(R.string.native_notifications_disable); setOnClickListener {
-            lifecycleScope.launch { runtime.disable(); status.text = runtime.status() }
-        } })
         content.addView(MaterialButton(this).apply {
             text = getString(R.string.native_notifications_channel_settings)
             setOnClickListener {
@@ -55,11 +60,70 @@ class NativeNotificationsActivity : AppCompatActivity() {
         root.applyAppTypeface()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                runtime.statusChanges.collect { status.text = runtime.status() }
+                runtime.statusChanges.collect { refresh() }
             }
         }
+        refresh()
     }
-    override fun onResume() { super.onResume(); if (::status.isInitialized) status.text = runtime.status() }
+
+    override fun onResume() { super.onResume(); refresh() }
+
+    private fun refresh() {
+        if (!::content.isInitialized) return
+        content.removeViews(2, (content.childCount - 2).coerceAtLeast(0))
+        val capture = app.serverRegistry.capture()
+        capture.records.forEach { record ->
+            val label = TextView(this).apply {
+                text = "${record.savedServer.friendlyName}\n${runtime.status(record.serverId)}"
+                textSize = 17f
+                setPadding(0, dp(16), 0, dp(4))
+            }
+            content.addView(label)
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            actions.addView(MaterialButton(this).apply {
+                text = getString(R.string.native_notifications_enable)
+                contentDescription = "$text · ${record.savedServer.friendlyName}"
+                isEnabled = record.credentialIncarnationId != null && record.activeConnection?.isPaired == true
+                setOnClickListener { requestEnable(record.serverId, record.credentialIncarnationId) }
+            })
+            actions.addView(MaterialButton(this).apply {
+                text = getString(R.string.native_notifications_disable)
+                contentDescription = "$text · ${record.savedServer.friendlyName}"
+                isEnabled = record.credentialIncarnationId != null
+                setOnClickListener {
+                    record.credentialIncarnationId?.let { incarnation ->
+                        lifecycleScope.launch { runtime.disable(record.serverId, incarnation); refresh() }
+                    }
+                }
+            })
+            content.addView(actions)
+        }
+
+    }
+
+    private fun requestEnable(serverId: ServerId, incarnation: String?) {
+        if (incarnation == null) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) enable(serverId, incarnation)
+        else {
+            clearPendingPermission()
+            pendingServerId = serverId
+            pendingServerIncarnation = incarnation
+            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+
+
+    private fun clearPendingPermission() {
+        pendingServerId = null
+        pendingServerIncarnation = null
+    }
+
+    private fun enable(serverId: ServerId, incarnation: String) {
+        lifecycleScope.launch { runtime.enable(this@NativeNotificationsActivity, serverId, incarnation); refresh() }
+    }
+
+
+
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
-    private fun enable() { lifecycleScope.launch { status.text = if (runtime.enable(this@NativeNotificationsActivity)) runtime.status() else getString(R.string.native_notifications_unavailable) } }
 }

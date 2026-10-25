@@ -41,6 +41,8 @@ import org.hamcrest.Matchers.allOf
 /** Pin lifecycle through the real More menu, dashboard, and pane switcher on the owned stock shell. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalPanePinsAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private data class Live(
         val app: CollieApplication,
         val connection: Connection,
@@ -49,8 +51,9 @@ class PhysicalPanePinsAcceptanceTest {
         val paneId: String,
         val root: String,
         var actor: ScopedReadContext,
+        var uiActor: ScopedReadContext? = null,
     ) {
-        val repository get() = app.container.repository
+        val repository get() = PhysicalFixturePaths.repository(app)
         val address get() = PaneAddress(scope, paneId)
     }
 
@@ -66,7 +69,7 @@ class PhysicalPanePinsAcceptanceTest {
         ActivityScenario.launch<PaneActivity>(paneIntent(live)).use { pane ->
             adoptActualPaneActor(pane, live)
             pane.onActivity { activity ->
-                originalRevision = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value.pane?.revision
+                originalRevision = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.pane?.revision
                     ?: error("The real pane snapshot has no revision")
             }
             val currentSummary = exactSummary(live, live.actor)
@@ -104,7 +107,7 @@ class PhysicalPanePinsAcceptanceTest {
                 pins.isPinned(afterRecreation, live.actor, live.repository::isCurrent))
             assertPinnedSwitcher(pane, live, afterRecreation)
             pane.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 assertEquals("Pinning never mutates the terminal journal revision", originalRevision, state.pane?.revision)
             }
 
@@ -120,7 +123,7 @@ class PhysicalPanePinsAcceptanceTest {
             }
             pane.onActivity { activity ->
                 assertEquals("Pin/unpin navigation leaves the controlled terminal revision unchanged", originalRevision,
-                    androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value.pane?.revision)
+                    PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.pane?.revision)
             }
             assertCurrent(live)
         }
@@ -135,13 +138,13 @@ class PhysicalPanePinsAcceptanceTest {
     ) {
         assertCurrent(live)
         pane.onActivity { activity ->
-            val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+            val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
             assertEquals("The native More action is bound to the exact displayed pane", live.paneId, state.pane?.paneId)
             val displayed = requireNotNull(state.paneReadContext)
             assertTrue("The displayed Pane actor is the same immutable authority witness",
-                sameActorWitness(live.actor, displayed))
-            assertTrue("The original accepted Pane actor remains current", live.repository.isCurrent(live.actor))
-            assertTrue("The displayed Pane actor remains current", live.repository.isCurrent(displayed))
+                sameActorWitness(requireNotNull(live.uiActor), displayed))
+            assertTrue("The displayed Pane actor remains current in its own Activity lane",
+                PhysicalFixturePaths.isCurrentActivityActor(activity, displayed))
             assertEquals("No saved copy can receive a pin action", null, state.savedCopy)
         }
         assertEquals("The current exact fixture summary reflects the requested prior state", !pinned,
@@ -151,13 +154,11 @@ class PhysicalPanePinsAcceptanceTest {
         assertCurrent(live)
         pane.onActivity { activity ->
             val displayed = requireNotNull(
-                androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value.paneReadContext)
+                PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
             assertTrue("The action remains on the accepted immutable Pane authority witness",
-                sameActorWitness(live.actor, displayed))
-            assertTrue("The original accepted Pane actor remains current after the action",
-                live.repository.isCurrent(live.actor))
-            assertTrue("The displayed Pane actor remains current after the action",
-                live.repository.isCurrent(displayed))
+                sameActorWitness(requireNotNull(live.uiActor), displayed))
+            assertTrue("The displayed Pane actor remains current in its own Activity lane after the action",
+                PhysicalFixturePaths.isCurrentActivityActor(activity, displayed))
         }
         assertEquals("The real More-menu action synchronously updates only the requested local pin",
             pinned, pins.isPinned(summary, live.actor, live.repository::isCurrent))
@@ -173,20 +174,20 @@ class PhysicalPanePinsAcceptanceTest {
 
     private fun assertPinnedDashboard(live: Live, target: PaneSummary, pins: NativePanePins) {
         assertOriginalPair(live)
-        ActivityScenario.launch<MainActivity>(Intent(live.app, MainActivity::class.java)).use { dashboard ->
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent(live)).use { dashboard ->
             val deadline = SystemClock.uptimeMillis() + WAIT_MS
             var loaded = false
             while (SystemClock.uptimeMillis() < deadline && !loaded) {
                 dashboard.onActivity { activity ->
-                    val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+                    val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
                     val actor = state.originalReadContext
                     val pane = state.panes.singleOrNull {
                         it.paneId == live.paneId && it.host == live.scope.host && it.session == live.scope.session
                     }
                     loaded = state.snapshot != null && state.lastSuccessAt != null &&
-                        actor != null && pane != null && live.repository.isCurrent(actor) &&
+                        actor != null && pane != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
                         actor.key.host == live.scope.host && actor.key.session == live.scope.session &&
-                        pane.cwd == live.root && pins.isPinned(pane, actor, live.repository::isCurrent) &&
+                        pane.cwd == live.root && pins.isPinned(pane, actor) { accepted -> PhysicalFixturePaths.isCurrentActivityActor(activity, accepted) } &&
                         dashboardHasPinnedTarget(activity, target)
                 }
                 if (!loaded) SystemClock.sleep(100)
@@ -203,15 +204,17 @@ class PhysicalPanePinsAcceptanceTest {
                 val expectedTitle = dashboardPaneText(target).primary
                 assertTrue("The exact owned pane is rendered inside the Pinned dashboard group",
                     descendants(sectionRows).filterIsInstance<TextView>().any { it.isShown && it.text.toString() == expectedTitle })
-                val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
                 val actor = requireNotNull(state.originalReadContext)
+                PhysicalFixturePaths.assertActivityOwner(activity, PhysicalFixturePaths.lane(live.app).owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, live.scope), actor)
                 assertTrue("Dashboard grouping is derived from the same exact pane and current profile actor",
-                    pins.isPinned(target, actor, live.repository::isCurrent))
-                assertTrue("Dashboard verification preserves the exact committed pair", live.app.container.connectionStore.captureCommitted() == live.committed)
+                    pins.isPinned(target, actor) { accepted -> PhysicalFixturePaths.isCurrentActivityActor(activity, accepted) })
+                assertTrue("Dashboard verification preserves the exact committed pair", PhysicalFixturePaths.connectionStore(live.app).captureCommitted() == live.committed)
             }
         }
         assertTrue("The original paired connection remains installed after dashboard navigation",
-            live.app.container.connectionStore.connection.value === live.connection)
+            PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
     }
 
     private fun assertPinnedSwitcher(pane: ActivityScenario<PaneActivity>, live: Live, target: PaneSummary) {
@@ -222,7 +225,7 @@ class PhysicalPanePinsAcceptanceTest {
         val launcherHome = (catalog as ApiResult.Success).value.home
         var expectedLabel: String? = null
         pane.onActivity { activity ->
-            val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+            val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
             val actor = requireNotNull(state.paneReadContext)
             val row = PaneSwitcherModel.sections(
                 panes = state.panes,
@@ -237,7 +240,7 @@ class PhysicalPanePinsAcceptanceTest {
                 mux = state.mux,
                 servers = state.servers,
                 launching = emptySet(),
-                pinned = NativePanePins(live.app).matcher(actor, live.repository::isCurrent),
+                pinned = NativePanePins(live.app).matcher(actor) { accepted -> PhysicalFixturePaths.isCurrentActivityActor(activity, accepted) },
             ).filterIsInstance<PaneSwitcherSection.Pinned>().single().rows.single {
                 it.pane.paneId == target.paneId && it.pane.host == target.host && it.pane.session == target.session
             }
@@ -302,7 +305,7 @@ class PhysicalPanePinsAcceptanceTest {
         assertTrue("The dated owned repository root is required", root?.matches(PhysicalFixturePaths.datedRootPattern) == true)
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Pin acceptance requires the isolated completion app", BuildConfig.APPLICATION_ID.endsWith(".completiontest"))
-        val connection = app.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("The existing stock completion profile remains paired", connection?.isPaired == true)
         val paired = requireNotNull(connection)
         assertEquals("The installed pair is the exact task-owned origin", origin, paired.origin)
@@ -310,10 +313,10 @@ class PhysicalPanePinsAcceptanceTest {
             host = args.getString("liveHost")?.trim()?.takeIf(String::isNotEmpty),
             session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
         )
-        assertEquals("The exact controlled scope must already be selected", scope, app.container.repository.selectedScope.value)
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
+        assertEquals("The exact controlled scope must already be selected", scope, PhysicalFixturePaths.repository(app).selectedScope.value)
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertTrue("The test captures the existing committed pairing incarnation", committed.connection === paired && committed.incarnationId != null)
-        val actor = requireNotNull(app.container.repository.readContext(scope, CONTROLLED_PANE))
+        val actor = requireNotNull(PhysicalFixturePaths.repository(app).readContext(scope, CONTROLLED_PANE))
         val live = Live(app, paired, committed, scope, CONTROLLED_PANE, requireNotNull(root), actor)
         val summary = exactSummary(live, actor)
         assertEquals("The target is rooted at the exact owned Git fixture", live.root, summary.cwd)
@@ -340,13 +343,13 @@ class PhysicalPanePinsAcceptanceTest {
         val deadline = SystemClock.uptimeMillis() + WAIT_MS
         while (accepted == null && SystemClock.uptimeMillis() < deadline) {
             pane.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val actor = state.paneReadContext
                 val summary = state.panes.singleOrNull { it.paneId == live.paneId && it.host == live.scope.host && it.session == live.scope.session }
                 val valid = actor != null && actor.key.origin == live.connection.origin.value &&
                     actor.key.pairedDeviceIdentity == live.actor.key.pairedDeviceIdentity &&
                     actor.key.host == live.scope.host && actor.key.session == live.scope.session &&
-                    actor.key.subjectIdentity == live.paneId && live.repository.isCurrent(actor) &&
+                    actor.key.subjectIdentity == live.paneId && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
                     state.pane?.paneId == live.paneId && state.savedCopy == null && state.lastSuccessAt != null &&
                     summary?.cwd == live.root && activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID) == live.paneId
                 if (valid) accepted = actor
@@ -357,29 +360,43 @@ class PhysicalPanePinsAcceptanceTest {
         val next = requireNotNull(accepted)
         assertTrue("Navigation may only advance within the same installed pairing and committed incarnation",
             next.connection === live.connection && next.connectionIncarnation == live.committed.incarnationId)
-        live.actor = next
+        live.uiActor = next
         assertCurrent(live)
+        pane.onActivity { activity ->
+            val actor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+            PhysicalFixturePaths.assertActivityOwner(activity, PhysicalFixturePaths.lane(live.app).owner,
+                NavigationTarget(NavigationTargetKind.PANE, live.scope, subjectId = live.paneId), actor)
+        }
     }
 
-    private fun paneIntent(live: Live) = Intent(live.app, PaneActivity::class.java)
+    private fun paneIntent(live: Live) = PhysicalFixturePaths.ownedIntent(
+        Intent(live.app, PaneActivity::class.java), PhysicalFixturePaths.lane(live.app).owner,
+        NavigationTarget(NavigationTargetKind.PANE, live.scope, subjectId = live.paneId),
+    )
         .putExtra(PaneActivity.EXTRA_PANE_ID, live.paneId)
         .putExtra(PaneActivity.EXTRA_HOST, live.scope.host)
         .putExtra(PaneActivity.EXTRA_SESSION, live.scope.session)
         .putExtra(PaneActivity.EXTRA_AGENT, "shell")
         .putExtra(PaneActivity.EXTRA_CWD, live.root)
 
+    private fun dashboardIntent(live: Live) = PhysicalFixturePaths.ownedIntent(
+        Intent(live.app, DashboardActivity::class.java), PhysicalFixturePaths.lane(live.app).owner,
+        NavigationTarget(NavigationTargetKind.SERVER_HOME, live.scope),
+    )
+
     private fun assertCurrent(live: Live) {
-        assertTrue("Every action remains fenced to the captured pane actor", live.repository.isCurrent(live.actor))
+        assertTrue("Every backend read remains fenced to its captured actor", live.repository.isCurrent(live.actor))
+        live.uiActor?.let { actor -> assertTrue("The original displayed pane actor remains current in its observed UI lane", PhysicalFixturePaths.actorRepository(live.app, actor).isCurrent(actor)) }
         assertOriginalPair(live)
     }
 
     private fun assertOriginalPair(live: Live) {
-        assertTrue("The same installed connection remains selected", live.app.container.connectionStore.connection.value === live.connection)
+        assertTrue("The same installed connection remains selected", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
         assertEquals("The exact committed pairing owner and incarnation remain unchanged", live.committed,
-            live.app.container.connectionStore.captureCommitted())
+            PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
     }
 
-    private fun dashboardHasPinnedTarget(activity: MainActivity, target: PaneSummary): Boolean {
+    private fun dashboardHasPinnedTarget(activity: DashboardActivity, target: PaneSummary): Boolean {
         val list = activity.findViewById<RecyclerView>(R.id.pane_list) ?: return false
         val section = (0 until list.childCount).asSequence().map(list::getChildAt).firstOrNull { child ->
             child.findViewById<TextView>(R.id.section_title)?.text?.toString() ==

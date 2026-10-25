@@ -17,6 +17,7 @@ import com.lateapex.collie.data.PaneLayoutIntentOwner
 import com.lateapex.collie.data.PaneLayoutIntentStore
 import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.data.SecretCipher
+import com.lateapex.collie.data.savedServerCustodyRoute
 import com.lateapex.collie.domain.CollieOrigin
 import com.lateapex.collie.domain.Connection
 import com.lateapex.collie.domain.PaneAddress
@@ -39,16 +40,25 @@ import org.robolectric.shadows.ShadowDialog
 import androidx.appcompat.app.AlertDialog
 import org.robolectric.Shadows.shadowOf
 
+/** The actual graph receives its fault-capable cipher before any startup store exists. */
+class LayoutRecoveryFixtureApplication : com.lateapex.collie.LegacyCompatibilityTestApplication() {
+    internal val fixtureCipher by lazy { LayoutActivityTest.TestCipher() }
+    override fun createContainer(): AppContainer = AppContainer(this, fixtureCipher,
+        okhttp3.OkHttpClient.Builder().addInterceptor {
+            throw java.io.IOException("Layout response fixture never opens network connections")
+        }.build())
+}
+
 @RunWith(RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = LayoutRecoveryFixtureApplication::class)
 class LayoutActivityTest {
     @Test
     fun refreshKeepsRecoveredUnknownLockedToTheSameRequestAndNeverPlansAnotherEffect() {
-        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        val originalRepository = app.container.repository
-        val originalStore = app.container.paneLayoutIntentStore
+        val app = ApplicationProvider.getApplicationContext<LayoutRecoveryFixtureApplication>()
+        val activityRouting = LegacyActivityFixture(app)
         val initialConnection = Connection(CollieOrigin("https://layout.fixture/"), "phone", "secret-token")
         var receiptsReady = true
-        val cipher = TestCipher()
+        val cipher = app.fixtureCipher
         val connectionStore = object : ConnectionStore {
             override val connection = MutableStateFlow<Connection?>(initialConnection)
             override fun save(connection: Connection) { this.connection.value = connection }
@@ -58,7 +68,7 @@ class LayoutActivityTest {
         var mutations = 0
         val layout = LayoutSnapshot("space", "tab", false, LayoutRect(0, 0, 80, 24), "pane-1",
             listOf(LayoutPane("pane-1", true, LayoutRect(0, 0, 80, 24))), emptyList())
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(
                 BridgeConfigResponse(
                     mux = MuxConfigResponse(name = "herdr", capabilities = mapOf("paneLayout" to true,
@@ -87,31 +97,37 @@ class LayoutActivityTest {
             override suspend fun controlOperation(connection: Connection, scope: Scope, requestId: String): ApiResult<ControlOperationResponse> = ApiResult.Success(
                 ControlOperationResponse(true, ControlOperation(1, requestId, "succeeded", "paneSplit", "a".repeat(64), System.currentTimeMillis(), System.currentTimeMillis())), 200)
         }
-        val repository = CollieRepository(api, connectionStore, app.container.originValidator)
-        val repositoryField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val storeField = AppContainer::class.java.getDeclaredField("paneLayoutIntentStore").apply { isAccessible = true }
-        val preferences = app.getSharedPreferences("collie_layout_intents", Context.MODE_PRIVATE)
-        preferences.edit().clear().commit()
-        val intentStore = PaneLayoutIntentStore(app, cipher, Json { ignoreUnknownKeys = true })
-        repositoryField.set(app.container, repository)
-        storeField.set(app.container, intentStore)
+        val responseFixture = CollieRepository(api, connectionStore, app.container.originValidator)
+        val intentStore = app.container.paneLayoutIntentStore
+        activityRouting.installRepository(responseFixture)
+        responseFixture.dispose()
         val scope = Scope()
         val subject = "pane-1"
-        repository.selectSubject(scope, subject)
-        runBlocking { repository.snapshot(scope) }
-        val captured: ScopedReadContext = repository.readContext(scope, subject)!!
-        val owner = PaneLayoutIntentOwner.from(captured, subject)
+        val launchIntent = activityRouting.intent(NavigationTarget(NavigationTargetKind.LAYOUT, scope, subjectId = subject))
+            .putOn(Intent(app, LayoutActivity::class.java).putExtra(LayoutActivity.EXTRA_PANE_ID, subject))
+        val controller = Robolectric.buildActivity(LayoutActivity::class.java, launchIntent).create()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, activityRouting.owner, controller.get())
+        val captured: ScopedReadContext = requireNotNull(repository.readContext(scope, subject))
+        runBlocking { assertTrue(repository.snapshot(scope, captured) is ApiResult.Success) }
+        val route = requireNotNull(captured.savedServerCustodyRoute())
+        assertEquals(activityRouting.owner.serverId, route.serverId)
+        assertEquals(activityRouting.owner.credentialIncarnation, route.credentialIncarnation)
+        val owner = PaneLayoutIntentOwner.from(captured, subject, route)
+        assertEquals(activityRouting.owner.credentialIncarnation, owner.credentialIncarnation)
         val action = buildJsonObject { put("kind", "split"); put("direction", "right") }
         assertEquals(com.lateapex.collie.data.PaneLayoutReservation.Reserved,
             intentStore.reserve(PaneLayoutIntent(owner, captured.key.connectionGeneration, captured.key.leadEpoch,
                 "same-request", "same-plan", Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), action))))
 
-        val launchIntent = Intent(app, LayoutActivity::class.java).apply {
-            putExtra(LayoutActivity.EXTRA_PANE_ID, subject)
-        }
-        val controller = Robolectric.buildActivity(LayoutActivity::class.java, launchIntent).create().start().resume()
+        controller.start().resume()
         try {
             val activity = controller.get()
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            // The saved row is seeded only after capturing this actual Activity's lane. Explicit
+            // refresh now discovers that exact request through the same production owner lookup.
+            (descendants(activity.window.decorView).filterIsInstance<TextView>().first {
+                it.text == activity.getString(R.string.pane_layout_refresh)
+            } as View).performClick()
             shadowOf(android.os.Looper.getMainLooper()).idle()
             assertTrue(descendants(activity.window.decorView).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.pane_layout_recovered_unknown) })
             assertNotNull(intentStore.unresolved(owner))
@@ -189,17 +205,21 @@ class LayoutActivityTest {
             staleDialog!!.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
             assertEquals("same-request", intentStore.unresolved(owner)?.requestId)
 
-            // Simulate process recreation: the new store can recover the prior encrypted row even
-            // after a failed write. A peer without owner-bound receipts offers no replay or lookup.
-            val recoveredCipher = TestCipher()
-            val recoveredStore = PaneLayoutIntentStore(app, recoveredCipher, Json { ignoreUnknownKeys = true })
-            storeField.set(app.container, recoveredStore)
+            // Independently reopen the exact encrypted journal for cold readback. The live
+            // Activity and all saved lanes continue using the original container store.
+            val recoveredCipher = app.container.startupCipher("com.lateapex.collie.layout-intents.v1")
+            assertTrue("cold reader uses the exact pre-startup installed fault cipher", recoveredCipher === cipher)
+            fun recoveredStore() = PaneLayoutIntentStore(app, recoveredCipher, app.container.json)
             receiptsReady = false
             val refreshRetired = descendants(activity.window.decorView).filterIsInstance<TextView>().first { it.text == activity.getString(R.string.pane_layout_refresh) }
             (refreshRetired as View).performClick()
             shadowOf(android.os.Looper.getMainLooper()).idle()
-            val refreshedOwner = PaneLayoutIntentOwner.from(repository.readContext(scope, subject)!!, subject)
-            assertEquals("same-request", recoveredStore.unresolved(refreshedOwner)?.requestId)
+            val refreshedActor = requireNotNull(repository.readContext(scope, subject))
+            val refreshedOwner = PaneLayoutIntentOwner.from(refreshedActor, subject, refreshedActor.savedServerCustodyRoute())
+            assertEquals(activityRouting.owner.serverId, refreshedOwner.savedServerRoute!!.serverId)
+            assertEquals(activityRouting.owner.credentialIncarnation, refreshedOwner.credentialIncarnation)
+            assertEquals(owner, refreshedOwner)
+            assertEquals("same-request", recoveredStore().unresolved(owner)?.requestId)
             assertFalse(descendants(activity.window.decorView).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.pane_layout_retry_same_id) })
             assertFalse(descendants(activity.window.decorView).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.pane_layout_reconcile) })
 
@@ -210,17 +230,17 @@ class LayoutActivityTest {
             val currentDialog = (ShadowDialog.getLatestDialog() as? AlertDialog)
             assertNotNull(currentDialog)
             assertTrue(currentDialog!!.findViewById<TextView>(android.R.id.message)?.text?.contains("may already have happened") == true)
-            recoveredCipher.failEncrypt = true
+            cipher.failEncrypt = true
             currentDialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
             shadowOf(android.os.Looper.getMainLooper()).idle()
-            assertEquals("same-request", recoveredStore.unresolved(refreshedOwner)?.requestId)
+            assertEquals("same-request", recoveredStore().unresolved(owner)?.requestId)
             assertTrue(descendants(activity.window.decorView).filterIsInstance<TextView>().any { it.text == activity.getString(R.string.pane_layout_recover_storage) })
-            recoveredCipher.failEncrypt = false
+            cipher.failEncrypt = false
             (descendants(activity.window.decorView).filterIsInstance<TextView>().first { it.text == activity.getString(R.string.pane_layout_recover_storage) } as View).performClick()
             val recoveryDialog = ShadowDialog.getLatestDialog() as AlertDialog
             recoveryDialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
             shadowOf(android.os.Looper.getMainLooper()).idle()
-            assertEquals("same-request", recoveredStore.unresolved(refreshedOwner)?.requestId)
+            assertEquals("same-request", recoveredStore().unresolved(owner)?.requestId)
             assertEquals(0, plans)
             assertEquals(0, mutations)
             val retryAbandon = descendants(activity.window.decorView).filterIsInstance<TextView>().first { it.text == activity.getString(R.string.pane_layout_abandon) }
@@ -229,18 +249,16 @@ class LayoutActivityTest {
             assertNotNull(acknowledgedDialog)
             acknowledgedDialog!!.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
             shadowOf(android.os.Looper.getMainLooper()).idle()
-            assertEquals(null, recoveredStore.unresolved(refreshedOwner))
+            assertEquals(null, recoveredStore().unresolved(owner))
             controller.configurationChange(android.content.res.Configuration(activity.resources.configuration).apply { orientation = android.content.res.Configuration.ORIENTATION_LANDSCAPE })
             shadowOf(android.os.Looper.getMainLooper()).idle()
             assertTrue(controller.get() !== activity)
-            assertEquals(null, PaneLayoutIntentStore(app, TestCipher(), Json { ignoreUnknownKeys = true }).unresolved(refreshedOwner))
+            assertEquals(null, recoveredStore().unresolved(owner))
             assertEquals(0, plans)
             assertEquals(0, mutations)
         } finally {
             controller.pause().stop().destroy()
-            repositoryField.set(app.container, originalRepository)
-            storeField.set(app.container, originalStore)
-            preferences.edit().clear().commit()
+            activityRouting.close()
         }
     }
 
@@ -249,7 +267,7 @@ class LayoutActivityTest {
         if (root is ViewGroup) for (index in 0 until root.childCount) addAll(descendants(root.getChildAt(index)))
     }
 
-    private class TestCipher : SecretCipher {
+    internal class TestCipher : SecretCipher {
         var failEncrypt = false
         private val key = javax.crypto.spec.SecretKeySpec(ByteArray(32) { 7 }, "AES")
         override fun encrypt(plaintext: ByteArray): com.lateapex.collie.data.CipherEnvelope {

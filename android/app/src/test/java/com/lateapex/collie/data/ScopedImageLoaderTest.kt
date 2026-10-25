@@ -489,6 +489,105 @@ class ScopedImageLoaderTest {
         loader.close()
     }
 
+    @Test fun separateOwnersShareAggregateDecodeReservationAndResidentCeilings() {
+        val firstRepository = CollieRepository(FakeApi(), Store(connection), OriginValidator())
+        val secondRepository = CollieRepository(FakeApi(), Store(connection), OriginValidator())
+        firstRepository.selectSubject(Scope(), "pane-a")
+        secondRepository.selectSubject(Scope(), "pane-b")
+        val firstContext = firstRepository.readContext(Scope(), "pane-a")!!
+        val secondContext = secondRepository.readContext(Scope(), "pane-b")!!
+        val budget = ScopedImageBudget(maxResidentBytes = 10L * 1024 * 1024, maxCacheBytes = 8L * 1024 * 1024)
+        val firstLoader = ScopedImageLoader(firstRepository, maxResidentBytes = 10 * 1024 * 1024, sharedBudget = budget)
+        val secondLoader = ScopedImageLoader(secondRepository, maxResidentBytes = 10 * 1024 * 1024, sharedBudget = budget)
+        val reference = inlinePng(0xff336699.toInt(), 1_000)
+        val done = java.util.concurrent.CountDownLatch(2)
+        val results = java.util.Collections.synchronizedList(mutableListOf<ScopedImageResult>())
+        var peakBytes = 0L
+
+        firstLoader.load(firstContext, reference, 1_000, 1_000, callback = { results += it; done.countDown() })
+        secondLoader.load(secondContext, reference, 1_000, 1_000, callback = { results += it; done.countDown() })
+
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (done.count > 0 && System.nanoTime() < deadline) {
+            peakBytes = maxOf(peakBytes, budget.residentAndReservedBytesForTest())
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+        assertTrue("both actual loaders should finish", done.await(0, TimeUnit.MILLISECONDS))
+        peakBytes = maxOf(peakBytes, budget.residentAndReservedBytesForTest())
+        assertTrue("the phone-wide reservation and resident total stays within its cap", peakBytes <= 10L * 1024 * 1024)
+        assertEquals("one full-size reservation is admitted across both owners", 1, results.count { it is ScopedImageResult.Ready })
+        assertEquals("the competing owner is refused while that allocation is resident", 1, results.count { it is ScopedImageResult.Refused })
+        results.filterIsInstance<ScopedImageResult.Ready>().forEach { it.lease.close() }
+        firstLoader.close()
+        secondLoader.close()
+        assertEquals(0, budget.residentAndReservedBytesForTest())
+    }
+
+    @Test fun closingOneOwnersLoaderKeepsItsLeasedBitmapChargedAndLeavesSiblingAlive() {
+        val firstRepository = CollieRepository(FakeApi(), Store(connection), OriginValidator())
+        val secondRepository = CollieRepository(FakeApi(), Store(connection), OriginValidator())
+        firstRepository.selectSubject(Scope(), "pane-a")
+        secondRepository.selectSubject(Scope(), "pane-b")
+        val firstContext = firstRepository.readContext(Scope(), "pane-a")!!
+        val secondContext = secondRepository.readContext(Scope(), "pane-b")!!
+        val budget = ScopedImageBudget(maxResidentBytes = 1024 * 1024, maxCacheBytes = 23_000)
+        val firstLoader = ScopedImageLoader(firstRepository, maxCacheBytes = 8_192, maxResidentBytes = 1024 * 1024, sharedBudget = budget)
+        val secondLoader = ScopedImageLoader(secondRepository, maxCacheBytes = 20_480, maxResidentBytes = 1024 * 1024, sharedBudget = budget)
+        val first = loadAndWait(firstLoader, firstContext, inlinePng(0xff225588.toInt(), 64)) as ScopedImageResult.Ready
+        val firstBitmap = first.lease.bitmap
+        val firstCached = loadAndWait(firstLoader, firstContext, inlinePng(0xff226699.toInt(), 16, 64)) as ScopedImageResult.Ready
+        firstCached.lease.close()
+        val firstCachedBitmap = firstCached.lease.bitmap
+        assertFalse("A's small cache entry is admitted", firstCachedBitmap.isRecycled)
+
+        val second = loadAndWait(secondLoader, secondContext, inlinePng(0xff885522.toInt(), 64)) as ScopedImageResult.Ready
+        val secondBitmap = second.lease.bitmap
+        val secondCached = loadAndWait(secondLoader, secondContext, inlinePng(0xff886633.toInt(), 16, 64)) as ScopedImageResult.Ready
+        secondCached.lease.close()
+        val secondCachedBitmap = secondCached.lease.bitmap
+        assertFalse("B's small cache entry is admitted", secondCachedBitmap.isRecycled)
+        val bothResident = budget.residentAndReservedBytesForTest()
+        assertTrue(bothResident >= firstBitmap.allocationByteCount + secondBitmap.allocationByteCount)
+        assertEquals(
+            firstCachedBitmap.allocationByteCount.toLong() + secondCachedBitmap.allocationByteCount,
+            budget.cachedBytesForTest(),
+        )
+
+        // B has exactly 4 KiB + 16 KiB of local cache headroom. The shared
+        // 23 KiB quota is already charged by A4 KiB + B4 KiB, so B's new 16 KiB
+        // bitmap must be declined without evicting either other owner's entry.
+        val overflowCache = loadAndWait(secondLoader, secondContext, inlinePng(0xff338855.toInt(), 64)) as ScopedImageResult.Ready
+        val overflowBitmap = overflowCache.lease.bitmap
+        overflowCache.lease.close()
+        assertTrue("aggregate cache admission refusal recycles the new zero-reference bitmap", overflowBitmap.isRecycled)
+        assertFalse(firstCachedBitmap.isRecycled)
+        assertFalse(secondCachedBitmap.isRecycled)
+        assertEquals(
+            firstCachedBitmap.allocationByteCount.toLong() + secondCachedBitmap.allocationByteCount,
+            budget.cachedBytesForTest(),
+        )
+
+        firstLoader.close()
+        assertFalse("A's active view lease prevents recycling after its loader closes", firstBitmap.isRecycled)
+        assertFalse("closing A leaves B's bitmap usable", secondBitmap.isRecycled)
+        assertTrue("A's retained allocation remains charged", budget.residentAndReservedBytesForTest() >= firstBitmap.allocationByteCount)
+        assertTrue("A close releases only its own cached entry", firstCachedBitmap.isRecycled)
+        assertFalse("A close preserves B's cached entry", secondCachedBitmap.isRecycled)
+
+        first.lease.close()
+        assertTrue(firstBitmap.isRecycled)
+        assertFalse(secondBitmap.isRecycled)
+        assertTrue("B remains charged after A releases", budget.residentBytesForTest() >= secondBitmap.allocationByteCount)
+        second.lease.close()
+        assertEquals("B's two local entries fit the remaining aggregate cache quota", secondCachedBitmap.allocationByteCount.toLong() + secondBitmap.allocationByteCount, budget.cachedBytesForTest())
+
+        secondLoader.close()
+        assertTrue(secondBitmap.isRecycled)
+        assertEquals(0, budget.residentAndReservedBytesForTest())
+        assertEquals(0, budget.cachedBytesForTest())
+    }
+
     @Test fun decodedRasterIsDownsampledToItsCardViewport() {
         val repository = CollieRepository(FakeApi(), Store(connection), OriginValidator())
         repository.selectSubject(Scope(), "pane-1")
@@ -537,8 +636,12 @@ class ScopedImageLoaderTest {
     }
 
     private fun inlinePng(color: Int, side: Int): String {
+        return inlinePng(color, side, side)
+    }
+
+    private fun inlinePng(color: Int, width: Int, height: Int): String {
         val output = ByteArrayOutputStream()
-        Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888).apply {
+        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
             eraseColor(color)
             compress(Bitmap.CompressFormat.PNG, 100, output)
             recycle()

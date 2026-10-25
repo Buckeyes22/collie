@@ -275,14 +275,13 @@ internal class FilesViewModel(
         private val handoffRequired: Boolean = false,
         private val handoffToken: String? = null,
         private val handoffPath: String? = null,
+        private val repository: CollieRepository,
     ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            val repository = (application as CollieApplication).container.repository
             val context = if (handoffRequired) FilesReadHandoff.take(
                 handoffToken, repository, target, scope, path?.takeIf { it == handoffPath && reference == null },
             ) else null
-            return FilesViewModel(application, repository, target, scope, directory, path, ignored, reference, handoffRequired, context) as T
+            return checkNotNull(modelClass.cast(FilesViewModel(application, repository, target, scope, directory, path, ignored, reference, handoffRequired, context)))
         }
     }
 }

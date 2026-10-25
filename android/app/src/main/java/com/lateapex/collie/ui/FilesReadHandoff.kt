@@ -58,11 +58,20 @@ internal object FilesReadHandoff {
         val entry = synchronized(lock) { pending.remove(token) } ?: return null
         entry.expiry?.let(handler::removeCallbacks)
         entry.registration?.close()
-        return entry.context.takeIf {
-            entry.repository === repository && entry.target == target && entry.scope == scope &&
-                entry.path.value == path && SystemClock.elapsedRealtime() < entry.expiresAt &&
-                it.key.scope == scope && it.key.subjectIdentity == target.id && repository.isCurrent(it)
-        }
+        val original = entry.context
+        if (entry.target != target || entry.scope != scope || entry.path.value != path ||
+            SystemClock.elapsedRealtime() >= entry.expiresAt || original.key.scope != scope ||
+            original.key.subjectIdentity != target.id || !entry.repository.isCurrent(original)) return null
+        if (entry.repository === repository) return original.takeIf(repository::isCurrent)
+        // Cross-lane transfer carries an address plus original-source proof, never its actor.
+        // Legacy has no committed saved identity, so it keeps the original same-lane contract.
+        val serverId = original.committedServerId ?: return null
+        val incarnation = original.connectionIncarnation ?: return null
+        val fresh = repository.readContext(scope, target.id) ?: return null
+        if (fresh.committedServerId != serverId || fresh.connection !== original.connection ||
+            fresh.connectionIncarnation != incarnation || !entry.repository.isCurrent(original) ||
+            !repository.isCurrent(fresh)) return null
+        return fresh
     }
 
     private fun retire(token: String) {

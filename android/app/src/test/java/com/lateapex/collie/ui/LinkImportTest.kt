@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -45,10 +46,17 @@ class LinkImportTest {
     private val app = ApplicationProvider.getApplicationContext<CollieApplication>()
     private val origin = CollieOrigin("https://collie.example/completion/")
     private val pairUrl = "https://collie.example/completion/settings?pair=ABCD-EF23"
+    private val fixtureOwners = mutableListOf<SavedFixtureOwner>()
 
     @Before fun clearConnection() {
-        app.container.connectionStore.clear()
-        awaitPublication(null)
+        LegacyFixtureDependencies.arm(app.container)
+        fixtureOwners.clear()
+    }
+
+    @org.junit.After fun removeFixtureOwners() {
+        fixtureOwners.asReversed().forEach { runCatching { it.remove() } }
+        fixtureOwners.clear()
+        LegacyFixtureDependencies.close(app.container)
     }
 
     @Test fun pairedPaneAndHistoryRequireExactOriginMountAndBoundedTargets() {
@@ -98,70 +106,68 @@ class LinkImportTest {
     }
 
     @Test fun actualPreviewDoesNotPairAndContinuesOnlyThroughOneShotOpaqueGrant() {
-        val before = app.container.connectionStore.captureCommitted()
-        val owner = requireNotNull(LinkImportOwner.capture(app))
-        val candidate = requireNotNull(LinkImportCoordinator.parse(pairUrl, null))
+        val before = app.container.serverRegistry.capture()
+        val candidate = requireNotNull(LinkImportCoordinator.parseExternal(pairUrl))
+        val owner = ownerFor(candidate)
         val id = LinkImportHandoff.putPreview(LinkImportHandoff.Prepared(candidate, owner))
         val controller = Robolectric.buildActivity(LinkImportActivity::class.java, LinkImportActivity.intent(app).putExtra(LinkImportHandoff.EXTRA_ID, id))
             .create().start().resume()
         val activity = controller.get()
-        assertEquals(before, app.container.connectionStore.captureCommitted())
+        assertEquals(before, app.container.serverRegistry.capture())
         assertNull(shadowOf(activity).nextStartedActivity)
         assertFalse(activity.findViewById<TextView>(R.id.link_import_status).text.contains("ABCD-EF23"))
         assertEquals("", activity.findViewById<EditText>(R.id.link_import_input).text.toString())
         assertTrue(activity.findViewById<android.view.View>(R.id.link_import_continue).performClick())
         val next = shadowOf(activity).nextStartedActivity
-        assertEquals(MainActivity::class.java.name, next.component!!.className)
+        assertEquals(DashboardActivity::class.java.name, next.component!!.className)
         assertEquals(setOf(LinkImportHandoff.EXTRA_ID), next.extras!!.keySet())
-        val admitted = requireNotNull(LinkImportHandoff.consumeConfirmed(next, app))
+        val admitted = requireNotNull(LinkImportHandoff.consumeConfirmed(next, app, activity.taskId))
         assertEquals("ABCD-EF23", (admitted.candidate as LinkImportCoordinator.Candidate.Pairing).code)
-        assertNull(LinkImportHandoff.consumeConfirmed(next, app))
-        assertEquals(before, app.container.connectionStore.captureCommitted())
+        assertNull(LinkImportHandoff.consumeConfirmed(next, app, activity.taskId))
+        assertEquals(before, app.container.serverRegistry.capture())
         controller.pause().stop().destroy()
     }
 
     @Test fun originalEmptyProfileIncarnationCannotAuthorizeAnImportAfterClearOrTimeout() {
-        val owner = requireNotNull(LinkImportOwner.capture(app))
-        val candidate = requireNotNull(LinkImportCoordinator.parse(pairUrl, null))
+        val candidate = requireNotNull(LinkImportCoordinator.parseExternal(pairUrl))
+        val owner = ownerFor(candidate)
         val id = LinkImportHandoff.putConfirmed(LinkImportHandoff.Prepared(candidate, owner))
-        app.container.connectionStore.clear() // null -> null still changes the durable revision.
+        val fixture = insertFixture(Connection(origin, "replacement", "fixture-token"))
         assertFalse(owner.current(app))
         assertNull(LinkImportHandoff.consumeConfirmed(Intent().putExtra(LinkImportHandoff.EXTRA_ID, id), app))
-        val fresh = requireNotNull(LinkImportOwner.capture(app))
+        fixture.remove()
+        val fresh = ownerFor(candidate)
         val expired = LinkImportHandoff.putConfirmed(LinkImportHandoff.Prepared(candidate, fresh))
         org.robolectric.shadows.ShadowSystemClock.advanceBy(Duration.ofSeconds(61))
         assertNull(LinkImportHandoff.consumeConfirmed(Intent().putExtra(LinkImportHandoff.EXTRA_ID, expired), app))
     }
 
-    @Test fun delayedPublicationCannotMisclassifyCommittedConfiguredOrClearedOwner() {
-        val store = app.container.connectionStore as com.lateapex.collie.data.EncryptedConnectionStore
-        val configured = Connection(origin, "owned fixture", null)
-        for (publishConnection in listOf(true, false)) {
-            val previous = requireNotNull(LinkImportOwner.capture(app))
-            val entered = CountDownLatch(1)
-            val release = CountDownLatch(1)
-            store.beforePublicationForTesting = {
-                entered.countDown()
-                check(release.await(2, TimeUnit.SECONDS))
-            }
-            try {
-                if (publishConnection) saveFixtureConnection(app, configured) else store.clear()
-                assertTrue(entered.await(1, TimeUnit.SECONDS))
-                val expected = if (publishConnection) configured else null
-                assertTrue(store.captureCommitted().connection === expected)
-                // Notification collectors are delayed; value/replayCache intentionally remain
-                // authoritative committed reads even while the publisher is held.
-                assertTrue(store.connection.value === expected)
-                assertTrue(store.connection.replayCache.single() === expected)
-                assertFalse("The original import owner must retire before notification publication", previous.current(app))
-                val fresh = requireNotNull(LinkImportOwner.capture(app))
-                assertTrue(fresh.connection === expected)
-                assertTrue(fresh.current(app))
-                if (publishConnection) assertNull(LinkImportCoordinator.parse(
-                    "https://other.example/settings?pair=ABCD-EF23", fresh.connection))
-            } finally { store.beforePublicationForTesting = {}; release.countDown() }
-            awaitPublication(if (publishConnection) configured else null)
-        }
+    @Test fun exactCredentialCasAndRetirementCannotRetargetAnImportOwner() {
+        val original = Connection(origin, "owned fixture", "fixture-token")
+        val fixture = insertFixture(original)
+        val staleAddress = fixture.envelope(NavigationTarget(NavigationTargetKind.SERVER_HOME))
+        val previous = ownerFor(requireNotNull(LinkImportCoordinator.parseExternal(pairUrl)))
+        val replacement = Connection(origin, "owned successor", "successor-token")
+        val result = fixture.replaceCredential(replacement)
+        val successor = LegacyFixtureDependencies.captureCommittedSuccessor(
+            app.container, fixture, result, replacement,
+        )
+        assertFalse("A committed credential CAS retires the original import witness", previous.current(app))
+        assertSame("The committed successor retains the exact replaced endpoint", replacement, successor.record.activeConnection)
+        assertEquals("The old saved address refuses after the credential CAS",
+            DestinationRefusal.CredentialReplaced,
+            (staleAddress.resolve(app.container.serverRegistry) as DestinationResolution.Refused).reason)
+        val successorAddress = successor.envelope(NavigationTarget(NavigationTargetKind.SERVER_HOME))
+        val resolved = (successorAddress.resolve(app.container.serverRegistry) as DestinationResolution.Resolved).destination
+        assertEquals("Only the CAS result's exact saved identity resolves", successor.serverId, resolved.serverId)
+        assertEquals("The resolved address carries the successor incarnation", successor.credentialIncarnation,
+            resolved.currentCredentialIncarnation)
+        assertNull("A successor cannot authorize pairing against a different endpoint", LinkImportCoordinator.parse(
+            "https://other.example/settings?pair=ABCD-EF23", replacement))
+        assertTrue("Original-owner removal retires the successor by its saved registry witness",
+            successor.remove() is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
+        assertNull("Removal leaves no saved owner at the retired endpoint",
+            app.container.serverRegistry.capture().records.singleOrNull { it.normalizedBaseUrl == origin })
     }
 
     @Test fun editingOrStoppingActualPreviewClearsItsAdmissionAndNeverSavesThePairingUri() {
@@ -247,7 +253,7 @@ class LinkImportTest {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Test fun heldQrResultCannotPublishAfterStopOrEmptyOwnerReplacement() = runTest {
+    @Test fun heldQrResultCannotPublishAfterStopOrExactSavedOwnerRetirement() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
             for (stop in listOf(true, false)) {
@@ -262,24 +268,57 @@ class LinkImportTest {
                 assertTrue(activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK,
                     Intent().setData(Uri.parse("content://owned-qr/fixture.png"))))
                 runCurrent(); assertTrue("The original QR decoder must actually be held", entered)
-                if (stop) controller.pause().stop() else app.container.connectionStore.clear()
+                if (stop) {
+                    assertFalse("The held result has not published a preview yet",
+                        activity.findViewById<android.view.View>(R.id.link_import_continue).isEnabled)
+                    controller.pause().stop()
+                }
+                val qrFixture = if (stop) null else insertFixture(Connection(origin, "QR owner", "fixture-token"))
                 held.complete(pairUrl); runCurrent()
+                if (!stop) {
+                    assertTrue("The decoded QR reaches a reviewed exact owner", activity.findViewById<android.view.View>(R.id.link_import_continue).isEnabled)
+                    assertTrue("The fixture removes the exact reviewed owner", requireNotNull(qrFixture).remove()
+                        is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
+                    runCurrent()
+                    shadowOf(activity.mainLooper).idle()
+                    awaitPreviewRetired(activity)
+                }
+                shadowOf(activity.mainLooper).idle()
                 assertFalse(activity.findViewById<android.view.View>(R.id.link_import_continue).isEnabled)
                 assertEquals("", activity.findViewById<EditText>(R.id.link_import_input).text.toString())
                 assertFalse(activity.findViewById<TextView>(R.id.link_import_status).text.contains("ABCD-EF23"))
                 assertNull(shadowOf(activity).nextStartedActivity)
-                if (stop) { controller.start().resume(); runCurrent(); assertFalse(activity.findViewById<android.view.View>(R.id.link_import_continue).isEnabled) }
+                if (stop) {
+                    controller.start().resume(); runCurrent()
+                    assertFalse("A result arriving after stop cannot restore Continue", activity.findViewById<android.view.View>(R.id.link_import_continue).isEnabled)
+                    assertEquals("A late result cannot restore its private URI", "", activity.findViewById<EditText>(R.id.link_import_input).text.toString())
+                    assertFalse("A late result does not expose the one-time code", activity.findViewById<TextView>(R.id.link_import_status).text.contains("ABCD-EF23"))
+                    assertNull("A late result cannot navigate after the Activity resumes", shadowOf(activity).nextStartedActivity)
+                }
                 controller.pause().stop().destroy()
             }
         } finally { Dispatchers.resetMain() }
     }
 
-    private fun awaitPublication(connection: Connection?) {
-        val deadline = System.nanoTime() + 1_000_000_000L
-        while (app.container.connectionStore.connection.value !== connection && System.nanoTime() < deadline) {
-            shadowOf(android.os.Looper.getMainLooper()).idle(); Thread.yield()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun TestScope.awaitPreviewRetired(activity: LinkImportActivity) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        val continueButton = activity.findViewById<android.view.View>(R.id.link_import_continue)
+        while (continueButton.isEnabled && System.nanoTime() < deadline) {
+            runCurrent()
+            shadowOf(activity.mainLooper).idle()
+            if (continueButton.isEnabled) Thread.sleep(5)
         }
-        shadowOf(android.os.Looper.getMainLooper()).idle()
-        assertTrue(app.container.connectionStore.connection.value === connection)
+        assertFalse("The exact saved-owner retirement callback clears the held QR preview", continueButton.isEnabled)
+    }
+
+    private fun insertFixture(connection: Connection): SavedFixtureOwner =
+        LegacyFixtureDependencies.captureOwner(app.container, connection).also(fixtureOwners::add)
+
+    private fun ownerFor(candidate: LinkImportCoordinator.Candidate): LinkImportOwner {
+        val activity = Robolectric.buildActivity(LinkImportActivity::class.java).create().get()
+        return try { requireNotNull(LinkImportOwner.captureFor(app, candidate, activity)) }
+        finally { activity.finish() }
     }
 }

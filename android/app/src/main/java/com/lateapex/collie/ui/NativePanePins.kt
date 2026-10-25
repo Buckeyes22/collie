@@ -3,6 +3,17 @@ package com.lateapex.collie.ui
 import android.content.Context
 import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.data.custodyOwner
+import com.lateapex.collie.data.SavedServerCustodyRoute
+import com.lateapex.collie.data.ScopedCustodyOwner
+import com.lateapex.collie.data.savedServerCustodyRoute
+import com.lateapex.collie.data.StartupMigrationSource
+import com.lateapex.collie.data.StartupMigrationStep
+import com.lateapex.collie.data.StartupMigrationStepReceipt
+import com.lateapex.collie.data.StartupMigrationStepResult
+import com.lateapex.collie.data.migrationDigest
+import com.lateapex.collie.data.SecretCipher
+import com.lateapex.collie.data.AndroidKeystoreCipher
+import com.lateapex.collie.data.VerifiedEncryptedStateFile
 import com.lateapex.collie.network.PaneSummary
 import java.security.MessageDigest
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,14 +21,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.serialization.Serializable
 
 /** Device-local places, matching official web pins.ts: row + workspace name, never status.
  * Missing panes remain dormant. Only an explicit operator action writes or evicts a record.
  * The original paired actor fences each action; no bridge request or bearer is stored here.
  */
-class NativePanePins(context: Context) {
+class NativePanePins(
+    context: Context,
+    migrationCipher: SecretCipher = AndroidKeystoreCipher("com.lateapex.collie.pane-pins-migration.v1", "collie-pane-pins-migration-v1".encodeToByteArray()),
+) {
     private val preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private val migrationJournal = VerifiedEncryptedStateFile(context, "pane-pins-startup-migration-v1", migrationCipher,
+        PinMigrationJournal.serializer()) { journal ->
+        require(journal.receipts.size <= 128 && journal.receipts.distinctBy { it.migrationId }.size == journal.receipts.size)
+        require(journal.receipts.all { it.valid() })
+    }
     val changes: StateFlow<Long> get() = revision.asStateFlow()
+
+    internal fun startupMigrationStep() = StartupMigrationStep("pane-pins", ::reconcileStartup)
 
     fun matcher(actor: ScopedReadContext, actorCurrent: (ScopedReadContext) -> Boolean): (PaneSummary) -> Boolean {
         val owner = ownerKey(actor)
@@ -59,9 +81,22 @@ class NativePanePins(context: Context) {
         if (next.size == before.size) true else save(next) { actorCurrent(actor) }
     }
 
+    /** Cold exact-owner cleanup. Untagged pins and sibling namespaces remain unchanged. */
+    internal fun retireSavedServer(route: SavedServerCustodyRoute): Boolean = synchronized(lock) {
+        try {
+            if (preferences.getString(MIGRATION_STAGE, null) != null) return@synchronized false
+            val next = read().filterNot { it.owner == savedOwnerKey(route) }
+            val encoded = encode(next)
+            if (!preferences.edit().putString(RECORDS, encoded).commit()) return@synchronized false
+            if (preferences.getString(RECORDS, null) != encoded) return@synchronized false
+            revision.value += 1
+            true
+        } catch (_: Exception) { false }
+    }
+
     /** Reserved for the existing explicit Clear phone data action, never a poll or retirement. */
     fun clear(): Boolean = synchronized(lock) {
-        if (!preferences.edit().remove(RECORDS).commit()) false
+        if (!preferences.edit().remove(RECORDS).remove(MIGRATION_STAGE).commit()) false
         else { revision.value += 1; true }
     }
 
@@ -88,12 +123,178 @@ class NativePanePins(context: Context) {
     private fun ownerKey(actor: ScopedReadContext): String? {
         val incarnation = actor.connectionIncarnation ?: return null
         if (!actor.committedStore || !actor.connection.isPaired || incarnation.isBlank()) return null
-        val bytes = (actor.custodyOwner.storageIdentity + "\u0000" + incarnation).toByteArray(Charsets.UTF_8)
-        return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+        if (actor.committedServerId != null) {
+            if (actor.publicationLease() == null) return null
+            val route = runCatching { actor.savedServerCustodyRoute() }.getOrNull() ?: return null
+            return savedOwnerKey(route)
+        }
+        return legacyOwnerKey(actor.custodyOwner, incarnation)
     }
 
+    /** Dormant MS-027 seam. The importer supplies the exact original committed owner/incarnation
+     * and its proven imported route; this never infers a route from selection or a matching URL.
+     * A staged target is durably read back before replacing the original legacy rows. No startup
+     * consumer adopts a stage, so interruption leaves either original rows or the mapped result. */
+    internal fun reconcileLegacyPins(originalOwner: ScopedCustodyOwner, originalIncarnation: String?,
+        importedRoute: SavedServerCustodyRoute): Boolean = runCatching {
+            reconcileLegacyPinsInternal(originalOwner, originalIncarnation, importedRoute, null) != null
+        }.getOrDefault(false)
+
+    internal fun reconcileStartup(source: StartupMigrationSource): StartupMigrationStepResult = synchronized(lock) {
+        try { reconcileStartupLocked(source) } catch (_: Exception) { StartupMigrationStepResult.Unavailable }
+    }
+
+    private fun reconcileStartupLocked(source: StartupMigrationSource): StartupMigrationStepResult {
+        val route = source.importedRoute
+        val owner = source.originalOwner
+        if (source.sourceProof.incarnation != source.originalIncarnation ||
+            (source.importedServerId == null) != (owner == null)) return StartupMigrationStepResult.Unavailable
+        if (route == null) {
+            return synchronized(lock) {
+                val sourceRaw = preferences.getString(RECORDS, null)
+                val receipt = pinReceipt(source, sourceRaw, sourceRaw, read().size, 0, "quarantined")
+                val complete = receipt.copy(state = "complete")
+                val prior = readPinReceipt(source.migrationId)
+                if (prior != null) return@synchronized if (prior == complete) StartupMigrationStepResult.Reconciled(prior.stepReceipt()) else StartupMigrationStepResult.Unavailable
+                if (!writePinReceipt(complete)) return@synchronized StartupMigrationStepResult.Unavailable
+                StartupMigrationStepResult.Reconciled(complete.stepReceipt())
+            }
+        }
+        if (owner == null || source.originalIncarnation == null || route.originalScopedCustodyOwner != owner ||
+            route.credentialIncarnation != source.originalIncarnation || route.serverId != source.importedServerId) return StartupMigrationStepResult.Unavailable
+        val prior = readPinReceipt(source.migrationId)
+        if (prior?.state == "prepared" && preferences.getString(MIGRATION_STAGE, null) == null &&
+            prior.sourceEnvelopeDigest == source.sourceProof.envelopeDigest && prior.originalOwnerDigest == migrationDigest(owner.storageIdentity) &&
+            prior.originalIncarnation == source.originalIncarnation && prior.routeDigest == routeDigest(route) &&
+            prior.targetDigest == targetDigest(preferences.getString(RECORDS, null))) {
+            // A failed/throwing cleanup can remove the stage only in SharedPreferences RAM.
+            // Prove a fresh synchronous mapped-image and cleanup commit before completing it.
+            val mapped = preferences.getString(RECORDS, null)
+            val cleanup = preferences.edit()
+            if (mapped == null) cleanup.remove(RECORDS) else cleanup.putString(RECORDS, mapped)
+            if (!cleanup.remove(MIGRATION_STAGE).commit() ||
+                preferences.getString(RECORDS, null) != mapped || preferences.getString(MIGRATION_STAGE, null) != null)
+                return StartupMigrationStepResult.Unavailable
+            val complete = prior.copy(state = "complete")
+            if (!writePinReceipt(complete)) return StartupMigrationStepResult.Unavailable
+            return StartupMigrationStepResult.Reconciled(complete.stepReceipt())
+        }
+        if (prior?.state == "complete") return if (prior.sourceEnvelopeDigest == source.sourceProof.envelopeDigest && prior.originalOwnerDigest == migrationDigest(owner.storageIdentity) &&
+            prior.originalIncarnation == source.originalIncarnation && prior.routeDigest == routeDigest(route) &&
+            prior.targetDigest == targetDigest(preferences.getString(RECORDS, null))) StartupMigrationStepResult.Reconciled(prior.stepReceipt())
+            else StartupMigrationStepResult.Unavailable
+        val result = reconcileLegacyPinsInternal(owner, source.originalIncarnation, route, source)
+        return result?.let { StartupMigrationStepResult.Reconciled(it) } ?: StartupMigrationStepResult.Unavailable
+    }
+
+    private fun reconcileLegacyPinsInternal(originalOwner: ScopedCustodyOwner, originalIncarnation: String?,
+        importedRoute: SavedServerCustodyRoute, source: StartupMigrationSource?): StartupMigrationStepReceipt? = synchronized(lock) {
+        if (originalIncarnation == null || importedRoute.originalScopedCustodyOwner != originalOwner ||
+            importedRoute.credentialIncarnation != originalIncarnation) return@synchronized null
+        val markerKey = source?.migrationId
+        if (markerKey != null) {
+            val prior = readPinReceipt(source.migrationId)
+            if (prior?.state == "complete") return@synchronized if (prior.sourceEnvelopeDigest == source.sourceProof.envelopeDigest &&
+                prior.originalOwnerDigest == migrationDigest(originalOwner.storageIdentity) && prior.originalIncarnation == originalIncarnation && prior.routeDigest == routeDigest(importedRoute))
+                prior.stepReceipt() else null
+        }
+        val originalKey = legacyOwnerKey(originalOwner, originalIncarnation)
+        val importedKey = savedOwnerKey(importedRoute)
+        val pendingRaw = preferences.getString(MIGRATION_STAGE, null)
+        val pending = pendingRaw?.let(::mappingStage)
+        if (pendingRaw != null && (pending == null || pending.originalOwner != originalKey || pending.importedOwner != importedKey)) return@synchronized null
+        val actual = preferences.getString(RECORDS, null)
+        if (pending != null && actual != pending.before && actual != pending.mapped) return@synchronized null
+        val before = pending?.before ?: actual
+        val held = read()
+        if (before != null && (before.length > MAX_STORAGE_CHARS || runCatching {
+                JSONArray(before).length().let { it > MAX_PINS || it != held.size }
+            }.getOrDefault(true))) return@synchronized null
+        val copies = held.filter { it.owner == originalKey }
+        if (copies.isEmpty() && source == null) return@synchronized if (pendingRaw == null) StartupMigrationStepReceipt(
+            "pane-pins", 0, 0, migrationDigest("pane-pins-noop"), migrationDigest("pane-pins-noop-target")) else null
+        val next = LinkedHashMap<Pair<String, Id>, Pin>()
+        (held.filterNot { it.owner == originalKey } + copies.map { it.copy(owner = importedKey) }).forEach {
+            next.putIfAbsent(it.owner to it.id, it)
+        }
+        val mapped = if (copies.isEmpty() && source != null) before else encode(next.values.toList())
+        if (pending != null && pending.mapped != mapped) return@synchronized null
+        val receipt = source?.let { pinReceipt(it, before, mapped, held.size - copies.size, copies.size, "prepared") }
+        if (copies.isEmpty() && source != null) {
+            val completed = receipt?.copy(state = "complete") ?: return@synchronized null
+            if (!writePinReceipt(completed)) return@synchronized null
+            return@synchronized completed.stepReceipt()
+        }
+        if (receipt != null && !writePinReceipt(receipt)) return@synchronized null
+        val staged = pendingRaw ?: JSONObject().put("schema", 1).put("before", before ?: JSONObject.NULL)
+            .put("mapped", mapped).put("originalOwner", originalKey).put("importedOwner", importedKey)
+            .toString()
+        // Keep the source and target journal until a *successful* mapped-record commit. A
+        // SharedPreferences false result may already have applied changes to its visible RAM.
+        if (!preferences.edit().putString(MIGRATION_STAGE, staged).commit() ||
+            preferences.getString(MIGRATION_STAGE, null) != staged) return@synchronized null
+        fun rollback(): Boolean {
+            // Even rollback may fail or throw after changing RAM. Keep the PREPARED receipt;
+            // retry must acknowledge a fresh mapped-image commit rather than adopt that RAM.
+            runCatching {
+                val restore = preferences.edit().putString(MIGRATION_STAGE, staged)
+                if (before == null) restore.remove(RECORDS) else restore.putString(RECORDS, before)
+                restore.commit()
+            }
+            return false
+        }
+        val mappedAndCleaned = try {
+            if (!preferences.edit().putString(RECORDS, mapped).commit() ||
+                preferences.getString(RECORDS, null) != mapped || preferences.getString(MIGRATION_STAGE, null) != staged) false
+            else {
+                // Read-back of a successful target commit precedes legacy/stage cleanup.
+                val cleanup = preferences.edit().putString(RECORDS, mapped)
+                cleanup.remove(MIGRATION_STAGE).commit() && preferences.getString(RECORDS, null) == mapped &&
+                    preferences.getString(MIGRATION_STAGE, null) == null
+            }
+        } catch (_: Exception) { false }
+        if (!mappedAndCleaned) { rollback(); return@synchronized null }
+        revision.value += 1
+        val completedReceipt = receipt?.copy(state = "complete")
+        if (completedReceipt != null && !writePinReceipt(completedReceipt)) return@synchronized null
+        completedReceipt?.stepReceipt() ?: StartupMigrationStepReceipt("pane-pins", copies.size, 0,
+            migrationDigest("pane-pins-legacy-source", before.orEmpty()), migrationDigest("pane-pins-legacy-target", mapped.orEmpty()))
+    }
+
+    private fun legacyOwnerKey(owner: ScopedCustodyOwner, incarnation: String): String = hash(owner.storageIdentity + "\u0000" + incarnation)
+    private fun savedOwnerKey(route: SavedServerCustodyRoute): String = hash("saved-pane-pins-v2\u0000" + route.routeHash + "\u0000" + route.ownerHash)
+    private fun hash(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    private fun pinReceipt(source: StartupMigrationSource, before: String?, target: String?, quarantined: Int, mapped: Int, state: String): PinMigrationReceipt =
+        PinMigrationReceipt(source.migrationId, source.sourceProof.envelopeDigest,
+            source.originalOwner?.let { migrationDigest(it.storageIdentity) }, source.originalIncarnation,
+            source.importedRoute?.let(::routeDigest), migrationDigest("pane-pins-source-v1", source.sourceProof.envelopeDigest,
+                if (before == null) "absent" else "present", before.orEmpty()),
+            migrationDigest("pane-pins-target-v1", if (target == null) "absent" else "present", target.orEmpty()),
+            quarantined, mapped, state)
+
+    private fun readPinReceipt(migrationId: String): PinMigrationReceipt? = migrationJournal.read()?.receipts?.singleOrNull { it.migrationId == migrationId }
+
+    private fun writePinReceipt(receipt: PinMigrationReceipt): Boolean {
+        val current = migrationJournal.read() ?: PinMigrationJournal()
+        val prior = current.receipts.singleOrNull { it.migrationId == receipt.migrationId }
+        if (prior != null && prior == receipt) return true
+        if (prior != null && (prior.state != "prepared" || receipt != prior.copy(state = "complete"))) return false
+        migrationJournal.write(current.copy(receipts = current.receipts.filterNot { it.migrationId == receipt.migrationId } + receipt))
+        return migrationJournal.read()?.receipts?.singleOrNull { it.migrationId == receipt.migrationId } == receipt
+    }
+    private fun targetDigest(raw: String?) = migrationDigest("pane-pins-target-v1", if (raw == null) "absent" else "present", raw.orEmpty())
+
+    private fun routeDigest(route: SavedServerCustodyRoute) = migrationDigest("pane-pins-route-v1", route.serverId.value,
+        route.credentialIncarnation, route.ownerHash, route.routeHash, route.originalScopedCustodyOwner.storageIdentity)
+
     private fun read(): List<Pin> {
-        val raw = preferences.getString(RECORDS, null) ?: return emptyList()
+        val pending = preferences.getString(MIGRATION_STAGE, null)
+        // An incomplete mapping exposes only the original namespace, even if a failed commit
+        // changed RECORDS in RAM (or reached disk). No consumer automatically adopts its target.
+        val raw = (if (pending == null) preferences.getString(RECORDS, null)
+            else mappingStage(pending)?.before) ?: return emptyList()
         if (raw.length > MAX_STORAGE_CHARS) return emptyList()
         return try {
             val array = JSONArray(raw)
@@ -116,11 +317,9 @@ class NativePanePins(context: Context) {
     }
 
     private fun save(rows: List<Pin>, current: () -> Boolean): Boolean {
+        if (preferences.getString(MIGRATION_STAGE, null) != null) return false
         val previous = preferences.getString(RECORDS, null)
-        val array = JSONArray()
-        rows.forEach { pin -> array.put(JSONObject().put("owner", pin.owner).put("host", pin.id.row.host)
-            .put("session", pin.id.row.session).put("pane", pin.id.row.pane).put("space", pin.id.space).put("at", pin.at)) }
-        val committed = preferences.edit().putString(RECORDS, array.toString()).commit()
+        val committed = preferences.edit().putString(RECORDS, encode(rows)).commit()
         if (!committed || !current()) {
             // A synchronous preferences write may overlap actor retirement. Do not publish or
             // acknowledge it; restore the exact prior local value under the same surface lock.
@@ -133,6 +332,42 @@ class NativePanePins(context: Context) {
         return true
     }
 
+    private fun encode(rows: List<Pin>): String = JSONArray().also { array -> rows.forEach { pin ->
+        array.put(JSONObject().put("owner", pin.owner).put("host", pin.id.row.host).put("session", pin.id.row.session)
+            .put("pane", pin.id.row.pane).put("space", pin.id.space).put("at", pin.at))
+    } }.toString()
+
+    private data class PinMappingStage(val before: String?, val mapped: String, val originalOwner: String, val importedOwner: String)
+    @Serializable
+    private data class PinMigrationJournal(val receipts: List<PinMigrationReceipt> = emptyList())
+    @Serializable
+    private data class PinMigrationReceipt(
+        val migrationId: String, val sourceEnvelopeDigest: String, val originalOwnerDigest: String?,
+        val originalIncarnation: String?, val routeDigest: String?, val sourceDigest: String, val targetDigest: String,
+        val quarantinedCount: Int, val mappedCount: Int, val state: String,
+    ) {
+        fun valid() = migrationId.matches(Regex("[A-Za-z0-9_-]{1,128}")) &&
+            sourceEnvelopeDigest.matches(Regex("[a-f0-9]{64}")) && sourceDigest.matches(Regex("[a-f0-9]{64}")) &&
+            targetDigest.matches(Regex("[a-f0-9]{64}")) && (routeDigest == null || routeDigest.matches(Regex("[a-f0-9]{64}"))) &&
+            (originalOwnerDigest == null || originalOwnerDigest.matches(Regex("[a-f0-9]{64}"))) &&
+            (originalIncarnation == null || runCatching { java.util.UUID.fromString(originalIncarnation).toString() == originalIncarnation }.getOrDefault(false)) &&
+            quarantinedCount in 0..MAX_PINS && mappedCount in 0..MAX_PINS && state in setOf("prepared", "complete", "quarantined")
+        fun stepReceipt() = StartupMigrationStepReceipt("pane-pins", mappedCount, quarantinedCount,
+            sourceDigest, migrationDigest("pane-pins-receipt-v1", migrationId, sourceEnvelopeDigest, targetDigest, routeDigest.orEmpty(), state))
+    }
+    private fun mappingStage(raw: String): PinMappingStage? = runCatching {
+        require(raw.length <= MAX_STORAGE_CHARS * 2 + 4096)
+        val value = JSONObject(raw)
+        require(value.getInt("schema") == 1)
+        val before = if (value.isNull("before")) null else value.getString("before")
+        val mapped = value.getString("mapped")
+        val originalOwner = value.getString("originalOwner")
+        val importedOwner = value.getString("importedOwner")
+        require((before?.length ?: 0) <= MAX_STORAGE_CHARS && mapped.length <= MAX_STORAGE_CHARS &&
+            OWNER_PATTERN.matches(originalOwner) && OWNER_PATTERN.matches(importedOwner))
+        PinMappingStage(before, mapped, originalOwner, importedOwner)
+    }.getOrNull()
+
     private fun valid(value: String, empty: Boolean = false): Boolean = value.length <= MAX_FIELD_CHARS &&
         (empty || value.isNotBlank()) && value.none { it.code < 32 || it.code in 127..159 }
 
@@ -140,6 +375,7 @@ class NativePanePins(context: Context) {
         const val MAX_PINS = 32
         internal const val PREFERENCES = "collie_native_pane_pins_v1"
         internal const val RECORDS = "pins"
+        internal const val MIGRATION_STAGE = "pending_saved_pin_mapping_v2"
         private const val MAX_FIELD_CHARS = 1024
         private const val MAX_STORAGE_CHARS = 512 * 1024
         private val OWNER_PATTERN = Regex("[a-f0-9]{64}")

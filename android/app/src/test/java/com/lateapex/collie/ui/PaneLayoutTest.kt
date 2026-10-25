@@ -92,12 +92,19 @@ class PaneLayoutTest {
 
     @Test
     fun mirrorUsesTheBundledMonoFace() {
-        val intent = android.content.Intent(ApplicationProvider.getApplicationContext(), PaneActivity::class.java)
-            .putExtra(PaneActivity.EXTRA_PANE_ID, "font:pane")
-            .putExtra(PaneActivity.EXTRA_AGENT, "opencode")
-        val activity = org.robolectric.Robolectric.buildActivity(PaneActivity::class.java, intent).create().get()
-        val expected = androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.collie_mono)
-        assertSame(expected, activity.findViewById<android.widget.TextView>(R.id.terminal_text).typeface)
+        LegacyActivityFixture(ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>()).use { _ ->
+            val intent = android.content.Intent(ApplicationProvider.getApplicationContext(), PaneActivity::class.java)
+                .putExtra(PaneActivity.EXTRA_PANE_ID, "font:pane")
+                .putExtra(PaneActivity.EXTRA_AGENT, "opencode")
+            val controller = org.robolectric.Robolectric.buildActivity(PaneActivity::class.java, intent).create().start().resume()
+            try {
+                val activity = controller.get()
+                val expected = androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.collie_mono)
+                assertSame(expected, activity.findViewById<android.widget.TextView>(R.id.terminal_text).typeface)
+            } finally {
+                controller.pause().stop().destroy()
+            }
+        }
     }
 
     private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).roundToInt()

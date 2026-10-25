@@ -3,6 +3,7 @@ package com.lateapex.collie.ui
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.UiAutomation
 import android.content.Context
+import android.content.Intent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.os.SystemClock
@@ -40,21 +41,19 @@ class TalkBackDeviceTest {
         )
         assertTrue("TalkBack touch exploration must be active", manager.isTouchExplorationEnabled)
 
-        val connectionStore = app.container.connectionStore
-        val previousConnection = connectionStore.connection.value
         try {
-            // Exercise the app's offline setup surface without contacting a server.
-            connectionStore.clear()
-            ActivityScenario.launch(MainActivity::class.java).use {
-                val settingsId = app.resources.getResourceName(R.id.setup_settings_button)
-                val expectedLabel = app.getString(R.string.connection_settings)
-                val gear = awaitNode(automation, settingsId)
-                assertNotNull("setup Settings control should appear in the accessibility tree", gear)
-                requireNotNull(gear).let { node ->
+            // Exercise the explicit phone-local setup surface without resolving a saved server.
+            val localHome = Intent(app, DashboardActivity::class.java)
+                .putExtra(DashboardActivity.EXTRA_LOCAL_HOME, true)
+            ActivityScenario.launch<DashboardActivity>(localHome).use {
+                val expectedLabel = app.getString(R.string.startup_storage_recovery_settings)
+                val settingsAction = awaitNodeWithText(automation, expectedLabel)
+                assertNotNull("phone-local Settings action should appear in the accessibility tree", settingsAction)
+                requireNotNull(settingsAction).let { node ->
                     try {
-                        assertEquals("settings gear must expose its complete label", expectedLabel, node.contentDescription)
+                        assertEquals("phone-local Settings action must expose its complete label", expectedLabel, node.text)
                         assertTrue(
-                            "TalkBack must place accessibility focus on the Settings gear",
+                            "TalkBack must place accessibility focus on the phone-local Settings action",
                             node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS),
                         )
                     } finally {
@@ -66,8 +65,7 @@ class TalkBackDeviceTest {
                 assertNotNull("the focused accessibility node should be available", focused)
                 requireNotNull(focused).let { node ->
                     try {
-                        assertEquals(settingsId, node.viewIdResourceName)
-                        assertEquals(expectedLabel, node.contentDescription)
+                        assertEquals(expectedLabel, node.text)
                         assertTrue(node.isAccessibilityFocused)
                         assertTrue(
                             "TalkBack must activate Settings through the platform node action",
@@ -88,8 +86,6 @@ class TalkBackDeviceTest {
                 requireNotNull(settingsHeader).recycle()
             }
         } finally {
-            connectionStore.clear()
-            previousConnection?.let(connectionStore::save)
             automationInfo.flags = previousFlags
             automation.serviceInfo = automationInfo
         }
@@ -100,6 +96,18 @@ class TalkBackDeviceTest {
         while (SystemClock.uptimeMillis() < deadline) {
             val root = automation.rootInActiveWindow
             val node = root?.findAccessibilityNodeInfosByViewId(viewId)?.firstOrNull()
+            root?.recycle()
+            if (node != null) return node
+            SystemClock.sleep(POLL_MS)
+        }
+        return null
+    }
+
+    private fun awaitNodeWithText(automation: UiAutomation, text: String): AccessibilityNodeInfo? {
+        val deadline = SystemClock.uptimeMillis() + WAIT_MS
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = automation.rootInActiveWindow
+            val node = root?.findAccessibilityNodeInfosByText(text)?.firstOrNull()
             root?.recycle()
             if (node != null) return node
             SystemClock.sleep(POLL_MS)

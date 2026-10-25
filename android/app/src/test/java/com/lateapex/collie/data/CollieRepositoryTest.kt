@@ -75,6 +75,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class)
 class CollieRepositoryTest {
     private val connection = Connection(CollieOrigin("https://collie.example/"), "phone", "token")
     private val store = FakeStore(connection)
@@ -134,6 +135,44 @@ class CollieRepositoryTest {
         val maximumId = "a" + "z".repeat(62)
         assertTrue(repository.machineHistory(context, maximumId, since = 0) is ApiResult.Success)
         assertEquals(listOf(maximumId), api.machineHistoryIds)
+    }
+
+    @Test fun savedMachineRuleUnknownAndAcknowledgementKeepExactServerRoute() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val cipher = AgentFixtureCipher()
+        val unique = java.util.UUID.randomUUID().toString()
+        val registry = EncryptedServerRegistryStore(context, cipher, Json, OriginValidator(),
+            context.getSharedPreferences("machine-registry-$unique", Context.MODE_PRIVATE))
+        val saved = com.lateapex.collie.domain.SavedServer(com.lateapex.collie.domain.ServerId.random(), "A", connection)
+        registry.insert(saved)
+        val projection = RegistryServerConnectionStore(registry, saved.id)
+        val attempts = EncryptedMachineRuleAttemptStore(context, cipher, Json,
+            context.getSharedPreferences("machine-attempts-$unique", Context.MODE_PRIVATE))
+        val repo = CollieRepository(api, projection, OriginValidator(), machineRuleAttemptStore = attempts)
+        try {
+            authorizeWrites(repo)
+            val actor = repo.machineReadContext()!!
+            val route = actor.savedServerCustodyRoute()!!
+            // Deliberately equal credential/content metadata; only saved ID distinguishes B.
+            val sibling = route.copy(serverId = com.lateapex.collie.domain.ServerId.random())
+            val prior = MachineRuleAttempt("b".repeat(32), route.ownerHash, route.credentialIncarnation,
+                "peer-east", "a".repeat(64), "5", savedServerRoute = sibling)
+            assertEquals(MachineRuleAttemptReservation.Reserved, attempts.reserve(sibling, prior) { it() })
+            assertTrue(attempts.finishLive(sibling, prior.attemptId))
+            assertTrue(attempts.markUnknown(sibling, prior.attemptId))
+            api.machineRuleResult = ApiResult.Failure(ApiFailure.Network("reply lost after dispatch"))
+            assertTrue(repo.replaceMachineAlerts(actor, "peer-east", MachineAlerts(), "5", "a".repeat(64),
+                "0123456789abcdef0123456789abcdef", "a".repeat(32), null) is ApiResult.Failure)
+            assertEquals(1, api.machineRuleCalls)
+            val owned = repo.machineRuleAttempts(actor)!!.single()
+            assertEquals(route, owned.savedServerRoute)
+            assertEquals(MachineRuleAttemptState.unknown, owned.state)
+            assertFalse(repo.acknowledgeMachineRuleAttempt(actor, prior))
+            assertFalse(repo.markMachineRuleAttemptUnknown(actor, prior.attemptId))
+            assertTrue(repo.acknowledgeMachineRuleAttempt(actor, owned))
+            assertTrue(repo.machineRuleAttempts(actor)!!.isEmpty())
+            assertEquals(listOf(prior.attemptId), attempts.unresolved(sibling)!!.map { it.attemptId })
+        } finally { repo.dispose(); projection.close() }
     }
 
     @Test
@@ -294,82 +333,209 @@ class CollieRepositoryTest {
     }
 
     @Test fun guardedPairRefusesBeforeDispatchWithoutChangingOriginalProfile() = runBlocking {
-        val guardedStore = PairingSnapshotStore(connection)
-        val guardedRepo = CollieRepository(api, guardedStore, OriginValidator())
-        val before = guardedStore.captureCommitted()
-        val result = guardedRepo.pair(connection.origin.value, "fixture", "ABCD-EF23") { false }
-        assertTrue(result is ApiResult.Failure)
-        assertEquals(0, api.pairCalls)
-        assertEquals(before, guardedStore.captureCommitted())
+        ExplicitSavedPairingFixture(api).use { f ->
+            val original = f.insert(connection)
+            val before = f.registry.capture()
+            val input = f.input(connection, ServerPairingMode.Repair(original.serverId))
+            val repair = f.service.captureRepair(original.serverId)!!
+            assertEquals(PairingPrepareResult.Stale, f.prepare(input, repair) { false })
+            assertEquals(0, api.pairCalls)
+            assertEquals(before, f.registry.capture())
+            assertSame(connection, f.registry.find(original.serverId)!!.connection)
+        }
     }
 
     @Test fun guardedPairCommitsOnlyTheOriginalSnapshotAndDoesNotRejectItsOwnTransition() = runBlocking {
-        val guardedStore = PairingSnapshotStore(connection)
-        val guardedRepo = CollieRepository(api, guardedStore, OriginValidator())
-        val before = guardedStore.captureCommitted()
-        val actor = requireNotNull(guardedRepo.readContext())
-        api.pairAction = { ApiResult.Success(PairResult.Paired("fresh-fixture-token", "fixture"), 200) }
-        val result = guardedRepo.pair(connection.origin.value, "fixture", "ABCD-EF23") {
-            guardedRepo.isCurrent(actor) && guardedStore.captureCommitted() == before
+        ExplicitSavedPairingFixture(api).use { f ->
+            val original = f.insert(connection)
+            val repair = f.service.captureRepair(original.serverId)!!
+            val input = f.input(connection, ServerPairingMode.Repair(original.serverId))
+            val prepared = (f.prepare(input, repair) as PairingPrepareResult.Ready).prepared
+            api.pairAction = { ApiResult.Success(PairResult.Paired("fresh-fixture-token", "fixture"), 200) }
+            assertEquals(PairingNetworkResult.Paired, f.service.pair(prepared, input) { true })
+            val result = f.service.commit(prepared) { true } as PairingSaveResult.Saved
+            val current = f.registry.find(original.serverId)!!
+            assertEquals(original.serverId, result.serverId)
+            assertEquals(1, api.pairCalls)
+            assertEquals("fresh-fixture-token", current.connection!!.token)
+            assertEquals(original.credentialRevision + 1, current.credentialRevision)
+            assertNotEquals(original.credentialIncarnationId, current.credentialIncarnationId)
         }
-        assertTrue(result is ApiResult.Success)
-        assertEquals(1, api.pairCalls)
-        assertEquals("fresh-fixture-token", guardedStore.connection.value?.token)
-        assertEquals(before.revision + 1, guardedStore.captureCommitted().revision)
     }
 
     @Test fun guardedPairAdmissionRetiredDuringHttpCannotPersistOrClaimSuccess() = runBlocking {
-        val guardedStore = PairingSnapshotStore(connection)
-        val guardedRepo = CollieRepository(api, guardedStore, OriginValidator())
-        val before = guardedStore.captureCommitted()
-        var admitted = true
-        api.pairAction = {
-            admitted = false
-            ApiResult.Success(PairResult.Paired("late-fixture-token", "fixture"), 200)
+        ExplicitSavedPairingFixture(api).use { f ->
+            val original = f.insert(connection)
+            val before = f.registry.capture()
+            val input = f.input(connection, ServerPairingMode.Repair(original.serverId))
+            val prepared = (f.prepare(input, f.service.captureRepair(original.serverId)) as PairingPrepareResult.Ready).prepared
+            var admitted = true
+            api.pairAction = { admitted = false; ApiResult.Success(PairResult.Paired("late-fixture-token", "fixture"), 200) }
+            assertEquals(PairingNetworkResult.Stale, f.service.pair(prepared, input) { admitted })
+            assertEquals(PairingSaveResult.Stale, f.service.commit(prepared) { admitted })
+            assertEquals(1, api.pairCalls)
+            assertEquals(before, f.registry.capture())
+            assertSame(connection, f.registry.find(original.serverId)!!.connection)
+            assertEquals(1, f.service.uncertainAttempts().size)
+            assertEquals(0, api.revokeCalls)
         }
-        val result = guardedRepo.pair(connection.origin.value, "fixture", "ABCD-EF23") { admitted }
-        assertTrue(result is ApiResult.Failure)
-        assertEquals(1, api.pairCalls)
-        assertEquals(before, guardedStore.captureCommitted())
-        assertSame(connection, guardedStore.connection.value)
     }
 
     @Test fun guardedPairLateResponseCannotReplaceSuccessorOrClaimPairingSuccess() = runBlocking {
-        val guardedStore = PairingSnapshotStore(connection)
-        val guardedRepo = CollieRepository(api, guardedStore, OriginValidator())
-        val successor = Connection(connection.origin, "successor", "successor-fixture-token")
-        api.pairAction = {
-            guardedStore.save(successor)
-            ApiResult.Success(PairResult.Paired("late-fixture-token", "fixture"), 200)
-        }
-        // Even an otherwise-admitted callback must still pass the independent durable CAS.
-        val result = guardedRepo.pair(connection.origin.value, "fixture", "ABCD-EF23") { true }
-        assertTrue(result is ApiResult.Failure)
-        assertEquals(1, api.pairCalls)
-        assertSame(successor, guardedStore.connection.value)
-        assertEquals(1L, guardedStore.captureCommitted().revision)
-    }
-
-    private class PairingSnapshotStore(initial: Connection) : ConnectionStore {
-        private var snapshot = CommittedConnectionSnapshot(0, "fixture-0", initial)
-        override val connection = MutableStateFlow<Connection?>(initial)
-        override fun captureCommitted() = snapshot
-        override fun save(connection: Connection) {
-            snapshot = CommittedConnectionSnapshot(snapshot.revision + 1, "fixture-${snapshot.revision + 1}", connection)
-            this.connection.value = connection
-        }
-        override fun clear() { snapshot = CommittedConnectionSnapshot(snapshot.revision + 1, null, null); connection.value = null }
-        override fun compareAndSet(expected: CommittedConnectionSnapshot, replacement: Connection?): Boolean {
-            if (snapshot != expected) return false
-            if (replacement == null) clear() else save(replacement)
-            return true
+        ExplicitSavedPairingFixture(api).use { f ->
+            val original = f.insert(connection)
+            val input = f.input(connection, ServerPairingMode.Repair(original.serverId))
+            val prepared = (f.prepare(input, f.service.captureRepair(original.serverId)) as PairingPrepareResult.Ready).prepared
+            val successor = Connection(connection.origin, "successor", "successor-fixture-token")
+            api.pairAction = {
+                assertTrue(f.registry.replaceCredential(f.witness(original), successor) is RegistryMutationResult.Committed)
+                ApiResult.Success(PairResult.Paired("late-fixture-token", "fixture"), 200)
+            }
+            assertEquals(PairingNetworkResult.Paired, f.service.pair(prepared, input) { true })
+            assertTrue(f.service.commit(prepared) { true } is PairingSaveResult.Conflict)
+            assertEquals(1, api.pairCalls)
+            assertSame(successor, f.registry.find(original.serverId)!!.connection)
+            assertEquals(original.credentialRevision + 1, f.registry.find(original.serverId)!!.credentialRevision)
         }
     }
 
-    @Test
-    fun oversizedDeviceLabelIsRejectedBeforePairing() {
-        assertThrows(IllegalArgumentException::class.java) {
-            runBlocking { repository.pair(connection.origin.value, "x".repeat(49), "fake-code") }
+    @Test fun heldCandidateHealthCannotReplaceCommittedBOrAnEmptyAbaRevision() = runBlocking {
+        for (aba in listOf(false, true)) ExplicitSavedPairingFixture(api).use { f ->
+            val before = f.registry.capture()
+            val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+            var healthCalls = 0
+            val heldApi = object : CollieApi by api {
+                override suspend fun health(candidate: Connection): ApiResult<HealthResponse> {
+                    healthCalls++; assertNull(candidate.token); entered.complete(Unit); release.await()
+                    return ApiResult.Success(HealthResponse(true, "1.0", false, "bridge"), 200)
+                }
+            }
+            val candidate = Connection(connection.origin, connection.label, null)
+            val id = com.lateapex.collie.domain.ServerId.random()
+            val pending = async {
+                assertTrue(heldApi.health(candidate) is ApiResult.Success)
+                f.registry.insertAtRevision(before.registryRevision, com.lateapex.collie.domain.SavedServer(id, "candidate", candidate))
+            }
+            try {
+                entered.await()
+                val b = f.insert(Connection(CollieOrigin("https://successor.example/"), "B", "B-private-token"))
+                if (aba) assertTrue(f.registry.remove(f.witness(b)) is RegistryMutationResult.Committed)
+                val current = f.registry.capture()
+                assertTrue(current.registryRevision > before.registryRevision)
+                release.complete(Unit)
+                assertTrue(pending.await() is RegistryMutationResult.Conflict)
+                assertEquals(1, healthCalls); assertEquals(0, api.pairCalls)
+                assertEquals(current, f.registry.capture())
+                assertNull(f.registry.find(id))
+                if (aba) assertTrue(current.records.isEmpty()) else assertSame(b.connection, current.find(b.serverId)!!.connection)
+            } finally { release.complete(Unit) }
+        }
+    }
+
+    @Test fun preparingFreshCandidateDoesNotCreateReadOnlyRuntimeAuthority() {
+        ExplicitSavedPairingFixture(api).use { f ->
+            val before = f.registry.capture()
+            val input = f.input(connection)
+            val prepared = (f.prepare(input) as PairingPrepareResult.Ready).prepared
+            assertEquals(before, f.registry.capture())
+            assertTrue(f.registry.capture().records.isEmpty())
+            assertEquals(0, api.pairCalls)
+            f.service.cancel(prepared)
+            assertEquals(PairingSaveResult.Stale, f.service.commit(prepared) { true })
+            assertEquals(before, f.registry.capture())
+        }
+    }
+
+    @Test fun emptySavedRegistryHeldPairRetainsUncertaintyWithoutReplayingAfterForeignCommit() = runBlocking {
+        for (aba in listOf(false, true)) ExplicitSavedPairingFixture(api).use { f ->
+            val originalRevision = f.registry.capture().registryRevision
+            val admitted = { f.registry.capture().registryRevision == originalRevision }
+            val input = f.input(connection)
+            val prepared = (f.prepare(input) as PairingPrepareResult.Ready).prepared
+            val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+            val beforeCalls = api.pairCalls
+            api.pairAction = { entered.complete(Unit); release.await(); ApiResult.Success(PairResult.Paired("A-late-token", "phone"), 200) }
+            val pending = async { f.service.pair(prepared, input, admitted) }
+            try {
+                entered.await()
+                val b = f.insert(Connection(CollieOrigin("https://successor.example/"), "B", "B-private-token"))
+                if (aba) f.registry.remove(f.witness(b))
+                val current = f.registry.capture()
+                release.complete(Unit)
+                assertEquals(PairingNetworkResult.Stale, pending.await())
+                assertEquals(PairingSaveResult.Stale, f.service.commit(prepared, admitted))
+                assertEquals(1, f.service.uncertainAttempts().size)
+                assertEquals(beforeCalls + 1, api.pairCalls)
+                assertEquals(0, api.revokeCalls)
+                assertEquals(current, f.registry.capture())
+                assertTrue(f.service.commit(prepared) { true } !is PairingSaveResult.Saved)
+                assertEquals(beforeCalls + 1, api.pairCalls)
+            } finally { release.complete(Unit) }
+        }
+    }
+
+    @Test fun staleAndUnsupportedPreparedPairingProofRefusesBeforeDispatch() = runBlocking {
+        ExplicitSavedPairingFixture(api).use { f ->
+            val input = f.input(connection)
+            val prepared = (f.prepare(input) as PairingPrepareResult.Ready).prepared
+            f.service.cancel(prepared)
+            val stale = PreparedServerPairing(java.util.UUID.randomUUID().toString())
+            assertEquals(PairingNetworkResult.Stale, f.service.pair(prepared, input) { true })
+            assertEquals(PairingNetworkResult.Stale, f.service.pair(stale, input) { true })
+            assertEquals(PairingSaveResult.Stale, f.service.commit(stale) { true })
+            assertEquals(0, api.pairCalls)
+            assertTrue(f.registry.capture().records.isEmpty())
+        }
+    }
+
+    @Test fun emptySavedRegistryPairSuccessfulCasPublishesOnlyExactCommittedSuccessor() = runBlocking {
+        ExplicitSavedPairingFixture(api).use { f ->
+            val before = f.registry.capture()
+            val input = f.input(connection)
+            val prepared = (f.prepare(input) as PairingPrepareResult.Ready).prepared
+            api.pairAction = { ApiResult.Success(PairResult.Paired("A-paired-token", "paired-A"), 200) }
+            assertEquals(PairingNetworkResult.Paired, f.service.pair(prepared, input) { true })
+            val result = f.service.commit(prepared) { true } as PairingSaveResult.Saved
+            val current = f.registry.capture()
+            assertEquals((input.mode as ServerPairingMode.Add).serverId, result.serverId)
+            assertEquals("A-paired-token", current.find(result.serverId)!!.connection!!.token)
+            assertEquals(before.registryRevision + 1, current.registryRevision)
+            assertEquals(result.credentialIncarnation, current.find(result.serverId)!!.credentialIncarnationId)
+            assertEquals(PairingSaveResult.Stale, f.service.commit(prepared) { true })
+            assertEquals(1, api.pairCalls)
+        }
+    }
+
+    @Test fun emptySavedRegistryPersistenceFailureKeepsOriginalEmptyAndNeverReplaysRegistration() = runBlocking {
+        val delegate = AgentFixtureCipher()
+        var fail = false
+        val cipher = object : SecretCipher by delegate {
+            override fun encrypt(plaintext: ByteArray): CipherEnvelope {
+                check(!fail) { "controlled storage failure" }; return delegate.encrypt(plaintext)
+            }
+        }
+        ExplicitSavedPairingFixture(api, cipher).use { f ->
+            val before = f.registry.capture()
+            val input = f.input(connection)
+            val prepared = (f.prepare(input) as PairingPrepareResult.Ready).prepared
+            api.pairAction = { fail = true; ApiResult.Success(PairResult.Paired("A-remote-token", "phone"), 200) }
+            assertEquals(PairingNetworkResult.Paired, f.service.pair(prepared, input) { true })
+            val result = f.service.commit(prepared) { true }
+            assertTrue(result is PairingSaveResult.LocalSaveFailed)
+            assertEquals(1, api.pairCalls)
+            assertEquals(0, api.revokeCalls)
+            assertEquals(before, f.registry.capture())
+            assertTrue(f.registry.capture().records.isEmpty())
+            assertEquals(1, f.service.uncertainAttempts().size)
+        }
+    }
+
+    @Test fun oversizedDeviceLabelIsRejectedBeforePairing() {
+        ExplicitSavedPairingFixture(api).use { f ->
+            val input = f.input(connection).copy(deviceLabel = "x".repeat(49))
+            assertTrue(f.prepare(input) is PairingPrepareResult.Refused)
+            assertEquals(0, api.pairCalls)
+            assertTrue(f.registry.capture().records.isEmpty())
         }
     }
 
@@ -558,14 +724,21 @@ class CollieRepositoryTest {
 
     @Test
     fun disconnectClearsCredentialScopeAndCachedBodies() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val preferences = context.getSharedPreferences("disconnect-exact-${java.util.UUID.randomUUID()}", Context.MODE_PRIVATE)
+        val cipher = TestCipher()
+        val committed = EncryptedConnectionStore(context, cipher, Json, OriginValidator(), preferences)
+        committed.save(connection)
+        val repository = CollieRepository(api, committed, OriginValidator())
         repository.selectScope(Scope("desk", "work"))
         repository.readPane(PaneAddress(Scope("desk", "work"), "w1:p1"))
-
-        repository.disconnect()
-
+        val original = repository.readContext()!!
+        assertTrue(repository.disconnect(original))
         assertNull(repository.connection.value)
         assertEquals(Scope(), repository.selectedScope.value)
-        assertTrue(store.cleared)
+        assertNull(committed.captureCommitted().connection)
+        assertNull(EncryptedConnectionStore(context, cipher, Json, OriginValidator(), preferences).captureCommitted().connection)
+        assertFalse(repository.isCurrent(original))
         assertEquals(DeviceWriteAuthorization.UNVERIFIED, repository.deviceWriteAuthorization.value)
     }
 
@@ -1758,7 +1931,7 @@ class CollieRepositoryTest {
                 if (pairedRefusal) {
                     api.paneFailure = ApiFailure.Http(401, "fixture authoritative retirement", "pairing.expired", source = com.lateapex.collie.network.FailureSource.COLLIE, factor = com.lateapex.collie.network.FailureFactor.PAIRING)
                     assertTrue(repo.readPane(PaneAddress(paneId = "p1")) is ApiResult.Failure)
-                } else repo.disconnect()
+                } else assertTrue(repo.disconnect(actor))
                 assertTrue(journal.all().isEmpty()) // Retirement recorded even though no row existed.
                 assertFalse(repo.isCurrent(actor))
             } finally { release.countDown() }

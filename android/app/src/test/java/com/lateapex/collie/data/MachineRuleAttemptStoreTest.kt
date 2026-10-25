@@ -16,6 +16,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.UUID
 
+// Standalone store contracts construct their own cipher and journals; no app startup graph.
+@org.robolectric.annotation.Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class MachineRuleAttemptStoreTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
@@ -40,6 +42,69 @@ class MachineRuleAttemptStoreTest {
         assertEquals(1, recovered.size)
         assertEquals(MachineRuleAttemptState.unknown, recovered.single().state)
         assertEquals(MachineRuleAttemptReservation.Unresolved, afterRestart.reserve(attempt().copy(attemptId = "2".repeat(32))) { commitPrepared -> commitPrepared() })
+    }
+
+    @Test
+    fun savedServerMachineRuleAttemptsKeepRouteAndExactUnknownStateWhileSharingCapacity() {
+        val preferences = preferences("saved-route")
+        val store = store(preferences, RecordingCipher())
+        val owner = ScopedCustodyOwner("https://machine-route.test/", "https://machine-route.test/", "d".repeat(64))
+        val routeA = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), UUID_INCARNATION, owner)
+        val routeB = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), UUID_INCARNATION, owner)
+        val base = attempt().copy(ownerDigest = owner.storageIdentity)
+        val a = base.copy(attemptId = "a".repeat(32))
+        assertEquals(MachineRuleAttemptReservation.Reserved,
+            store.reserve(routeA, a) { commitPrepared -> commitPrepared() })
+        assertEquals(MachineRuleAttemptReservation.Unresolved,
+            store.reserve(routeA, base.copy(attemptId = "b".repeat(32))) { commitPrepared -> commitPrepared() })
+        val b = base.copy(attemptId = "c".repeat(32))
+
+        assertEquals(MachineRuleAttemptReservation.Reserved,
+            store.reserve(routeB, b) { commitPrepared -> commitPrepared() })
+        assertTrue(store.unresolved(a.ownerDigest, a.connectionIncarnation).orEmpty().isEmpty())
+        assertFalse(store.finishLive(a.ownerDigest, a.connectionIncarnation, a.attemptId))
+        assertFalse(store.markUnknown(a.ownerDigest, a.connectionIncarnation, a.attemptId))
+        assertEquals(listOf(a.copy(savedServerRoute = routeA)), store.unresolved(routeA, "local"))
+        assertEquals(listOf(b.copy(savedServerRoute = routeB)), store.unresolved(routeB, "local"))
+        assertTrue(store.finishLive(routeA, a.attemptId))
+        assertTrue(store.markUnknown(routeA, a.attemptId))
+        val restarted = store(preferences, RecordingCipher())
+        assertEquals(MachineRuleAttemptState.unknown, restarted.unresolved(routeA, "local")!!.single().state)
+        val recoveredB = b.copy(savedServerRoute = routeB, state = MachineRuleAttemptState.unknown)
+        assertEquals(recoveredB, restarted.unresolved(routeB, "local")!!.single())
+        assertTrue(restarted.acknowledgeReviewed(routeA, a.attemptId) { commitPrepared -> commitPrepared() })
+        assertEquals(listOf(recoveredB), restarted.unresolved(routeB, "local"))
+
+        val capacity = store("saved-route-capacity", RecordingCipher())
+        repeat(64) { index ->
+            val route = if (index % 2 == 0) routeA else routeB
+            val row = base.copy(attemptId = index.toString(16).padStart(32, '0'), machineId = "m" + index.toString(16).padStart(2, '0'))
+            assertEquals(MachineRuleAttemptReservation.Reserved,
+                capacity.reserve(route, row) { commitPrepared -> commitPrepared() })
+        }
+        val overflowRoute = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), UUID_INCARNATION, owner)
+        assertEquals(MachineRuleAttemptReservation.Unavailable,
+            capacity.reserve(overflowRoute, base.copy(attemptId = "f".repeat(32), machineId = "mff")) { commitPrepared -> commitPrepared() })
+    }
+
+    @Test
+    fun legacyUnknownMachineAttemptBlocksRoutedReservationWithoutBeingAdoptedOrSettledByRoute() {
+        val store = store("legacy-route-barrier", RecordingCipher())
+        val owner = ScopedCustodyOwner("https://machine-route.test/", "https://machine-route.test/", "d".repeat(64))
+        val route = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), UUID_INCARNATION, owner)
+        val legacy = attempt().copy(ownerDigest = owner.storageIdentity)
+        assertEquals(MachineRuleAttemptReservation.Reserved,
+            store.reserve(legacy) { commitPrepared -> commitPrepared() })
+        assertTrue(store.finishLive(legacy.ownerDigest, legacy.connectionIncarnation, legacy.attemptId))
+        assertTrue(store.markUnknown(legacy.ownerDigest, legacy.connectionIncarnation, legacy.attemptId))
+
+        assertEquals(MachineRuleAttemptReservation.Unresolved,
+            store.reserve(route, legacy.copy(attemptId = "2".repeat(32))) { commitPrepared -> commitPrepared() })
+        assertTrue(store.unresolved(route).orEmpty().isEmpty())
+        assertFalse(store.acknowledgeReviewed(route, legacy.attemptId) { commitPrepared -> commitPrepared() })
+        assertEquals(listOf(legacy.copy(state = MachineRuleAttemptState.unknown)),
+            store.unresolved(legacy.ownerDigest, legacy.connectionIncarnation))
+        assertTrue(store.acknowledgeReviewed(legacy.ownerDigest, legacy.connectionIncarnation, legacy.attemptId) { commitPrepared -> commitPrepared() })
     }
 
     @Test

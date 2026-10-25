@@ -16,6 +16,7 @@ import android.widget.EditText
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.core.app.ActivityScenario
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.closeSoftKeyboard
@@ -51,6 +52,8 @@ import org.junit.runner.RunWith
 /** Real native import surfaces only. Every phase is opt-in and remains read-only until explicit Continue. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalLinkImportAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private var settingsScenario: ActivityScenario<SettingsActivity>? = null
 
     @After fun closeOwnedSettingsScenario() {
@@ -65,6 +68,7 @@ class PhysicalLinkImportAcceptanceTest {
         assertTrue("Import phase must be paste, share, qr, or pairing", phase in ALL_PHASES)
         assumeTrue("Pairing phase is exercised by the separate native pairing test", phase in NAVIGATION_PHASES)
         val (app, original, origin) = pairedFixture(args)
+        val owner = PhysicalFixturePaths.captureOwner(app, origin.value)
         val paneId = required(args, "livePaneId").also(::boundedId)
         val scope = Scope(
             host = args.getString("liveHost")?.trim()?.takeIf(String::isNotEmpty),
@@ -77,17 +81,16 @@ class PhysicalLinkImportAcceptanceTest {
             check(raw.toBooleanStrictOrNull() != null) { "operatorPair must be exactly true or false when supplied" }
         }
         if (phase == "qr") boundedQrName(required(args, "qrFileName"))
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         val url = navigationUrl(origin, paneId, scope, useHistory)
-        val owner = requireNotNull(LinkImportOwner.capture(app))
         val originalActor = requireNotNull(repository.readContext(scope, paneId))
         assertTrue("The exact original profile actor is current before import", repository.isCurrent(originalActor))
         try {
             when (phase) {
                 "share" -> {
-                    assertTrue("The original owner is current before the external share receiver", owner.current(app))
+                    PhysicalFixturePaths.assertOwnerCurrent(app, owner)
                     app.startActivity(Intent(Intent.ACTION_SEND).apply {
                         setClass(app, OpenLinkActivity::class.java)
                         type = "text/plain"
@@ -96,7 +99,7 @@ class PhysicalLinkImportAcceptanceTest {
                     })
                 }
                 else -> {
-                    openNativeSettingsImport()
+                    openNativeSettingsImport(app, owner, scope)
                     when (phase) {
                         "paste" -> pasteAndReview(url)
                         "qr" -> chooseAndReviewQr(required(args, "qrFileName"))
@@ -107,8 +110,8 @@ class PhysicalLinkImportAcceptanceTest {
             val preview = awaitResumed<LinkImportActivity>("native link preview")
             awaitPreviewReady(preview)
             assertSame("The same installed connection remains in place before Continue", original,
-                app.container.connectionStore.connection.value)
-            assertTrue("The captured original pairing owner remains current before Continue", owner.current(app))
+                PhysicalFixturePaths.connectionStore(app).connection.value)
+            PhysicalFixturePaths.assertOwnerCurrent(app, owner)
             assertTrue("The original read actor remains current before Continue", repository.isCurrent(originalActor))
             assertEquals("The preview is the only foreground destination before explicit Continue",
                 LinkImportActivity::class.java, resumedActivity()!!::class.java)
@@ -117,9 +120,9 @@ class PhysicalLinkImportAcceptanceTest {
             val destination = if (useHistory) awaitResumed<HistoryActivity>("native imported history")
                 else awaitResumed<PaneActivity>("native imported pane")
             assertSame("Navigation import preserves the original paired profile", original,
-                app.container.connectionStore.connection.value)
+                PhysicalFixturePaths.connectionStore(app).connection.value)
             assertEquals("The installed profile retains the exact imported HTTPS origin", origin,
-                app.container.connectionStore.connection.value?.origin)
+                PhysicalFixturePaths.connectionStore(app).connection.value?.origin)
 
             val expectedActor = requireNotNull(repository.readContext(scope, paneId))
             assertTrue("The destination gets a fresh current actor for the exact imported pane", repository.isCurrent(expectedActor))
@@ -142,13 +145,19 @@ class PhysicalLinkImportAcceptanceTest {
 
             if (useHistory) {
                 val history = destination as HistoryActivity
+                val acceptedActor = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(history, "custodyActor"))
+                PhysicalFixturePaths.assertActivityOwner(history, owner,
+                    NavigationTarget(NavigationTargetKind.HISTORY, scope, subjectId = paneId), acceptedActor)
                 awaitHistoryRendered(history)
                 val result = runBlocking { repository.history(PaneAddress(scope, paneId), expectedContext = expectedActor) }
                 assertTrue("History destination is backed by a genuine same-actor history read", result is ApiResult.Success)
                 assertTrue("The imported history actor remains current", repository.isCurrent(expectedActor))
             } else {
                 val pane = destination as PaneActivity
-                awaitImportedPaneRendered(pane, repository, scope, paneId)
+                awaitImportedPaneRendered(pane, owner, scope, paneId)
+                val paneActor = requireNotNull(PhysicalFixturePaths.existingViewModel(pane, PaneViewModel::class.java).state.value.paneReadContext)
+                PhysicalFixturePaths.assertActivityOwner(pane, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = paneId), paneActor)
             }
         } finally {
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
@@ -157,8 +166,9 @@ class PhysicalLinkImportAcceptanceTest {
             }
         }
         assertSame("Read/navigation import never writes the connection profile", original,
-            app.container.connectionStore.connection.value)
-        assertTrue("The actual pasted/shared/decoded target remained under the captured origin", owner.connection?.origin == origin)
+            PhysicalFixturePaths.connectionStore(app).connection.value)
+        assertEquals("The captured saved owner retains the exact imported origin", origin.value, owner.origin)
+        PhysicalFixturePaths.assertOwnerCurrent(app, owner)
     }
 
     @Test
@@ -180,76 +190,141 @@ class PhysicalLinkImportAcceptanceTest {
         } ?: false
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Pairing acceptance uses the isolated disposable app", BuildConfig.APPLICATION_ID.endsWith(".completiontest"))
-        val before = app.container.connectionStore.connection.value
-        assertNull("Pairing QR acceptance requires an empty task-owned profile; an existing unpaired profile follows a different Settings route", before)
-        val priorCommitted = app.container.connectionStore.captureCommitted()
-        val owner = requireNotNull(LinkImportOwner.capture(app))
-        val repository = app.container.repository
+        val registryBeforePreview = app.container.serverRegistry.capture()
+        val navigationBeforePreview = app.container.dashboardNavigation.capture()
+        assertTrue("Pairing Add preview starts with no saved server identity", registryBeforePreview.records.isEmpty())
+        assertTrue("The isolated Add namespace must have ready inert navigation", navigationBeforePreview.revision >= 1)
+        fun assertEmptyRegistryUnchanged() {
+            val current = app.container.serverRegistry.capture()
+            assertEquals("Pairing preview cannot create a server identity", registryBeforePreview, current)
+            assertTrue(current.records.isEmpty())
+            assertEquals("Preview and form preparation cannot select or mutate a saved server", navigationBeforePreview,
+                app.container.dashboardNavigation.capture())
+        }
 
-        openNativeSettingsImport()
+        openNativeSettingsImport(app, null, Scope())
         chooseAndReviewQr(qrFileName)
         val preview = awaitResumed<LinkImportActivity>("safe QR pairing preview")
         awaitPreviewReady(preview)
-        assertTrue("Immediately before Continue, the original owner remains current", owner.current(app))
-        assertSame("Immediately before Continue, the empty namespace remains unchanged", before,
-            app.container.connectionStore.connection.value)
-        assertEquals("Immediately before Continue, encrypted profile custody remains unchanged", priorCommitted,
-            app.container.connectionStore.captureCommitted())
-        assertSame("Reading the QR never configures or replaces the current profile", before,
-            app.container.connectionStore.connection.value)
-        assertEquals("Reading the QR never changes committed profile custody", priorCommitted,
-            app.container.connectionStore.captureCommitted())
-        assertTrue("The QR preview remains bound to the original pairing owner", owner.current(app))
-        assertSame("Pairing QR preview is the foreground screen and has not navigated", preview, resumedActivity())
+        assertEmptyRegistryUnchanged()
+        assertSame("Pairing QR preview remains the foreground screen before explicit Continue", preview, resumedActivity())
         assertFalse("Pairing QR preview does not expose the one-time code",
             preview.findViewById<TextView>(R.id.link_import_status).text.toString().contains(code))
         onView(withId(R.id.link_import_continue)).perform(click())
 
-        val main = awaitResumed<MainActivity>("confirmed native pairing prefill")
-        assertSame("Continue alone does not configure a pairing", before, app.container.connectionStore.connection.value)
-        assertEquals("The safe pairing preview is bound to the supplied origin", origin.value,
-            main.findViewById<EditText>(R.id.origin_input).text.toString())
-        val codeField = main.findViewById<EditText>(R.id.pairing_code_input)
-        assertTrue("Continue places the expected one-time code only in the native pairing field",
-            codeField.text.toString() == code)
-        assertFalse("Main intent does not retain the private one-time code",
-            main.intent.extras?.toString()?.contains(code) == true)
-        assertFalse("Imported one-time pairing code is excluded from Android state saving", codeField.isSaveEnabled)
-        val saved = Bundle()
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { InstrumentationRegistry.getInstrumentation().callActivityOnSaveInstanceState(main, saved) }
-        assertFalse("Saved activity state does not contain the private pairing code", saved.toString().contains(code))
-        assertTrue("The imported value is waiting for an explicit native Pair action",
-            app.container.connectionStore.connection.value?.isPaired != true)
-        assertEquals("The prefill leaves durable profile custody exactly unchanged", priorCommitted,
-            app.container.connectionStore.captureCommitted())
-        assertSame("Main remains the foreground destination until the operator chooses Pair",
-            main, resumedActivity())
+        // The shipping import parent transfers a one-shot private continuation to isolated Add.
+        // An empty registry has no saved repository, credential projection or backend actor.
+        val pairing = awaitResumed<ServerPairingActivity>("confirmed isolated native Add prefill")
+        val formDeadline = SystemClock.uptimeMillis() + 15_000
+        var formReady = false
+        while (!formReady && SystemClock.uptimeMillis() < formDeadline) {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                formReady = listOf("server-name", "server-origin", "device-label", "pairing-code", "submit")
+                    .all { tag -> runCatching { pairingControl(pairing.window.decorView, tag).isShown }.getOrDefault(false) }
+            }
+            if (!formReady) SystemClock.sleep(50)
+        }
+        assertTrue("Confirmed QR opens the real native isolated Add controls", formReady)
+        val originField = pairingControl(pairing.window.decorView, "server-origin") as EditText
+        val codeField = pairingControl(pairing.window.decorView, "pairing-code") as EditText
+        assertEmptyRegistryUnchanged()
+        assertEquals("The reviewed import prefills the exact mounted origin", origin.value, originField.text.toString())
+        assertTrue("Continue puts the one-time code only in the actual native Add code field", codeField.text.toString() == code)
+        assertFalse("The native Add Intent does not retain the private code", pairing.intent.extras?.toString()?.contains(code) == true)
+        assertFalse("Imported one-time code is excluded from Android view state saving", codeField.isSaveEnabled)
+        val savedState = Bundle()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            InstrumentationRegistry.getInstrumentation().callActivityOnSaveInstanceState(pairing, savedState)
+        }
+        assertFalse("Saved native Add state contains no private imported code", savedState.toString().contains(code))
+        assertEmptyRegistryUnchanged()
+        assertSame("The real Add form waits for an explicit native Pair action", pairing, resumedActivity())
 
         if (operatorPair) {
-            onView(withId(R.id.device_label_input)).perform(replaceText("completion Pixel"), closeSoftKeyboard())
-            assertTrue("Immediately before Pair, the original pairing owner is still current", owner.current(app))
-            assertSame("Immediately before Pair, the empty profile is unchanged", before,
-                app.container.connectionStore.connection.value)
-            assertEquals("Immediately before Pair, the exact imported origin remains bound in the field", origin.value,
-                main.findViewById<EditText>(R.id.origin_input).text.toString())
-            assertTrue("Immediately before Pair, the exact one-time code remains bound only in memory",
-                codeField.text.toString() == code)
-            assertEquals("Pairing credentials remain uncommitted until the explicit Pair control",
-                priorCommitted, app.container.connectionStore.captureCommitted())
-            onView(withId(R.id.pair_button)).perform(scrollTo(), click())
-            val deadline = SystemClock.uptimeMillis() + 30_000L
-            while (SystemClock.uptimeMillis() < deadline) {
-                val active = app.container.connectionStore.connection.value
-                if (active?.isPaired == true && active.origin == origin) break
-                SystemClock.sleep(100)
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                (pairingControl(pairing.window.decorView, "server-name") as EditText).setText("Completion acceptance")
+                (pairingControl(pairing.window.decorView, "device-label") as EditText).setText("completion Pixel")
             }
-            val paired = app.container.connectionStore.connection.value
-            assertTrue("The explicit native Pair action completes against the exact supplied origin",
-                paired?.isPaired == true && paired.origin == origin)
+            assertEmptyRegistryUnchanged()
+            assertEquals("Immediately before Pair the reviewed exact origin remains bound", origin.value, originField.text.toString())
+            assertTrue("Immediately before Pair the exact code remains in native memory only", codeField.text.toString() == code)
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val submit = pairingControl(pairing.window.decorView, "submit")
+                assertTrue("Submit uses the enabled visible native isolated Pair control", submit.isShown && submit.isEnabled && submit.performClick())
+            }
+            var actualSaved: com.lateapex.collie.data.PairingSaveResult.Saved? = null
+            val saveDeadline = SystemClock.uptimeMillis() + 30_000
+            while (actualSaved == null && SystemClock.uptimeMillis() < saveDeadline) {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync { actualSaved = existingImportedPairingSave(pairing) }
+                if (actualSaved == null) SystemClock.sleep(100)
+            }
+            val result = requireNotNull(actualSaved) { "The real native Add must return its original committed save result" }
+            val record = requireNotNull(app.container.serverRegistry.find(result.serverId))
+            assertEquals("Exactly the actually returned Add identity is committed", listOf(result.serverId),
+                app.container.serverRegistry.capture().records.map { it.serverId })
+            assertEquals("The actual native Add result retains its committed credential incarnation", result.credentialIncarnation, record.credentialIncarnationId)
+            assertEquals("The actual returned saved ID is bound to the exact reviewed mounted origin", origin, record.normalizedBaseUrl)
+            assertTrue("Explicit native Pair creates actual paired authority only at that exact row", record.activeConnection?.isPaired == true)
+            val owner = PhysicalFixturePaths.Owner(result.serverId, result.credentialIncarnation, origin.value)
+            PhysicalFixturePaths.assertOwnerCurrent(app, owner)
+            // Local commit precedes asynchronous verification. Retain this exact accepted save
+            // while the shipping controller finishes verification and publishes its result/Done UI.
+            var doneReady = false
+            while (!doneReady && SystemClock.uptimeMillis() < saveDeadline) {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    assertSame("Verification cannot replace the original accepted Add save", result, existingImportedPairingSave(pairing))
+                    val done = pairingControl(pairing.window.decorView, "cancel") as TextView
+                    doneReady = done.isShown && done.isEnabled && done.text.toString() == pairing.getString(R.string.server_pairing_done)
+                }
+                if (!doneReady) SystemClock.sleep(100)
+            }
+            assertTrue("Native verification must publish the original save result and visible enabled Done within the original deadline", doneReady)
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                assertSame("The exact accepted save remains original immediately before Done", result, existingImportedPairingSave(pairing))
+                val done = pairingControl(pairing.window.decorView, "cancel") as TextView
+                assertEquals("Successful imported Add exposes its native Done action", pairing.getString(R.string.server_pairing_done), done.text.toString())
+                assertTrue("Native Done returns the actual saved result to its original import parent", done.isShown && done.isEnabled && done.performClick())
+            }
+            var returnedDashboard: DashboardActivity? = null
+            val returnDeadline = SystemClock.uptimeMillis() + 30_000
+            while (returnedDashboard == null && SystemClock.uptimeMillis() < returnDeadline) {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    val dashboard = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                        .filterIsInstance<DashboardActivity>().singleOrNull()
+                    if (dashboard != null && dashboard.intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION)) {
+                        val destination = PhysicalFixturePaths.existingActivityDestination(dashboard)
+                        val state = PhysicalFixturePaths.existingViewModel(dashboard, MainViewModel::class.java).state.value
+                        val actor = state.originalReadContext
+                        if (destination.serverId == result.serverId && destination.credentialIncarnation == result.credentialIncarnation &&
+                            state.snapshot != null && state.savedCopy == null && actor != null) {
+                            PhysicalFixturePaths.assertActivityOwner(dashboard, owner, NavigationTarget(NavigationTargetKind.SERVER_HOME), actor)
+                            returnedDashboard = dashboard
+                        }
+                    }
+                }
+                if (returnedDashboard == null) SystemClock.sleep(100)
+            }
+            assertNotNull("The real returned Add result opens the exact saved server's live native Dashboard", returnedDashboard)
         } else {
-            assertSame("Without operatorPair=true the test never submits the imported code", before,
-                app.container.connectionStore.connection.value)
+            assertEmptyRegistryUnchanged()
+            assertSame("Without operatorPair=true the imported code remains unsubmitted on the actual native Add form", pairing, resumedActivity())
         }
+    }
+
+    private fun pairingControl(root: View, tag: String): View {
+        if (root.tag == tag) return root
+        if (root is android.view.ViewGroup) for (index in 0 until root.childCount) {
+            runCatching { pairingControl(root.getChildAt(index), tag) }.getOrNull()?.let { return it }
+        }
+        error("The real native imported Add control is absent")
+    }
+
+    /** Observe the actual accepted save callback; never manufacture an Android result or choose a row. */
+    private fun existingImportedPairingSave(activity: ServerPairingActivity): com.lateapex.collie.data.PairingSaveResult.Saved? {
+        val admissionField = ServerPairingActivity::class.java.getDeclaredField("savedAdmission").apply { isAccessible = true }
+        val admission = admissionField.get(activity) ?: return null
+        val savedField = admission.javaClass.getDeclaredField("saved").apply { isAccessible = true }
+        return savedField.get(admission) as? com.lateapex.collie.data.PairingSaveResult.Saved
     }
 
     private fun pairedFixture(args: android.os.Bundle): Triple<CollieApplication, Connection, com.lateapex.collie.domain.CollieOrigin> {
@@ -258,16 +333,36 @@ class PhysicalLinkImportAcceptanceTest {
         assertEquals("Navigation imports are pinned to the controlled completion mount", REQUIRED_ORIGIN, expectedOrigin.value)
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Acceptance requires the isolated disposable app", BuildConfig.APPLICATION_ID.endsWith(".completiontest"))
-        val active = app.container.connectionStore.connection.value
+        val active = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("Navigation acceptance requires the already-paired disposable profile", active?.isPaired == true)
         val original = requireNotNull(active)
         assertEquals("The existing profile must match the exact supplied HTTPS origin", expectedOrigin, original.origin)
         return Triple(app, original, expectedOrigin)
     }
 
-    private fun openNativeSettingsImport() {
-        settingsScenario = ActivityScenario.launch(SettingsActivity::class.java)
+    private fun openNativeSettingsImport(app: CollieApplication, owner: PhysicalFixturePaths.Owner?, scope: Scope) {
+        val settingsIntent = if (owner == null) Intent(app, SettingsActivity::class.java) else PhysicalFixturePaths.ownedIntent(
+            Intent(app, SettingsActivity::class.java), owner, NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, scope))
+        settingsScenario = ActivityScenario.launch(settingsIntent)
+        settingsScenario?.onActivity { activity -> owner?.let { PhysicalFixturePaths.assertActivityOwner(activity, it,
+            NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, scope), null) } }
         awaitResumed<SettingsActivity>("native Settings screen")
+        if (owner != null) {
+            val deadline = SystemClock.uptimeMillis() + 15_000
+            var admitted = false
+            while (!admitted && SystemClock.uptimeMillis() < deadline) {
+                settingsScenario?.onActivity { activity ->
+                    val accepted = PhysicalFixturePaths.existingSettingsAcceptedActor(activity)
+                    if (accepted != null) {
+                        PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                            NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, scope), accepted)
+                        admitted = true
+                    }
+                }
+                if (!admitted) SystemClock.sleep(100)
+            }
+            assertTrue("The exact server Settings screen must retain its accepted current actor", admitted)
+        }
         onView(withId(R.id.settings_import_link)).perform(scrollTo(), click())
         awaitResumed<LinkImportActivity>("native Settings import screen")
     }
@@ -528,7 +623,7 @@ class PhysicalLinkImportAcceptanceTest {
 
     private fun awaitImportedPaneRendered(
         activity: PaneActivity,
-        repository: com.lateapex.collie.data.CollieRepository,
+        owner: PhysicalFixturePaths.Owner,
         scope: Scope,
         paneId: String,
     ) {
@@ -536,13 +631,16 @@ class PhysicalLinkImportAcceptanceTest {
         while (SystemClock.uptimeMillis() < deadline) {
             var ready = false
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val read = state.paneReadContext
                 val view = activity.findViewById<TextView>(R.id.terminal_text)
+                if (read != null) PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = paneId), read)
                 ready = activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID) == paneId &&
                     state.pane?.paneId == paneId && read?.key?.host == scope.host && read?.key?.session == scope.session &&
                     read?.key?.subjectIdentity == paneId &&
-                    state.savedCopy == null && state.lastSuccessAt != null && read != null && repository.isCurrent(read) &&
+                    state.savedCopy == null && state.lastSuccessAt != null && read != null &&
+                    PhysicalFixturePaths.isCurrentActivityActor(activity, read) &&
                     view?.isShown == true && !view.text.isNullOrEmpty()
             }
             if (ready) return

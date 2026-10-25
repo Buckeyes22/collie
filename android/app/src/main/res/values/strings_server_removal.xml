@@ -1,0 +1,8 @@
+<resources>
+    <string name="ms030_remove_title">Remove saved server?</string>
+    <string name="ms030_remove_destination">%1$s at %2$s</string>
+    <string name="ms030_remove_message">Remove %1$s from this app? Collie will remove this saved connection, its cached content and drafts, and its local notifications. An action already sent to the server may still finish. Removing this server cannot undo that action or send it again. The server-side device pairing remains active; revoke it separately on that server. Cleanup can take time. If local cleanup fails, Collie will explain what needs your retry.</string>
+    <string name="ms030_keep_server">Keep server</string>
+    <string name="ms030_remove_locally">Remove locally</string>
+    <string name="ms030_remove_locally_a11y">Remove %1$s from this app only</string>
+</resources>

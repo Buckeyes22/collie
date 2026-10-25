@@ -1,5 +1,6 @@
 package com.lateapex.collie.ui
 
+import android.content.Intent
 import android.content.Context
 import android.graphics.Rect
 import android.os.Bundle
@@ -77,11 +78,14 @@ import java.util.UUID
  */
 @RunWith(AndroidJUnit4::class)
 class PhysicalWorktreeRecipeAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val args get() = InstrumentationRegistry.getArguments()
     private var activeLive: Live? = null
     private data class Live(val app: CollieApplication, val connection: Connection, val scope: Scope,
-        val workspace: String, val committed: CommittedConnectionSnapshot)
+        val workspace: String, val committed: CommittedConnectionSnapshot, val owner: PhysicalFixturePaths.Owner,
+        val savedRoute: com.lateapex.collie.data.SavedServerCustodyRoute)
 
     @Test fun nativeAbandonOnlyTheExplicitlyOwnedDuplicateLauncherAddRequest() {
         assumeTrue("Set abandonOwnedDuplicate=true to authorize this local recovery action",
@@ -97,19 +101,21 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         val origin = app.container.originValidator.requireValid(ORIGIN)
         assertEquals("Only the exact task-owned stock completion origin is accepted", origin,
             app.container.originValidator.requireValid(suppliedOrigin))
-        val connection = requireNotNull(app.container.connectionStore.connection.value)
+        val owner = PhysicalFixturePaths.captureOwner(app, suppliedOrigin)
+        val connection = requireNotNull(PhysicalFixturePaths.connectionStore(app).connection.value)
         assertTrue("The existing stock profile must remain paired", connection.isPaired)
         assertEquals(origin, connection.origin)
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val scope = Scope(session = args.getString("liveSession")?.takeIf(String::isNotBlank))
         assertEquals("The existing exact stock scope must already be selected", scope, repository.selectedScope.value)
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertTrue("Recovery captures the current committed owner", committed.connection === connection && committed.incarnationId != null)
-        val live = Live(app, connection, scope, workspace, committed)
+        val savedRoute = PhysicalFixturePaths.launchRoute(app)
+        val live = Live(app, connection, scope, workspace, committed, owner, savedRoute)
         originalOwner(live)
 
-        val initialActor = actor(live)
-        val allBeforeMain = app.container.launchIntentStore.all()
+        val initialActor = backendActor(live)
+        val allBeforeMain = app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(app))
         val duplicate = allBeforeMain.filter { row ->
             val intent = row.intent
             if (row.state != LaunchIntentState.unknown || intent.operation != "launcher.add" ||
@@ -154,27 +160,31 @@ class PhysicalWorktreeRecipeAcceptanceTest {
 
         activeLive = live
         try {
-            ActivityScenario.launch<MainActivity>(MainActivity::class.java).use { dashboard ->
+            dashboardScenario(live).use { dashboard ->
                 var originalActor: ScopedReadContext? = null
-                await("The actual MainActivity must load the original global actor, live snapshot, and exact unknown request") {
+                await("The actual DashboardActivity must load the original global actor, live snapshot, and exact unknown request") {
                     originalOwner(live)
                     dashboard.onActivity { activity ->
-                        val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+                        val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
                         val actor = state.originalReadContext
                         val unresolved = state.unknownLaunchIntents.firstOrNull()
                         if (state.snapshot != null && state.lastSuccessAt != null && state.savedCopy == null &&
                             actor != null && actor.key.subjectIdentity == null && actor.requestScope == scope &&
                             actor.connection === connection && actor.key.pairedDeviceIdentity == initialActor.key.pairedDeviceIdentity &&
-                            repository.isCurrent(actor) && unresolved?.intent?.requestId == requestId) {
+                            PhysicalFixturePaths.isCurrentActivityActor(activity, actor) && unresolved?.intent?.requestId == requestId) {
                             originalActor = actor
                         }
                     }
                     originalActor != null
                 }
                 val owner = requireNotNull(originalActor)
-                assertTrue("The current normal MainActivity global actor remains the original actor", repository.isCurrent(owner))
-                assertEquals("Main navigation preserves the exact scope", scope, repository.selectedScope.value)
-                assertEquals("Startup cannot silently change any saved intent row", beforeRows, app.container.launchIntentStore.all())
+                dashboard.onActivity { activity ->
+                    assertTrue("The current normal DashboardActivity global actor remains the original actor",
+                        PhysicalFixturePaths.isCurrentActivityActor(activity, owner))
+                    assertEquals("Main navigation preserves the exact scope", scope,
+                        PhysicalFixturePaths.existingActivityDestination(activity).repository.selectedScope.value)
+                }
+                assertEquals("Startup cannot silently change any saved intent row", beforeRows, app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(app)))
 
                 val liveSnapshot = snapshot(live)
                 assertEquals("The actual Main snapshot contains the exact same pane inventory", beforePaneIds, paneIds(liveSnapshot))
@@ -202,12 +212,12 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 tap(withId(android.R.id.button1))
                 await("The exact selected request is removed from the unresolved native journal") {
                     originalOwner(live)
-                    repository.isCurrent(owner) &&
-                        app.container.launchIntentStore.all().none { it.intent.requestId == requestId } &&
+                    dashboardStateHasNoRequest(dashboard, live, owner, requestId) &&
+                        app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(app)).none { it.intent.requestId == requestId } &&
                         dashboardStateHasNoRequest(dashboard, live, owner, requestId)
                 }
                 originalOwner(live)
-                val afterRows = app.container.launchIntentStore.all()
+                val afterRows = app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(app))
                 assertEquals("Abandon removes only the selected local request; all other journal rows are unchanged",
                     beforeRows.filterNot { it.intent.requestId == requestId }, afterRows)
                 assertEquals("Only the exact selected ID disappears", beforeIds - requestId,
@@ -242,16 +252,18 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         val expected = app.container.originValidator.requireValid(ORIGIN)
         assertEquals("Acceptance origin must be the exact task-owned HTTPS mount", expected, app.container.originValidator.requireValid(requireNotNull(supplied)))
-        val connection = requireNotNull(app.container.connectionStore.connection.value)
+        val owner = PhysicalFixturePaths.captureOwner(app, requireNotNull(supplied))
+        val connection = requireNotNull(PhysicalFixturePaths.connectionStore(app).connection.value)
         assertTrue("Use the existing installed pairing", connection.isPaired)
         assertEquals(expected, connection.origin)
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         val scope = Scope(session = args.getString("liveSession")?.takeIf(String::isNotBlank))
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertTrue("The installed pair must have durable custody", committed.connection === connection && committed.incarnationId != null)
-        val live = Live(app, connection, scope, workspace, committed)
+        val savedRoute = PhysicalFixturePaths.launchRoute(app)
+        val live = Live(app, connection, scope, workspace, committed, owner, savedRoute)
         try {
             instrumentation.runOnMainSync { repository.selectSubject(scope, null) }
             val root = snapshot(live).workspaces.singleOrNull { it.workspaceId == workspace }
@@ -266,7 +278,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             test(live)
         } finally {
             activeLive = null
-            assertSame("The original installed pairing must survive", connection, app.container.connectionStore.connection.value)
+            assertSame("The original installed pairing must survive", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
             instrumentation.runOnMainSync { repository.selectSubject(priorScope, priorSubject) }
         }
     }
@@ -281,14 +293,17 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             assertTrue("The interrupted branch and target path must be entirely fresh",
                 beforeTrees.none { it.branch == INTERRUPTED_BRANCH || it.path == INTERRUPTED_PATH })
             val beforePanes = paneIds(snapshot(live))
-            val beforeRows = live.app.container.launchIntentStore.all()
+            val beforeRows = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app))
             val beforeIds = beforeRows.map { it.intent.requestId }.toSet()
-            ActivityScenario.launch<MainActivity>(MainActivity::class.java).use { dashboard ->
+            dashboardScenario(live).use { dashboard ->
                 val displayedActor = awaitInterruptedDashboard(dashboard, live)
-                val config = runBlocking { live.app.container.repository.config(live.scope, displayedActor) }
+                val config = runBlocking { PhysicalFixturePaths.repository(live.app).config(live.scope, displayedActor) }
                 assertTrue("The real original stock host must declare owner-bound receipts and clean removal",
                     config is ApiResult.Success && config.value.receiptContextBound == true && config.value.mux?.supportsNew("removeWorktree") == true)
-                assertTrue("The initial original dashboard actor remains current", live.app.container.repository.isCurrent(displayedActor))
+                dashboard.onActivity { activity ->
+                    assertTrue("The initial original dashboard actor remains current",
+                        PhysicalFixturePaths.isCurrentActivityActor(activity, displayedActor))
+                }
                 openWorktreeForm(live)
                 fill(withId(R.id.worktree_branch_input), INTERRUPTED_BRANCH)
                 fill(withHint(R.string.worktree_base_ref), "")
@@ -297,15 +312,15 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 awaitFocusedNativeSheetTitle(R.string.worktree_plan_title)
                 awaitView(allOf(withText(org.hamcrest.Matchers.startsWith("Repository: $ROOT\n")), withText(containsText(INTERRUPTED_BRANCH))))
                 expandVisibleOwnedSheet(allOf(withId(R.id.collie_sheet_title), withText(R.string.worktree_plan_title))) {
-                    interruptedCurrent(live, displayedActor)
+                    interruptedCurrent(live, displayedActor, dashboard)
                 }
                 tap(plainShellRadio(live.app.getString(R.string.launch_target_shell)), expectedActor = displayedActor)
                 assertTrue("Read-only Plan and target review reserve no write UUID", beforeIds == ids(live))
                 tap(button(R.string.worktree_plan_create), mutation = true, expectedActor = displayedActor, requireClickReady = true)
                 var pending: StoredLaunchIntent? = null
                 await("The single real native Create reserves one pending immutable request before response delivery") {
-                    interruptedCurrent(live, displayedActor)
-                    val added = live.app.container.launchIntentStore.all().filter { it.intent.requestId !in beforeIds }
+                    interruptedCurrent(live, displayedActor, dashboard)
+                    val added = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).filter { it.intent.requestId !in beforeIds }
                     assertTrue("One Create must not reserve multiple UUIDs", added.size <= 1)
                     pending = added.singleOrNull()?.takeIf { it.state == LaunchIntentState.pending }
                     pending != null
@@ -313,9 +328,9 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 val record = requireNotNull(pending)
                 assertInterruptedFrozen(live, record, displayedActor)
                 assertTrue("The exact pending request must still precede the parent kill",
-                    live.app.container.launchIntentStore.get(record.intent.requestId) == record)
+                    live.app.container.launchIntentStore.get(PhysicalFixturePaths.launchRoute(live.app), record.intent.requestId) == record)
                 assertTrue("No other local operation record changes during dispatch",
-                    journalHash(live.app.container.launchIntentStore.all().filterNot { it.intent.requestId == record.intent.requestId }) == journalHash(beforeRows))
+                    journalHash(live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).filterNot { it.intent.requestId == record.intent.requestId }) == journalHash(beforeRows))
                 assertTrue("The original pane inventory is bounded", beforePanes.size in 1..200)
                 instrumentation.sendStatus(2, Bundle().apply {
                     putString("liveRequestId", record.intent.requestId)
@@ -356,26 +371,26 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             val beforeTreeHash = requiredHash("liveBeforeWorktreesSha256")
             val beforeJournalHash = requiredHash("liveBeforeJournalSha256")
             val store = live.app.container.launchIntentStore
-            val record = requireNotNull(store.get(requestId))
+            val record = requireNotNull(store.get(live.savedRoute, requestId))
             assertEquals("Startup must recover the genuine interrupted Pending request as Unknown", LaunchIntentState.unknown, record.state)
             assertEquals("Recovery selects only the exact pre-kill body", bodyHash, record.intent.bodySha256)
             assertEquals("Recovery retains the exact original pairing owner", requiredHash("liveOwnerHash"), LaunchIntentStore.sha256(record.intent.pairedDeviceIdentity))
-            assertInterruptedFrozen(live, record, actor(live))
+            assertInterruptedFrozen(live, record, backendActor(live))
             assertTrue("Every other local journal record remains unchanged across death",
-                beforeJournalHash == journalHash(store.all().filterNot { it.intent.requestId == requestId }))
+                beforeJournalHash == journalHash(store.all(live.savedRoute).filterNot { it.intent.requestId == requestId }))
             val beforeIds = ids(live)
             assertOneNewPane(live, beforePanes, createdId, INTERRUPTED_PATH)
             assertInterruptedTree(live, createdId)
             assertTrue("The real first Create preserves every other checkout",
                 beforeTreeHash == worktreesHash(trees(live).filterNot { it.path == INTERRUPTED_PATH }))
-            ActivityScenario.launch<MainActivity>(MainActivity::class.java).use { dashboard ->
+            dashboardScenario(live).use { dashboard ->
                 val displayedActor = awaitInterruptedDashboard(dashboard, live, requestId)
                 assertMainOwner(dashboard, live, displayedActor, record)
                 tap(allOf(withId(R.id.dashboard_error_text), withText(R.string.launch_outcome_unknown_notice)), expectedActor = displayedActor)
                 awaitFocusedNativeSheetTitle(R.string.launch_outcome_unknown_title)
                 awaitView(withText(live.app.getString(R.string.launch_request_id, requestId)))
                 assertMainOwner(dashboard, live, displayedActor, record)
-                assertTrue("Opening the actual recovery sheet performs no automatic retry", store.get(requestId) == record && beforeIds == ids(live))
+                assertTrue("Opening the actual recovery sheet performs no automatic retry", store.get(live.savedRoute, requestId) == record && beforeIds == ids(live))
                 assertOneNewPane(live, beforePanes, createdId, INTERRUPTED_PATH)
                 assertTrue("Opening recovery preserves the one factual worktree",
                     beforeTreeHash == worktreesHash(trees(live).filterNot { it.path == INTERRUPTED_PATH }))
@@ -388,12 +403,12 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                     assertEquals(INTERRUPTED_PATH, pane.intent.getStringExtra(PaneActivity.EXTRA_CWD))
                     assertEquals(live.scope.host, pane.intent.getStringExtra(PaneActivity.EXTRA_HOST))
                     assertEquals(live.scope.session, pane.intent.getStringExtra(PaneActivity.EXTRA_SESSION))
-                    val succeeded = requireNotNull(store.get(requestId))
+                    val succeeded = requireNotNull(store.get(live.savedRoute, requestId))
                     assertEquals("The same acknowledged retry becomes successful", LaunchIntentState.succeeded, succeeded.state)
                     assertTrue("Every byte and owner field of the original frozen intent is unchanged", record.intent == succeeded.intent)
                     assertTrue("Explicit Retry mints no other request ID", beforeIds == ids(live))
                     assertTrue("Explicit Retry changes no other local operation receipt",
-                        beforeJournalHash == journalHash(store.all().filterNot { it.intent.requestId == requestId }))
+                        beforeJournalHash == journalHash(store.all(live.savedRoute).filterNot { it.intent.requestId == requestId }))
                     assertOneNewPane(live, beforePanes, createdId, INTERRUPTED_PATH)
                     assertInterruptedTree(live, createdId)
                     assertTrue("Explicit Retry creates no additional worktree and changes no earlier checkout",
@@ -413,15 +428,15 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             assertEquals(INTERRUPTED_PATH, required("liveWorktreePath"))
             val requestId = required("liveRequestId")
             val createdId = required("liveCreatedPaneId")
-            val record = requireNotNull(live.app.container.launchIntentStore.get(requestId))
+            val record = requireNotNull(live.app.container.launchIntentStore.get(PhysicalFixturePaths.launchRoute(live.app), requestId))
             assertEquals("Only the exact acknowledged interrupted Create may be cleaned up", LaunchIntentState.succeeded, record.state)
             assertEquals(requiredHash("liveBodySha256"), record.intent.bodySha256)
-            assertInterruptedFrozen(live, record, actor(live))
+            assertInterruptedFrozen(live, record, backendActor(live))
             assertInterruptedTree(live, createdId)
             val beforeTrees = trees(live)
             val beforePanes = paneIds(snapshot(live))
             assertInterruptedSolePane(live, createdId)
-            ActivityScenario.launch<MainActivity>(MainActivity::class.java).use { dashboard ->
+            dashboardScenario(live).use { dashboard ->
                 awaitInterruptedDashboard(dashboard, live)
                 assertInterruptedSolePane(live, createdId)
                 removeWorktreeThroughUi(live, INTERRUPTED_BRANCH, INTERRUPTED_PATH)
@@ -430,7 +445,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 trees(live) == beforeTrees.filterNot { it.path == INTERRUPTED_PATH })
             assertTrue("Targeted clean removal closes only its acknowledged result pane",
                 paneIds(snapshot(live)) == beforePanes - createdId)
-            assertTrue("Cleanup cannot alter the original Create receipt", record == live.app.container.launchIntentStore.get(requestId))
+            assertTrue("Cleanup cannot alter the original Create receipt", record == live.app.container.launchIntentStore.get(PhysicalFixturePaths.launchRoute(live.app), requestId))
         }
     }
 
@@ -444,20 +459,20 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         assertTrue("$name must be a bounded SHA-256 witness", it.matches(Regex("[0-9a-f]{64}")))
     }
 
-    private fun awaitInterruptedDashboard(scenario: ActivityScenario<MainActivity>, live: Live, requestId: String? = null): ScopedReadContext {
+    private fun awaitInterruptedDashboard(scenario: ActivityScenario<DashboardActivity>, live: Live, requestId: String? = null): ScopedReadContext {
         var accepted: ScopedReadContext? = null
         await("The real native dashboard admits the original global live worktree owner") {
             originalOwner(live)
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
                 val actor = state.originalReadContext
                 val root = state.snapshot?.workspaces?.singleOrNull { it.workspaceId == live.workspace }
                 val unknown = state.unknownLaunchIntents.map { it.intent.requestId }
                 val ready = actor != null && actor.connection === live.connection && actor.committedSnapshot == live.committed &&
-                    actor.requestScope == live.scope && actor.key.subjectIdentity == null && live.app.container.repository.isCurrent(actor) &&
+                    actor.requestScope == live.scope && actor.key.subjectIdentity == null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
                     state.savedCopy == null && state.lastSuccessAt != null && state.writeAuthorized &&
                     state.receiptContextBound == true && state.mux?.supportsNew("removeWorktree") == true &&
-                    root?.repoRoot == ROOT && root?.isWorktree == false && live.app.container.repository.writesAllowed(live.scope, null) &&
+                    root?.repoRoot == ROOT && root?.isWorktree == false && PhysicalFixturePaths.existingActivityDestination(activity).repository.writesAllowed(live.scope, null) &&
                     (if (requestId == null) unknown.isEmpty() else unknown == listOf(requestId))
                 if (ready) accepted = actor
             }
@@ -466,11 +481,18 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         return requireNotNull(accepted)
     }
 
-    private fun interruptedCurrent(live: Live, original: ScopedReadContext) {
+    private fun interruptedCurrent(
+        live: Live,
+        original: ScopedReadContext,
+        scenario: ActivityScenario<DashboardActivity>,
+    ) {
         originalOwner(live)
-        val current = requireNotNull(live.app.container.repository.readContext(live.scope))
-        assertTrue("The exact original displayed worktree actor cannot be silently replaced",
-            live.app.container.repository.isCurrent(original) && live.app.container.repository.isCurrent(current) && sameActorWitness(original, current))
+        scenario.onActivity { activity ->
+            val current = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value.originalReadContext)
+            assertTrue("The exact original displayed worktree actor cannot be silently replaced",
+                PhysicalFixturePaths.isCurrentActivityActor(activity, original) &&
+                    PhysicalFixturePaths.isCurrentActivityActor(activity, current) && sameActorWitness(original, current))
+        }
     }
 
     private fun assertInterruptedFrozen(live: Live, record: StoredLaunchIntent, actor: ScopedReadContext) {
@@ -532,11 +554,11 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         Json.encodeToString(kotlinx.serialization.builtins.ListSerializer(StoredLaunchIntent.serializer()), rows.sortedBy { it.intent.requestId }))
 
     @Test fun nativeWorktreePlanCancelThenCreateAndRemoveExactCleanCheckout() = withLive { live ->
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.repository(live.app)
         val before = snapshot(live)
         val beforeTrees = trees(live)
         assertTrue("The controlled create branch/path must not already exist", beforeTrees.none { it.branch == CREATE_BRANCH || it.path == CREATE_PATH })
-        val actor = actor(live)
+        val actor = backendActor(live)
         val config = runBlocking { repository.config(live.scope, actor) }
         assertTrue("Stock host must offer acknowledged worktree removal", config is ApiResult.Success && config.value.receiptContextBound == true && config.value.mux?.supportsNew("removeWorktree") == true)
         val plan = runBlocking { repository.planWorktree(live.scope, ROOT, CREATE_BRANCH, PARENT, actor) }
@@ -544,7 +566,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         assertEquals(CREATE_PATH, (plan as ApiResult.Success).value.parentTarget?.path)
         assertEquals(true, plan.value.parentTarget?.ok)
         val beforeIds = ids(live)
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        dashboardScenario(live).use { scenario ->
             openWorktreeForm(live)
             fill(withId(R.id.worktree_branch_input), CREATE_BRANCH)
             fill(withHint(R.string.worktree_parent_folder), PARENT)
@@ -565,6 +587,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             val reviewedActor = actor(live)
             expandVisibleOwnedSheet(allOf(withId(R.id.collie_sheet_title), withText(R.string.worktree_plan_title))) {
                 originalOwner(live)
+                val repository = PhysicalFixturePaths.actorRepository(live.app, reviewedActor)
                 val current = requireNotNull(repository.readContext(live.scope))
                 assertTrue("The reviewed sheet keeps the original accepted actor",
                     repository.isCurrent(reviewedActor) && repository.isCurrent(current) &&
@@ -601,7 +624,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         assertNotNull("Parent must prepare the exact clean linked checkout using normal git", prepared)
         assertEquals(true, prepared?.linked)
         assertNull("Prepared checkout must initially be unopened", prepared?.openWorkspaceId)
-        ActivityScenario.launch(MainActivity::class.java).use {
+        dashboardScenario(live).use {
             openWorktreeForm(live)
             onView(withId(R.id.worktree_branch_input)).perform(closeSoftKeyboard())
             tap(buttonText(OPEN_BRANCH))
@@ -641,10 +664,10 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         assertTrue("Controlled labels must be fresh", before.launchers.none { it.label in setOf(LABEL, RENAMED) })
         val beforeIds = ids(live)
         var savedId: String? = recoveryId
-        ActivityScenario.launch<LaunchRecipeActivity>(LaunchRecipeActivity.intent(live.app, live.scope, LaunchRecipeActivity.MODE_RECIPES)).use {
+        recipeScenario(live, LaunchRecipeActivity.MODE_RECIPES).use {
             if (recovered != null) {
-                val identity = actor(live).key.pairedDeviceIdentity
-                val priorAdd = live.app.container.launchIntentStore.all().singleOrNull { record ->
+                val identity = backendActor(live).key.pairedDeviceIdentity
+                val priorAdd = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).singleOrNull { record ->
                     val intent = record.intent
                     if (record.state != LaunchIntentState.succeeded || intent.operation != "launcher.add" ||
                         intent.origin != live.connection.origin.value || intent.host != live.scope.host || intent.session != live.scope.session ||
@@ -684,7 +707,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         val savedInventory = catalog(live).launchers
         val priorPanes = paneIds(snapshot(live))
         val idsBeforeUse = ids(live)
-        ActivityScenario.launch<NewActivity>(NewActivity.intent(live.app, live.scope)).use {
+        newScenario(live).use {
             tap(allOf(withText(LABEL), isAssignableFrom(RadioButton::class.java)))
             fill(withHint(R.string.new_folder_manual), ROOT)
             tap(button(R.string.new_start), mutation = true)
@@ -698,7 +721,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 emit(receipt, created)
             } finally { instrumentation.runOnMainSync { pane.finish() } }
         }
-        ActivityScenario.launch<LaunchRecipeActivity>(LaunchRecipeActivity.intent(live.app, live.scope, LaunchRecipeActivity.MODE_RECIPES)).use {
+        recipeScenario(live, LaunchRecipeActivity.MODE_RECIPES).use {
             tap(rowButton(LABEL, R.string.recipes_rename))
             fill(isAssignableFrom(EditText::class.java), RENAMED)
             tap(button(R.string.recipes_rename), mutation = true)
@@ -729,8 +752,8 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             val expectedHash = required("liveBodySha256")
             val createdPaneId = required("liveCreatedPaneId")
             assertEquals("The selected receipt UUID is canonical", requestId, UUID.fromString(requestId).toString())
-            val originalActor = actor(live)
-            val originalJournal = live.app.container.launchIntentStore.all()
+            val backendOwnerActor = backendActor(live)
+            val originalJournal = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app))
             val receipt = originalJournal.singleOrNull { it.intent.requestId == requestId }
             assertNotNull("The exact prior native Run receipt must exist", receipt)
             val runReceipt = requireNotNull(receipt)
@@ -745,7 +768,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             assertEquals("Receipt remains bound to the exact installed origin", live.connection.origin.value, runReceipt.intent.origin)
             assertEquals("Receipt remains bound to the exact host scope", live.scope.host, runReceipt.intent.host)
             assertEquals("Receipt remains bound to the exact session scope", live.scope.session, runReceipt.intent.session)
-            assertEquals("Receipt remains bound to the original paired device", originalActor.key.pairedDeviceIdentity,
+            assertEquals("Receipt remains bound to the original paired device", backendOwnerActor.key.pairedDeviceIdentity,
                 runReceipt.intent.pairedDeviceIdentity)
             assertFalse("The actual Run was not marked no-prompts", runReceipt.intent.confirmedNoPrompts)
             val body = Json.parseToJsonElement(runReceipt.intent.canonicalBody).jsonObject
@@ -774,13 +797,14 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             val expectedRecentAfter = recent - selectedRow
             assertEquals("The recent target is present exactly once", 1,
                 recent.count { it.line == RUN && it.cwd == ROOT && !it.noPrompts })
-            val journalBeforeAction = live.app.container.launchIntentStore.all()
+            val journalBeforeAction = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app))
             assertEquals("No receipt changed after identifying the exact target", originalJournal, journalBeforeAction)
             originalOwner(live)
-            assertTrue("The original accepted actor is current before opening the native row action",
-                live.app.container.repository.isCurrent(originalActor))
+            assertTrue("The backend census actor is current before opening the native row action",
+                PhysicalFixturePaths.repository(live.app).isCurrent(backendOwnerActor))
 
-            ActivityScenario.launch<LaunchRecipeActivity>(LaunchRecipeActivity.intent(live.app, live.scope, LaunchRecipeActivity.MODE_RUN)).use {
+            recipeScenario(live, LaunchRecipeActivity.MODE_RUN).use {
+                val originalActor = actor(live)
                 val remove = rowButton(RUN, R.string.recipes_recent_remove)
                 if (args.getString("nativeRecentRunGeometry") == "true") {
                     // Explicit read-only diagnosis: never open Remove or submit a mutation.
@@ -788,7 +812,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                     reportRecentRunGeometry(remove, live, originalActor)
                     originalOwner(live)
                     assertTrue("Geometry inspection cannot alter any operation receipt",
-                        journalBeforeAction == live.app.container.launchIntentStore.all())
+                        journalBeforeAction == live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)))
                     assertTrue("Geometry inspection cannot alter the current launcher catalog", beforeCatalog == catalog(live))
                     assertTrue("Geometry inspection cannot alter any pane", paneIdsBefore == paneIds(snapshot(live)))
                     return@use
@@ -802,11 +826,11 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 awaitView(allOf(withId(android.R.id.message), withText(expectedDialog)))
                 originalOwner(live)
                 assertEquals("The exact prior Run receipt remains unchanged through confirmation", journalBeforeAction,
-                    live.app.container.launchIntentStore.all())
+                    live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)))
                 assertEquals("The owned Run result pane remains present before removal", paneIdsBefore, paneIds(snapshot(live)))
                 assertEquals("All launchers remain unchanged before removal", beforeCatalog.launchers, catalog(live).launchers)
                 assertTrue("The same accepted actor survives until the explicit confirmation",
-                    live.app.container.repository.isCurrent(originalActor))
+                    PhysicalFixturePaths.actorRepository(live.app, originalActor).isCurrent(originalActor))
                 tap(withId(android.R.id.button1), mutation = true, expectedActor = originalActor)
 
                 await("Only the selected harmless recent line is removed") {
@@ -818,7 +842,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 assertEquals("Recent-run cleanup cannot change the launcher catalog", beforeCatalog.launchers, afterCatalog.launchers)
                 assertEquals("Recent-run cleanup cannot change any pane", paneIdsBefore, paneIds(snapshot(live)))
                 assertEquals("Recent-run cleanup creates or rewrites no native operation receipt", journalBeforeAction,
-                    live.app.container.launchIntentStore.all())
+                    live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)))
                 originalOwner(live)
             }
         }
@@ -828,7 +852,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         val beforeRunPanes = paneIds(snapshot(live))
         val beforeRunIds = ids(live)
         assertTrue("The controlled one-off line must be fresh", catalog(live).recentRuns.orEmpty().none { it.line == RUN })
-        ActivityScenario.launch<LaunchRecipeActivity>(LaunchRecipeActivity.intent(live.app, live.scope, LaunchRecipeActivity.MODE_RUN)).use {
+        recipeScenario(live, LaunchRecipeActivity.MODE_RUN).use {
             fill(withHint(R.string.recipes_run_input), RUN)
             fill(withHint(R.string.recipes_run_cwd), ROOT)
             val reviewedActor = actor(live)
@@ -851,7 +875,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 emit(receipt, created)
             } finally { instrumentation.runOnMainSync { pane.finish() } }
         }
-        ActivityScenario.launch<LaunchRecipeActivity>(LaunchRecipeActivity.intent(live.app, live.scope, LaunchRecipeActivity.MODE_RUN)).use {
+        recipeScenario(live, LaunchRecipeActivity.MODE_RUN).use {
             tap(rowButton(RUN, R.string.recipes_recent_remove))
             tap(withId(android.R.id.button1), mutation = true)
             await("Remove only the controlled recent line") { catalog(live).recentRuns.orEmpty().none { row -> row.line == RUN } }
@@ -861,12 +885,12 @@ class PhysicalWorktreeRecipeAcceptanceTest {
     }
 
     private fun originalOwner(live: Live) {
-        assertSame("Inventory/actions must retain the installed original pair", live.connection, live.app.container.connectionStore.connection.value)
-        assertEquals("Inventory/actions must retain the original committed incarnation", live.committed, live.app.container.connectionStore.captureCommitted())
-        assertEquals("Only the explicit owned scope may be read", live.scope, live.app.container.repository.selectedScope.value)
+        assertSame("Inventory/actions must retain the installed original pair", live.connection, PhysicalFixturePaths.connectionStore(live.app).connection.value)
+        assertEquals("Inventory/actions must retain the original committed incarnation", live.committed, PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
+        assertEquals("Only the explicit owned scope may be read", live.scope, PhysicalFixturePaths.repository(live.app).selectedScope.value)
     }
     private fun assertMainOwner(
-        scenario: ActivityScenario<MainActivity>,
+        scenario: ActivityScenario<DashboardActivity>,
         live: Live,
         actor: ScopedReadContext,
         target: StoredLaunchIntent,
@@ -874,36 +898,34 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         originalOwner(live)
         val requestId = target.intent.requestId
         assertEquals("The exact immutable unknown request remains unchanged before each native tap", target,
-            live.app.container.launchIntentStore.all().singleOrNull { it.intent.requestId == requestId })
-        assertTrue("The same post-navigation global read actor remains current", live.app.container.repository.isCurrent(actor))
+            live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).singleOrNull { it.intent.requestId == requestId })
         scenario.onActivity { activity ->
-            val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+            val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
             val displayed = requireNotNull(state.originalReadContext)
-            assertTrue("The real MainActivity retains the accepted global authority witness",
+            assertTrue("The real DashboardActivity retains the accepted global authority witness",
                 sameActorWitness(actor, displayed))
-            assertTrue("The displayed global authority remains current", live.app.container.repository.isCurrent(displayed))
-            assertEquals("The real MainActivity remains on the exact owned scope", live.scope,
-                live.app.container.repository.selectedScope.value)
+            assertTrue("The displayed global authority remains current", PhysicalFixturePaths.isCurrentActivityActor(activity, displayed))
+            assertEquals("The real DashboardActivity remains on the exact owned scope", live.scope,
+                PhysicalFixturePaths.existingActivityDestination(activity).repository.selectedScope.value)
             assertEquals("The selected uncertainty remains the exact original request", requestId,
                 state.unknownLaunchIntents.firstOrNull()?.intent?.requestId)
             assertTrue("No saved copy can be used to abandon a request", state.savedCopy == null)
         }
-        assertTrue("The same global actor remains current after inspecting UI state", live.app.container.repository.isCurrent(actor))
         originalOwner(live)
     }
 
     private fun dashboardStateHasNoRequest(
-        scenario: ActivityScenario<MainActivity>,
+        scenario: ActivityScenario<DashboardActivity>,
         live: Live,
         actor: ScopedReadContext,
         requestId: String,
     ): Boolean {
         var absent = false
         scenario.onActivity { activity ->
-            val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+            val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
             val displayed = state.originalReadContext
             absent = displayed != null && sameActorWitness(actor, displayed) &&
-                live.app.container.repository.isCurrent(actor) && live.app.container.repository.isCurrent(displayed) &&
+                PhysicalFixturePaths.isCurrentActivityActor(activity, actor) && PhysicalFixturePaths.isCurrentActivityActor(activity, displayed) &&
                 state.unknownLaunchIntents.none { it.intent.requestId == requestId }
         }
         return absent
@@ -915,15 +937,41 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             first.committedStore == second.committedStore &&
             first.committedSnapshot == second.committedSnapshot &&
             first.custodyProcessIdentity == second.custodyProcessIdentity
+    /** Capture the already admitted native screen actor before review/confirmation gestures. */
     private fun actor(live: Live): ScopedReadContext {
+        var captured: ScopedReadContext? = null
+        await("The existing owned native Activity must admit its exact action actor") {
+            originalOwner(live)
+            instrumentation.runOnMainSync {
+                val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .singleOrNull { it is DashboardActivity || it is NewActivity || it is LaunchRecipeActivity }
+                    as? androidx.appcompat.app.AppCompatActivity
+                if (activity != null) {
+                    val accepted = when (activity) {
+                        is DashboardActivity -> PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value.originalReadContext
+                        else -> PhysicalFixturePaths.existingAcceptedActor(activity, "contextKey")
+                    }
+                    if (accepted != null && PhysicalFixturePaths.isCurrentActivityActor(activity, accepted)) {
+                        val target = requireNotNull(PhysicalFixturePaths.existingActivityDestination(activity).target)
+                        PhysicalFixturePaths.assertActivityOwner(activity, live.owner, target, accepted)
+                        captured = accepted
+                    }
+                }
+            }
+            captured != null
+        }
+        return requireNotNull(captured)
+    }
+
+    private fun backendActor(live: Live): ScopedReadContext {
         var captured: ScopedReadContext? = null
         await("Normal native loading must release its transient admission fence for an original-owner read") {
             originalOwner(live)
             instrumentation.runOnMainSync {
                 // Keep the current native subject: publishing a null-subject snapshot while a
                 // pane-owned confirmation is open would replace its live write-admission key.
-                val candidate = live.app.container.repository.readContext(live.scope)
-                captured = candidate?.takeIf { live.app.container.repository.isCurrent(it) }
+                val candidate = PhysicalFixturePaths.repository(live.app).readContext(live.scope)
+                captured = candidate?.takeIf { PhysicalFixturePaths.repository(live.app).isCurrent(it) }
             }
             captured != null
         }
@@ -934,32 +982,89 @@ class PhysicalWorktreeRecipeAcceptanceTest {
         }
     }
     private fun snapshot(live: Live): SnapshotResponse {
-        val actor = actor(live)
-        val result = runBlocking { live.app.container.repository.snapshot(live.scope, actor) }
+        val actor = backendActor(live)
+        val result = runBlocking { PhysicalFixturePaths.repository(live.app).snapshot(live.scope, actor) }
         assertTrue("Read actual stock inventory under the captured actor", result is ApiResult.Success)
-        assertTrue(live.app.container.repository.isCurrent(actor))
+        assertTrue(PhysicalFixturePaths.repository(live.app).isCurrent(actor))
         return (result as ApiResult.Success).value
     }
     private fun trees(live: Live): List<Worktree> {
-        val actor = actor(live)
-        val result = runBlocking { live.app.container.repository.listWorktrees(live.workspace, live.scope, actor) }
+        val actor = backendActor(live)
+        val result = runBlocking { PhysicalFixturePaths.repository(live.app).listWorktrees(live.workspace, live.scope, actor) }
         assertTrue("Actual stock worktree listing must succeed", result is ApiResult.Success && result.value.ok)
-        assertTrue(live.app.container.repository.isCurrent(actor))
+        assertTrue(PhysicalFixturePaths.repository(live.app).isCurrent(actor))
         return (result as ApiResult.Success).value.worktrees.sortedBy { it.path }
     }
     private fun catalog(live: Live): LaunchersResponse {
-        val actor = actor(live)
-        val result = runBlocking { live.app.container.repository.launchers(live.scope, actor) }
+        val actor = backendActor(live)
+        val result = runBlocking { PhysicalFixturePaths.repository(live.app).launchers(live.scope, actor) }
         assertTrue("Read the actual stock launcher catalog", result is ApiResult.Success)
-        assertTrue(live.app.container.repository.isCurrent(actor))
+        assertTrue(PhysicalFixturePaths.repository(live.app).isCurrent(actor))
         return (result as ApiResult.Success).value
     }
     private fun paneIds(snapshot: SnapshotResponse) = (snapshot.agents + snapshot.shellPanes).map { it.paneId }.toSet()
-    private fun ids(live: Live) = live.app.container.launchIntentStore.all().map { it.intent.requestId }.toSet()
+    private fun dashboardScenario(live: Live): ActivityScenario<DashboardActivity> =
+        ActivityScenario.launch<DashboardActivity>(PhysicalFixturePaths.ownedIntent(
+            Intent(live.app, DashboardActivity::class.java), live.owner,
+            NavigationTarget(NavigationTargetKind.SERVER_HOME, live.scope),
+        )).also { scenario ->
+            await("Dashboard must retain a current actor for the explicit saved owner") {
+                var current = false
+                scenario.onActivity { activity ->
+                    val actor = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value.originalReadContext
+                    if (actor != null) {
+                        PhysicalFixturePaths.assertActivityOwner(activity, live.owner,
+                            NavigationTarget(NavigationTargetKind.SERVER_HOME, live.scope), actor)
+                        current = true
+                    }
+                }
+                current
+            }
+        }
+
+    private fun recipeScenario(live: Live, mode: String): ActivityScenario<LaunchRecipeActivity> =
+        ActivityScenario.launch<LaunchRecipeActivity>(PhysicalFixturePaths.ownedIntent(
+            LaunchRecipeActivity.intent(live.app, live.scope, mode), live.owner,
+            NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope),
+        )).also { scenario ->
+            await("Recipe Activity must retain a current actor for the explicit saved owner") {
+                var current = false
+                scenario.onActivity { activity ->
+                    val actor = PhysicalFixturePaths.existingAcceptedActor(activity, "contextKey")
+                    if (actor != null) {
+                        PhysicalFixturePaths.assertActivityOwner(activity, live.owner,
+                            NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope), actor)
+                        current = true
+                    }
+                }
+                current
+            }
+        }
+
+    private fun newScenario(live: Live): ActivityScenario<NewActivity> =
+        ActivityScenario.launch<NewActivity>(PhysicalFixturePaths.ownedIntent(
+            NewActivity.intent(live.app, live.scope), live.owner,
+            NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope),
+        )).also { scenario ->
+            await("New Activity must retain a current actor for the explicit saved owner") {
+                var current = false
+                scenario.onActivity { activity ->
+                    val actor = PhysicalFixturePaths.existingAcceptedActor(activity, "contextKey")
+                    if (actor != null) {
+                        PhysicalFixturePaths.assertActivityOwner(activity, live.owner,
+                            NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope), actor)
+                        current = true
+                    }
+                }
+                current
+            }
+        }
+
+    private fun ids(live: Live) = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).map { it.intent.requestId }.toSet()
     private fun record(live: Live, before: Set<String>, operation: String): StoredLaunchIntent {
         var found: StoredLaunchIntent? = null
         await("One UI confirmation must persist one successful $operation UUID") {
-            val added = live.app.container.launchIntentStore.all().filter { it.intent.requestId !in before }
+            val added = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).filter { it.intent.requestId !in before }
             assertTrue("One action cannot mint multiple request IDs", added.size <= 1)
             found = added.singleOrNull()?.takeIf { it.state == LaunchIntentState.succeeded && it.intent.operation == operation }
             found != null
@@ -970,7 +1075,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             assertEquals(live.connection.origin.value, it.intent.origin)
             assertEquals(live.scope.host, it.intent.host)
             assertEquals(live.scope.session, it.intent.session)
-            assertTrue("Receipt must belong to the original current paired identity", it.intent.pairedDeviceIdentity == actor(live).key.pairedDeviceIdentity)
+            assertTrue("Receipt must belong to the original current paired identity", it.intent.pairedDeviceIdentity == backendActor(live).key.pairedDeviceIdentity)
             assertFalse(it.intent.confirmedNoPrompts)
             assertEquals(LaunchIntentStore.sha256(it.intent.canonicalBody), it.intent.bodySha256)
             assertEquals(it.intent.requestId, Json.parseToJsonElement(it.intent.canonicalBody).jsonObject["requestId"]?.jsonPrimitive?.content)
@@ -1114,10 +1219,10 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             override fun getConstraints(): Matcher<View> = isAssignableFrom(View::class.java)
             override fun perform(uiController: UiController, view: View) {
                 originalOwner(live)
-                val current = requireNotNull(live.app.container.repository.readContext(live.scope))
+                val current = requireNotNull(PhysicalFixturePaths.actorRepository(live.app, expectedActor).readContext(live.scope))
                 assertTrue("Geometry must retain the exact original actor",
-                    live.app.container.repository.isCurrent(expectedActor) &&
-                        live.app.container.repository.isCurrent(current) && sameActorWitness(expectedActor, current))
+                    PhysicalFixturePaths.actorRepository(live.app, expectedActor).isCurrent(expectedActor) &&
+                        PhysicalFixturePaths.actorRepository(live.app, expectedActor).isCurrent(current) && sameActorWitness(expectedActor, current))
                 uiController.loopMainThreadUntilIdle()
                 var node: View? = view
                 repeat(6) { depth ->
@@ -1136,7 +1241,7 @@ class PhysicalWorktreeRecipeAcceptanceTest {
                 }
                 originalOwner(live)
                 assertTrue("Geometry observation cannot retire the original actor",
-                    live.app.container.repository.isCurrent(expectedActor))
+                    PhysicalFixturePaths.actorRepository(live.app, expectedActor).isCurrent(expectedActor))
             }
         })
         instrumentation.sendStatus(2, Bundle().apply {
@@ -1158,12 +1263,22 @@ class PhysicalWorktreeRecipeAcceptanceTest {
             override fun perform(uiController: UiController, view: View) {
                 val live = requireNotNull(activeLive)
                 originalOwner(live)
-                val captured = requireNotNull(live.app.container.repository.readContext(live.scope))
-                assertTrue("Native action must use a fresh original-owner actor", live.app.container.repository.isCurrent(captured))
-                assertSame(live.connection, captured.connection)
-                if (expectedActor != null) assertTrue("The exact original reviewed actor survives unchanged until confirmation",
-                    live.app.container.repository.isCurrent(expectedActor) && sameActorWitness(expectedActor, captured))
-                if (mutation) assertTrue("Only current live native admission may mutate", live.app.container.repository.writesAllowed(live.scope))
+                val resumed = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .singleOrNull { it is DashboardActivity || it is NewActivity || it is LaunchRecipeActivity }
+                    ?: error("The native action must remain on an existing owned Dashboard, New or Launch Recipe Activity")
+                val destination = PhysicalFixturePaths.existingActivityDestination(resumed as androidx.appcompat.app.AppCompatActivity)
+                val accepted = when (resumed) {
+                    is DashboardActivity -> PhysicalFixturePaths.existingViewModel(resumed, MainViewModel::class.java).state.value.originalReadContext
+                    is NewActivity -> PhysicalFixturePaths.existingAcceptedActor(resumed, "contextKey")
+                    is LaunchRecipeActivity -> PhysicalFixturePaths.existingAcceptedActor(resumed, "contextKey")
+                    else -> null
+                }
+                val captured = requireNotNull(accepted) { "The actual native Activity has not retained its accepted actor" }
+                PhysicalFixturePaths.assertActivityOwner(resumed as androidx.appcompat.app.AppCompatActivity, live.owner,
+                    requireNotNull(destination.target), captured)
+                if (expectedActor != null) assertTrue("The exact original reviewed UI actor remains current until confirmation",
+                    PhysicalFixturePaths.actorRepository(live.app, expectedActor).isCurrent(expectedActor) && sameActorWitness(expectedActor, captured))
+                if (mutation) assertTrue("Only current live native admission may mutate", destination.repository.writesAllowed(live.scope))
                 nativeClick.perform(uiController, view)
             }
         })

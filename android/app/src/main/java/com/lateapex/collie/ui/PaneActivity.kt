@@ -128,7 +128,7 @@ class PaneActivity : AppCompatActivity() {
                 analyzedNoEchoPrompt = null
                 semanticSurface = null
                 analyzedSemanticSurface = null
-                val next = Intent(this@PaneActivity, PaneActivity::class.java).apply {
+                val next = destination.putOn(Intent(this@PaneActivity, PaneActivity::class.java).apply {
                     putExtra(EXTRA_PANE_ID, pane.paneId)
                     putExtra(EXTRA_HOST, address.scope.host)
                     putExtra(EXTRA_SESSION, address.scope.session)
@@ -137,7 +137,7 @@ class PaneActivity : AppCompatActivity() {
                     putExtra(EXTRA_CWD, pane.cwd)
                     putExtra(EXTRA_TAB_LABEL, pane.tabLabel ?: pane.tabId)
                     putExtra(EXTRA_STATUS, pane.status.name.lowercase(Locale.ROOT))
-                }
+                }, NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = pane.paneId))
                 startActivity(next)
                 finish()
             }
@@ -274,7 +274,8 @@ class PaneActivity : AppCompatActivity() {
     private val displayPreferences by lazy { getSharedPreferences(DISPLAY_PREFERENCES, MODE_PRIVATE) }
     private val nativePreferences by lazy { NativePreferences(this) }
     private val panePins by lazy { NativePanePins(this) }
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
     private lateinit var composerMediaActions: ComposerMediaActions
     private lateinit var composerMediaText: ComposerMediaText
     private lateinit var speechRecorder: ComposerSpeechRecorder
@@ -302,6 +303,10 @@ class PaneActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) {
+            destination.showUnavailable(this)
+            return
+        }
         // A restored pending result is discarded: no credential/content context is restored with it.
         imagePickerOutstanding = savedInstanceState?.getBoolean(STATE_IMAGE_PICKER_OUTSTANDING) == true
         documentPickerOutstanding = savedInstanceState?.getBoolean(STATE_DOCUMENT_PICKER_OUTSTANDING) == true
@@ -314,33 +319,42 @@ class PaneActivity : AppCompatActivity() {
         window.applySafeContentInsets(binding.root)
         moveFindIntoHeaderSlot()
 
-        val paneId = intent.getStringExtra(EXTRA_PANE_ID)?.takeIf(String::isNotBlank) ?: run {
+        val addressed = destination.target
+        val paneId = (addressed?.subjectId ?: intent.getStringExtra(EXTRA_PANE_ID))?.takeIf(String::isNotBlank) ?: run {
             finish()
             return
         }
-        address = PaneAddress(
-            Scope(
-                host = intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank),
-                session = intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank),
-            ),
-            paneId,
+        val legacyScope = Scope(
+            host = intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank),
+            session = intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank),
         )
+        if (addressed != null && (addressed.kind !in setOf(NavigationTargetKind.PANE, NavigationTargetKind.PUSH_TAP) ||
+                addressed.subjectId != paneId ||
+                (intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank)?.let { it != addressed.scope.host } == true) ||
+                (intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank)?.let { it != addressed.scope.session } == true))) {
+            destination.showUnavailable(this)
+            return
+        }
+        address = PaneAddress(addressed?.scope ?: legacyScope, paneId)
         binding.filesButton.isEnabled = false
         binding.filesButton.setOnClickListener {
             val original = currentState.paneReadContext ?: return@setOnClickListener
             if (currentState.savedCopy != null || !filesDiscoveryAllowed(original)) return@setOnClickListener
-            startActivity(FilesActivity.intent(this, com.lateapex.collie.network.FilesTarget.Pane(paneId), address.scope))
+            startActivity(destination.putOn(
+                FilesActivity.intent(this, com.lateapex.collie.network.FilesTarget.Pane(paneId), address.scope),
+                NavigationTarget(NavigationTargetKind.FILES, address.scope, subjectId = paneId),
+            ))
         }
         panePresenceTracker = PanePresenceTracker(
             fresh = intent.getBooleanExtra(EXTRA_FRESH_PANE, false),
             seen = savedInstanceState?.getBoolean(STATE_FRESH_PANE_SEEN) == true,
         )
-        val origin = (application as? CollieApplication)?.container?.repository?.connection?.value?.origin?.value.orEmpty()
+        val origin = repository.connection.value?.origin?.value.orEmpty()
         paneDraftKey = listOf(origin, address.scope.host.orEmpty(), address.scope.session.orEmpty(), paneId)
             .joinToString("|")
         viewModel = ViewModelProvider(
             this,
-            PaneViewModel.Factory(application, address, intent.getStringExtra(EXTRA_AGENT)),
+            PaneViewModel.Factory(application, address, intent.getStringExtra(EXTRA_AGENT), repository),
         )[PaneViewModel::class.java]
         paneContentContext = repository.readContext(address.scope, paneId)
         localDraftCustody = repository.localDraftCustody(address)
@@ -510,8 +524,9 @@ class PaneActivity : AppCompatActivity() {
             nativePreferences.paneDraft(it.key, it.owner, it.scope, it.localIdentity)
         }.orEmpty())
         binding.replyInput.setSelection(binding.replyInput.text?.length ?: 0)
-        if (savedInstanceState?.getString(STATE_ATTACHMENT_ORIGIN) == origin &&
-            savedInstanceState.getString(STATE_ATTACHMENT_CUSTODY) == attachmentCustody()) {
+        val attachmentWitness = attachmentCustody()
+        if (attachmentWitness != null && savedInstanceState?.getString(STATE_ATTACHMENT_ORIGIN) == origin &&
+            savedInstanceState.getString(STATE_ATTACHMENT_CUSTODY) == attachmentWitness) {
             pendingAttachment = savedInstanceState.getString(STATE_ATTACHMENT_PATH)
             pendingAttachmentLabel = savedInstanceState.getString(STATE_ATTACHMENT_LABEL)
             pendingAttachmentMime = savedInstanceState.getString(STATE_ATTACHMENT_MIME)
@@ -586,12 +601,13 @@ class PaneActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        if (!::viewModel.isInitialized) { super.onSaveInstanceState(outState); return }
         outState.putString(STATE_ATTACHMENT_PATH, pendingAttachment)
         outState.putString(STATE_ATTACHMENT_LABEL, pendingAttachmentLabel)
         outState.putString(STATE_ATTACHMENT_MIME, pendingAttachmentMime)
         pendingAttachmentBytes?.let { outState.putLong(STATE_ATTACHMENT_BYTES, it) }
         outState.putBoolean(STATE_DOCUMENT_PICKER_OUTSTANDING, documentPickerOutstanding)
-        outState.putString(STATE_ATTACHMENT_ORIGIN, paneDraftKey.substringBefore('|'))
+        outState.putString(STATE_ATTACHMENT_ORIGIN, localDraftCustody?.connection?.origin?.value)
         outState.putString(STATE_ATTACHMENT_CUSTODY, attachmentCustody())
         outState.putBoolean(STATE_IMAGE_PICKER_OUTSTANDING, imagePickerOutstanding)
         outState.putBoolean(STATE_MICROPHONE_PERMISSION_OUTSTANDING, microphonePermissionOutstanding)
@@ -603,11 +619,13 @@ class PaneActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (!::viewModel.isInitialized) return
         applyTerminalPreferences()
         viewModel.startPolling()
     }
 
     override fun onStop() {
+        if (!::viewModel.isInitialized) { super.onStop(); return }
         cancelActiveKeyRepeat?.invoke()
         cancelActiveKeyRepeat = null
         resetDestructiveConfirm(render = false)
@@ -633,7 +651,7 @@ class PaneActivity : AppCompatActivity() {
         authorityRegistration = null
         draftClearRegistration?.close(); draftClearRegistration = null
         passwordDraftRegistration?.close(); passwordDraftRegistration = null
-        binding.root.viewTreeObserver.removeOnPreDrawListener(keysViewportListener)
+        if (::binding.isInitialized) binding.root.viewTreeObserver.removeOnPreDrawListener(keysViewportListener)
         terminalRenderJob?.cancel()
         confirmHandler.removeCallbacksAndMessages(null)
         if (::speechRecorder.isInitialized) speechRecorder.cancel()
@@ -678,7 +696,8 @@ class PaneActivity : AppCompatActivity() {
         isClaudePane = agentName.equals("claude", ignoreCase = true)
         binding.paneAgentIcon.setImageResource(agentIcon(agentName))
         binding.paneAgentIcon.contentDescription = getString(R.string.pane_agent_icon_description, agentName)
-        binding.paneTitle.text = title
+        binding.paneTitle.text = ownerQualifiedTitle(title)
+        binding.paneTitle.contentDescription = ownerQualifiedTitle(title)
         binding.paneCwd.text = cwd
         applyHomeToHeader(cwd)
         binding.tabStrip.contentDescription = getString(R.string.pane_tab_strip_description, tabLabel, status)
@@ -732,7 +751,8 @@ class PaneActivity : AppCompatActivity() {
         isClaudePane = agentName.equals("claude", ignoreCase = true)
         binding.paneAgentIcon.setImageResource(agentIcon(agentName))
         binding.paneAgentIcon.contentDescription = getString(R.string.pane_agent_icon_description, agentName)
-        binding.paneTitle.text = presentation.name
+        binding.paneTitle.text = ownerQualifiedTitle(presentation.name)
+        binding.paneTitle.contentDescription = ownerQualifiedTitle(presentation.name)
         binding.paneDiscriminator.text = presentation.discriminator.orEmpty()
         binding.paneDiscriminator.isVisible = presentation.discriminator != null
         binding.paneCwd.text = presentation.cwd.orEmpty()
@@ -768,7 +788,9 @@ class PaneActivity : AppCompatActivity() {
     }
 
     private fun bindActions() = with(binding) {
-        paneContextChip.setOnClickListener { startActivity(CacheWatchActivity.intent(this@PaneActivity, address)) }
+        paneContextChip.setOnClickListener { startActivity(destination.putOn(
+            CacheWatchActivity.intent(this@PaneActivity, address),
+            NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId))) }
         backButton.setOnClickListener {
             if (drawer != ComposerDrawer.NONE) showDrawer(ComposerDrawer.NONE) else finish()
         }
@@ -840,10 +862,22 @@ class PaneActivity : AppCompatActivity() {
         }
     }
 
-    private fun attachmentCustody(): String = listOf(
-        repository.readContext(address.scope, address.paneId)?.key?.pairedDeviceIdentity.orEmpty(),
-        address.scope.host.orEmpty(), address.scope.session.orEmpty(), address.paneId,
-    ).joinToString("|")
+    /** Saved metadata belongs to the original local form, never to a freshly sampled actor. */
+    private fun attachmentCustody(): String? {
+        val original = localDraftCustody ?: return null
+        if (!repository.isLocalDraftCurrent(original)) return null
+        val route = original.scope?.savedServerRoute ?: return null
+        val owner = original.owner ?: return null
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        listOf("pane-attachment-custody-v2", route.serverId.value, route.credentialIncarnation,
+            owner.storageIdentity, original.connection?.origin?.value, original.address.scope.host,
+            original.address.scope.session, original.address.scope.viewAll.toString(), original.address.paneId).forEach { value ->
+            val bytes = value?.encodeToByteArray()
+            sha.update(java.nio.ByteBuffer.allocate(4).putInt(bytes?.size ?: -1).array())
+            if (bytes != null) sha.update(bytes)
+        }
+        return "v2:" + sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
 
     private suspend fun <T> currentActorResult(action: suspend () -> T): T? {
         val context = repository.readContext(address.scope, address.paneId) ?: return null
@@ -905,7 +939,7 @@ class PaneActivity : AppCompatActivity() {
     private fun refreshSpeechAvailability() {
         lifecycleScope.launch {
             val context = repository.readContext(address.scope, address.paneId) ?: return@launch
-            val availability = composerMediaActions.speechAvailability()
+            val availability = composerMediaActions.speechAvailability { repository.config(address.scope, context) }
             if (!repository.isCurrent(context)) return@launch
             speechAvailability = availability
             if (speechAvailability is SpeechAvailability.Unavailable) {
@@ -1056,7 +1090,7 @@ class PaneActivity : AppCompatActivity() {
         val context = microphonePermissionContext
         microphonePermissionContext = null
         if (context != null && repository.isCurrent(context)) {
-            if (granted) startSpeechRecording() else showComposerMediaMessage(getString(R.string.pane_microphone_denied))
+            if (granted) startSpeechRecording(context) else showComposerMediaMessage(getString(R.string.pane_microphone_denied))
         }
     }
 
@@ -1101,12 +1135,15 @@ class PaneActivity : AppCompatActivity() {
         }
     }
 
-    private fun startSpeechRecording() {
+    private fun startSpeechRecording() = startSpeechRecording(null)
+
+    private fun startSpeechRecording(expectedContext: com.lateapex.collie.data.ScopedReadContext?) {
         if (speechAvailability !is SpeechAvailability.Available || composerMediaBusy || speechRecorder.isRecording ||
             currentState.sending || directTyping || semanticSurface?.ownsKeyboard == true || noEchoPrompt != null ||
             terminalWriteBlock() != null
         ) return
-        val context = repository.readContext(address.scope, address.paneId) ?: return
+        val context = expectedContext ?: repository.readContext(address.scope, address.paneId) ?: return
+        if (!repository.isCurrent(context)) return
         recordingContext = context
         speechRecorder.start().fold(
             onSuccess = {
@@ -1882,7 +1919,8 @@ class PaneActivity : AppCompatActivity() {
             repository.localDraftCustody(address, copied)?.let { local -> localDraftCustody = local; paneDraftKey = local.key }
         }
         if (state.mux?.name == "durable") {
-            startActivity(DurableChatActivity.intent(this@PaneActivity, address, binding.paneTitle.text.toString()))
+            startActivity(destination.putOn(DurableChatActivity.intent(this@PaneActivity, address, binding.paneTitle.text.toString()),
+                NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)))
             finish()
             return@with
         }
@@ -3413,11 +3451,13 @@ class PaneActivity : AppCompatActivity() {
                     { repository.renamePane(target, label) },
                 ) {
                     if (target == address) {
-                        binding.paneTitle.text = label.ifEmpty {
+                        val title = label.ifEmpty {
                             displayAgentTitle(pane.agent, pane.sessionName)
                                 ?: pane.tabLabel?.takeIf(String::isNotBlank)
                                 ?: pane.workspaceLabel.ifBlank { pane.paneId }
                         }
+                        binding.paneTitle.text = ownerQualifiedTitle(title)
+                        binding.paneTitle.contentDescription = ownerQualifiedTitle(title)
                     }
                     renderedTabStrip = null
                     viewModel.refresh()
@@ -3849,7 +3889,7 @@ class PaneActivity : AppCompatActivity() {
         if (!showDrawer(ComposerDrawer.NONE)) return
         val fallback = listOf(pane.workspaceLabel, pane.tabLabel).filterNotNull().filter(String::isNotBlank).joinToString(" › ")
         val title = displayAgentTitle(pane.agent, pane.paneLabel ?: pane.sessionName ?: pane.soleTabName) ?: fallback.ifBlank { pane.paneId }
-        startActivity(Intent(this, PaneActivity::class.java).apply {
+        startActivity(destination.putOn(Intent(this, PaneActivity::class.java).apply {
             putExtra(EXTRA_PANE_ID, pane.paneId)
             putExtra(EXTRA_HOST, pane.host)
             putExtra(EXTRA_SESSION, pane.session)
@@ -3859,12 +3899,12 @@ class PaneActivity : AppCompatActivity() {
             putExtra(EXTRA_CWD, pane.cwd)
             putExtra(EXTRA_TAB_LABEL, pane.tabLabel)
             putExtra(EXTRA_STATUS, pane.status.name.lowercase(Locale.ROOT))
-        })
+        }, NavigationTarget(NavigationTargetKind.PANE, Scope(pane.host, pane.session), subjectId = pane.paneId)))
         finish()
     }
 
     private fun openCreatedPane(pane: CreatedPane) {
-        startActivity(Intent(this, PaneActivity::class.java).apply {
+        startActivity(destination.putOn(Intent(this, PaneActivity::class.java).apply {
             putExtra(EXTRA_PANE_ID, pane.paneId)
             putExtra(EXTRA_HOST, address.scope.host)
             putExtra(EXTRA_SESSION, address.scope.session)
@@ -3875,7 +3915,7 @@ class PaneActivity : AppCompatActivity() {
             putExtra(EXTRA_TAB_LABEL, pane.tabId)
             putExtra(EXTRA_STATUS, STATUS_UNKNOWN)
             putExtra(EXTRA_FRESH_PANE, true)
-        })
+        }, NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = pane.paneId)))
         finish()
     }
 
@@ -3992,29 +4032,34 @@ class PaneActivity : AppCompatActivity() {
                 closingRow(getString(R.string.pane_action_history), action = ::openHistory)
             }
             closingRow(getString(R.string.pane_action_processes)) {
-                startActivity(PaneProcessesActivity.intent(this, address))
+                startActivity(destination.putOn(PaneProcessesActivity.intent(this, address),
+                    NavigationTarget(NavigationTargetKind.PANE_PROCESSES, address.scope, subjectId = address.paneId)))
             }
             closingRow(getString(R.string.pane_action_cache)) {
-                startActivity(CacheWatchActivity.intent(this@PaneActivity, address))
+                startActivity(destination.putOn(CacheWatchActivity.intent(this@PaneActivity, address),
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)))
             }
             if (currentState.mux?.supportsNew("agentAutomation") == true) {
-                closingRow(getString(R.string.agent_control_title)) { startActivity(AgentControlActivity.intent(this, address)) }
+                closingRow(getString(R.string.agent_control_title)) { startActivity(destination.putOn(AgentControlActivity.intent(this, address),
+                    NavigationTarget(NavigationTargetKind.AGENT, address.scope, subjectId = address.paneId))) }
             }
             if (currentState.mux?.supportsNew("agentWaits") == true) {
-                closingRow(getString(R.string.agent_waits_title)) { startActivity(WaitsActivity.intent(this, address)) }
+                closingRow(getString(R.string.agent_waits_title)) { startActivity(destination.putOn(WaitsActivity.intent(this, address),
+                    NavigationTarget(NavigationTargetKind.WAIT, address.scope, subjectId = address.paneId))) }
             }
             closingRow(getString(R.string.pane_action_agent_identity)) {
-                startActivity(AgentIdentityActivity.intent(this, address))
+                startActivity(destination.putOn(AgentIdentityActivity.intent(this, address),
+                    NavigationTarget(NavigationTargetKind.AGENT, address.scope, subjectId = address.paneId)))
             }
 
 
             closingRow(getString(R.string.pane_action_changes)) {
-                startActivity(ChangesActivity.intentForPane(
+                startActivity(destination.putOn(ChangesActivity.intentForPane(
                     this,
                     address.paneId,
                     address.scope,
                     binding.paneTitle.text?.toString(),
-                ))
+                ), NavigationTarget(NavigationTargetKind.CHANGES, address.scope, subjectId = address.paneId)))
             }
             run {
                 val zenLabel = if (zenMode) {
@@ -4032,11 +4077,11 @@ class PaneActivity : AppCompatActivity() {
                         return@closingRow
                     }
                     layoutLaunchContext = captured
-                    layoutLauncher.launch(Intent(this, LayoutActivity::class.java).apply {
+                    layoutLauncher.launch(destination.putOn(Intent(this, LayoutActivity::class.java).apply {
                         putExtra(LayoutActivity.EXTRA_PANE_ID, address.paneId)
                         putExtra(LayoutActivity.EXTRA_HOST, address.scope.host)
                         putExtra(LayoutActivity.EXTRA_SESSION, address.scope.session)
-                    })
+                    }, NavigationTarget(NavigationTargetKind.LAYOUT, address.scope, subjectId = address.paneId)))
                 })
             }
             if (currentState.mux?.supportsNew("portableLayouts") == true) {
@@ -4046,11 +4091,11 @@ class PaneActivity : AppCompatActivity() {
                         Toast.makeText(this, getString(R.string.portable_layout_stale), Toast.LENGTH_LONG).show()
                         return@closingRow
                     }
-                    startActivity(Intent(this, LayoutRecipesActivity::class.java).apply {
+                    startActivity(destination.putOn(Intent(this, LayoutRecipesActivity::class.java).apply {
                         putExtra(LayoutRecipesActivity.EXTRA_PANE_ID, address.paneId)
                         putExtra(LayoutRecipesActivity.EXTRA_HOST, address.scope.host)
                         putExtra(LayoutRecipesActivity.EXTRA_SESSION, address.scope.session)
-                    })
+                    }, NavigationTarget(NavigationTargetKind.LAYOUT, address.scope, subjectId = address.paneId)))
                 })
             }
             dialog.setSheetContent(content)
@@ -4196,7 +4241,7 @@ class PaneActivity : AppCompatActivity() {
         val body = bodyOverride ?: decided.body
         showingTranscriptBody = body == PaneBody.TRANSCRIPT
         renderBodyModeRow(decided, body)
-        chatPromptContext.showPrompt(state.lastPrompt.takeIf { showingTranscriptBody && state.transcriptAvailable == true && state.savedCopy == null && state.transcriptReadContext?.let((application as CollieApplication).container.repository::isCurrent) == true })
+        chatPromptContext.showPrompt(state.lastPrompt.takeIf { showingTranscriptBody && state.transcriptAvailable == true && state.savedCopy == null && state.transcriptReadContext?.let(repository::isCurrent) == true })
         transcriptBody.isVisible = showingTranscriptBody
         terminalScroll.isVisible = body == PaneBody.MIRROR
         terminalStatusline.isVisible = body == PaneBody.MIRROR &&
@@ -4225,7 +4270,7 @@ class PaneActivity : AppCompatActivity() {
                     semanticSurface == null && noEchoPrompt == null,
                 sendNowPending = state.transcriptSendPending,
                 sendNowAttempted = queueAction?.let { action -> state.transcriptSendAttempt?.sameQueue(action) } == true,
-                imageLoader = container.imageLoader,
+                imageLoader = destination.imageLoader,
                 readContext = state.transcriptReadContext,
                 filesAdmissionReady = state.transcriptReadContext?.let(::filesDiscoveryAllowed) == true,
                 filesAdmissionGeneration = filesAdmissionGeneration,
@@ -4416,14 +4461,14 @@ class PaneActivity : AppCompatActivity() {
                 updatePrintedPathLinks(renderedTerminalText)
                 return@launch
             }
-            startActivity(FilesActivity.intent(
+            startActivity(destination.putOn(FilesActivity.intent(
                 this@PaneActivity,
                 com.lateapex.collie.network.FilesTarget.Pane(address.paneId),
                 address.scope,
                 path = reference.path.value,
                 line = reference.line,
                 openReference = true,
-            ))
+            ), NavigationTarget(NavigationTargetKind.FILES, address.scope, subjectId = address.paneId)))
         }
     }
 
@@ -4493,10 +4538,11 @@ class PaneActivity : AppCompatActivity() {
             if ((listing.value as? com.lateapex.collie.network.FilesAnswer.Listing)?.root != expectedRoot || admissionGeneration != filesAdmissionGeneration || !filesDiscoveryAllowed(context)) return@launch
             val confirmed = repository.filesExist(target, address.scope, listOf(reference.path), context)
             if ((confirmed as? com.lateapex.collie.network.ApiResult.Success)?.value?.exists?.contains(reference.path.value) != true || admissionGeneration != filesAdmissionGeneration || !filesDiscoveryAllowed(context)) return@launch
-            startActivity(FilesActivity.intent(
+            startActivity(destination.putOn(FilesActivity.intent(
                 this@PaneActivity, target, address.scope,
                 path = reference.path.value, line = reference.line, openReference = true,
-            ))
+            ), NavigationTarget(NavigationTargetKind.FILES, address.scope,
+                subjectId = address.paneId, resourceId = reference.path.value)))
         }
     }
 
@@ -4662,12 +4708,12 @@ class PaneActivity : AppCompatActivity() {
     }
 
     private fun openHistory() {
-        val historyIntent = HistoryActivity.intent(
+        val historyIntent = destination.putOn(HistoryActivity.intent(
             this,
             address,
             binding.paneTitle.text?.toString(),
             intent.nonBlankExtra(EXTRA_AGENT),
-        )
+        ), NavigationTarget(NavigationTargetKind.HISTORY, address.scope, subjectId = address.paneId))
         startActivity(historyIntent)
     }
 
@@ -4740,7 +4786,9 @@ class PaneActivity : AppCompatActivity() {
                     getString(R.string.pane_action_rename),
                     { repository.renamePane(address, label) },
                 ) {
-                    binding.paneTitle.text = label.ifEmpty { clearedTitle }
+                    val title = label.ifEmpty { clearedTitle }
+                    binding.paneTitle.text = ownerQualifiedTitle(title)
+                    binding.paneTitle.contentDescription = ownerQualifiedTitle(title)
                     showTransientMessage(
                         getString(if (label.isEmpty()) R.string.pane_rename_cleared else R.string.pane_rename_done),
                     )
@@ -4890,6 +4938,9 @@ class PaneActivity : AppCompatActivity() {
     private fun isLightTheme(): Boolean =
         resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES
 
+    private fun ownerQualifiedTitle(title: String): String =
+        listOfNotNull(destination.ownerDisplayName, title.takeIf(String::isNotBlank)).joinToString(" · ")
+
     private fun showTransientMessage(message: String) {
         binding.errorText.text = message
         binding.errorText.setTextColor(getColor(R.color.collie_muted))
@@ -4905,9 +4956,9 @@ class PaneActivity : AppCompatActivity() {
         closedPaneRedirected = true
         Toast.makeText(this, R.string.pane_closed, Toast.LENGTH_SHORT).show()
         repository.selectScope(address.scope)
-        startActivity(Intent(this, MainActivity::class.java).apply {
+        startActivity(destination.putOn(Intent(this, DashboardActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        })
+        }, NavigationTarget(NavigationTargetKind.SERVER_HOME, address.scope)))
         finish()
         return true
     }

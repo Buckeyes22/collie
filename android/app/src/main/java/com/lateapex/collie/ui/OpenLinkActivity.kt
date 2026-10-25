@@ -17,19 +17,23 @@ class OpenLinkActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         if (action == Intent.ACTION_VIEW && raw != null && raw.length <= 8192 &&
             runCatching { java.net.URI(raw).let { it.scheme == "com.lateapex.collie" && it.rawAuthority == null && it.rawPath == "/oauth2redirect" && it.rawFragment == null } }.getOrDefault(false)) {
-            val actor = (application as com.lateapex.collie.CollieApplication).container.repository.readContext()
-            val id = ProxyCallbackHandoff.put(raw, actor)
+            val session = ProxyAuthorizationSessions.claim(raw)
+            if (session == null) { finish(); return }
+            val id = ProxyCallbackHandoff.put(raw, session.actor, session)
             // Remove private external data immediately; never forward a callback URI as an extra.
             intent.data = null
-            startActivity(Intent(this, ProxySignInActivity::class.java).putExtra(ProxySignInActivity.EXTRA_CALLBACK_ID, id))
+            val callbackIntent = Intent(this, ProxySignInActivity::class.java).putExtra(ProxySignInActivity.EXTRA_CALLBACK_ID, id)
+            session.envelope?.putOn(callbackIntent)
+            startActivity(callbackIntent)
         } else if (raw?.startsWith("com.lateapex.collie:", ignoreCase = true) != true) {
-            val app = application as com.lateapex.collie.CollieApplication
-            val owner = LinkImportOwner.capture(app)
             val text = when (action) { Intent.ACTION_VIEW -> raw; Intent.ACTION_SEND -> shared; else -> null }
-            val candidate = if (owner != null && text != null) LinkImportCoordinator.parse(text, owner.connection) else null
-            if (candidate != null && owner != null && owner.current(app)) {
-                val id = LinkImportHandoff.putPreview(LinkImportHandoff.Prepared(candidate, owner))
-                startActivity(LinkImportActivity.intent(this).putExtra(LinkImportHandoff.EXTRA_ID, id))
+            val candidate = text?.let(LinkImportCoordinator::parseExternal)
+            if (candidate != null) {
+                // The external dispatcher stages only validated public structure. It does not
+                // sample the current server; the review Activity resolves an exact saved owner.
+                val id = LinkImportHandoff.putPreview(LinkImportHandoff.Prepared(candidate, null))
+                try { startActivity(LinkImportActivity.intent(this).putExtra(LinkImportHandoff.EXTRA_ID, id)) }
+                catch (_: RuntimeException) { LinkImportHandoff.remove(id) }
             }
         }
         finish()

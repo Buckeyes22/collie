@@ -21,7 +21,8 @@ import kotlinx.coroutines.launch
 
 /** Read-only, non-retained process diagnostics for one scoped pane. */
 class PaneProcessesActivity : AppCompatActivity() {
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
     private lateinit var address: PaneAddress
     private lateinit var content: LinearLayout
     private var authorityRegistration: AutoCloseable? = null
@@ -30,19 +31,21 @@ class PaneProcessesActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind != NavigationTargetKind.PANE_PROCESSES) { destination.showUnavailable(this); return }
         window.prepareEdgeToEdgeContent()
-        val paneId = intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty) ?: run {
+        val paneId = (if (addressed != null) addressed.subjectId else intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty)) ?: run {
             finish()
             return
         }
-        address = PaneAddress(
-            Scope(
+        val scope = addressed?.scope ?: Scope(
                 host = intent.getStringExtra(PaneActivity.EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
                 session = intent.getStringExtra(PaneActivity.EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty),
-            ),
-            paneId,
-        )
-        repository.selectSubject(address.scope, address.paneId)
+            )
+        address = PaneAddress(scope, paneId)
+        custodyActor = repository.readContext(scope, paneId)
+        if (custodyActor == null || !repository.isCurrent(custodyActor!!)) { destination.showUnavailable(this); return }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(20), dp(20), dp(20))
@@ -66,14 +69,13 @@ class PaneProcessesActivity : AppCompatActivity() {
     }
 
     private fun load() {
-        val captured = repository.readContext(address.scope, address.paneId) ?: return
-        custodyActor = captured
+        val captured = custodyActor?.takeIf(repository::isCurrent) ?: return
         renderMessage(getString(R.string.pane_processes_loading))
         lifecycleScope.launch {
             val processes = repository.paneProcesses(address, captured)
             if (isFinishing || retired || custodyActor !== captured || !repository.isCurrent(captured)) return@launch
-            content.removeAllViews()
-            addText(getString(R.string.pane_processes_title), 20f, bold = true)
+            wipePluginViews(content)
+            addText(destination.ownerDisplayName?.let { "${getString(R.string.pane_processes_title)} · $it" } ?: getString(R.string.pane_processes_title), 20f, bold = true)
             when (processes) {
                 is ApiResult.Success -> {
                     processes.value.foregroundCwd?.takeIf(String::isNotBlank)?.let {
@@ -118,7 +120,7 @@ class PaneProcessesActivity : AppCompatActivity() {
     }
 
     private fun renderMessage(message: String) {
-        content.removeAllViews()
+        wipePluginViews(content)
         addText(getString(R.string.pane_processes_title), 20f, bold = true)
         addText(message, 16f)
     }

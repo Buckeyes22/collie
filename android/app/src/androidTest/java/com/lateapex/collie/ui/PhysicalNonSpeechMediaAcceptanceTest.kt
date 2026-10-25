@@ -48,10 +48,12 @@ import org.junit.runner.RunWith
 /** Real SAF chooser and native upload only. Never presses Send, starts STT, or supplies a fake URI. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalNonSpeechMediaAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val args get() = InstrumentationRegistry.getArguments()
     private data class Live(val app: CollieApplication, val paired: Connection, val address: PaneAddress,
-        val actor: ScopedReadContext, val automation: UiAutomation)
+        val actor: ScopedReadContext, val automation: UiAutomation, val owner: PhysicalFixturePaths.Owner)
     private data class TraceWindow(val at: Long, val priorSealed: Set<String>)
 
     private fun required(name: String): String = requireNotNull(args.getString(name)?.takeIf(String::isNotBlank)) { "Explicit $name is required with liveOrigin" }
@@ -62,7 +64,8 @@ class PhysicalNonSpeechMediaAcceptanceTest {
         assertFalse("Explicit liveOrigin must not be blank", origin.isNullOrBlank())
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Only the isolated completion namespace is permitted", app.packageName.endsWith(".completiontest"))
-        val paired = requireNotNull(app.container.connectionStore.connection.value)
+        val owner = PhysicalFixturePaths.captureOwner(app, requireNotNull(origin))
+        val paired = requireNotNull(PhysicalFixturePaths.connectionStore(app).connection.value)
         assertTrue("Explicit origin requires its existing paired owner", paired.isPaired)
         assertEquals("Existing exact HTTPS origin and mount must match", OriginValidator().requireValid(requireNotNull(origin)), paired.origin)
         assertEquals("Only the controlled disposable stock shell is permitted", "w1:p1", required("livePaneId"))
@@ -70,7 +73,7 @@ class PhysicalNonSpeechMediaAcceptanceTest {
         assertNull("This selector belongs to the stock lead's local pane", args.getString("liveSession"))
         val root = required("liveRepoPath")
         assertTrue("Only the disposable acceptance Git root is permitted", root.matches(PhysicalFixturePaths.datedRootPattern))
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         val priorDiagnostics = app.container.nativePreferences.diagnosticsEnabled
@@ -85,7 +88,7 @@ class PhysicalNonSpeechMediaAcceptanceTest {
             val address = PaneAddress(Scope(), "w1:p1")
             instrumentation.runOnMainSync { repository.selectSubject(address.scope, address.paneId) }
             val actor = requireNotNull(repository.readContext(address.scope, address.paneId))
-            val live = Live(app, paired, address, actor, automation)
+            val live = Live(app, paired, address, actor, automation, owner)
             current(live)
             val response = runBlocking { repository.snapshot(address.scope, actor) }
             current(live)
@@ -108,7 +111,7 @@ class PhysicalNonSpeechMediaAcceptanceTest {
                 finally {
                     info.flags = flags
                     automation.serviceInfo = info
-                    assertTrue("Media acceptance must preserve the original pairing", app.container.connectionStore.connection.value === paired)
+                    assertTrue("Media acceptance must preserve the original pairing", PhysicalFixturePaths.connectionStore(app).connection.value === paired)
                     assertEquals("Media acceptance must restore the original diagnostic preference", priorDiagnostics, app.container.nativePreferences.diagnosticsEnabled)
                 }
             }
@@ -187,8 +190,8 @@ class PhysicalNonSpeechMediaAcceptanceTest {
             assertTrue("The parent handshake run must be a bounded non-path token", run.matches(Regex("[A-Za-z0-9_-]{4,32}")))
             val phaseFile = java.io.File(live.app.cacheDir, "cc13-upload-switch-$run.marker")
             assertFalse("Never reuse an existing parent timing marker", phaseFile.exists())
-            val repository = live.app.container.repository
-            val store = live.app.container.connectionStore
+            val repository = PhysicalFixturePaths.repository(live.app)
+            val store = PhysicalFixturePaths.connectionStore(live.app)
             val committed = requireNotNull(store.captureCommitted())
             assertTrue("The actual original committed pairing incarnation is required", committed.connection === live.paired && committed.incarnationId != null)
             fun paired() {
@@ -210,35 +213,46 @@ class PhysicalNonSpeechMediaAcceptanceTest {
             // Read-only HTTP baselines do not reselect panes or revive the original navigation actor.
             fun terminal(address: PaneAddress): Pair<String, Long> {
                 paired()
-                val result = runBlocking { live.app.container.api.pane(live.paired, address, lines = 600, etag = null, markSeen = false) }
+                val repository = PhysicalFixturePaths.repository(live.app)
+                val actor = requireNotNull(repository.readContext(address.scope, address.paneId))
+                val result = runBlocking {
+                    repository.readPane(address, lines = 600, conditional = false, markSeen = false, expectedContext = actor)
+                }
                 paired()
                 assertTrue("Only actual authenticated owned-pane terminal reads are accepted", result is ApiResult.Success)
-                val pane = (result as ApiResult.Success).value
+                val pane = (result as ApiResult.Success).value.pane
                 assertEquals("Readback must retain its exact requested pane", address.paneId, pane.paneId)
                 return pane.text to pane.revision
             }
-            fun uploadCalls(): List<okhttp3.Call> =
-                (live.app.container.httpClient.dispatcher.runningCalls() + live.app.container.httpClient.dispatcher.queuedCalls())
+            lateinit var originalUiClient: okhttp3.OkHttpClient
+            fun uploadCalls(client: okhttp3.OkHttpClient): List<okhttp3.Call> =
+                (client.dispatcher.runningCalls() + client.dispatcher.queuedCalls())
                     .distinct().filter { it.request().method == "POST" && it.request().url.pathSegments.lastOrNull() == "upload" }
+            var originalUiRepository: com.lateapex.collie.data.CollieRepository? = null
+            var originalUiActor: ScopedReadContext? = null
             fun originalUploadPending(activity: PaneActivity): Boolean {
                 paired()
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val actor = state.paneReadContext
-                val calls = uploadCalls()
+                val calls = uploadCalls(originalUiClient)
                 val call = calls.singleOrNull()
                 val status = activity.findViewById<TextView>(R.id.composer_media_status)
                 // Import progress is posted to the UI thread and can replace the Uploading label.
                 // The real running request and its original owner establish pending custody.
-                return repository.isCurrent(live.actor) && actor != null && repository.isCurrent(actor) &&
-                    actor.key == live.actor.key && actor.navigationGeneration == live.actor.navigationGeneration &&
+                return repository.isCurrent(live.actor) && actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
+                    actor.key == requireNotNull(originalUiActor).key && actor.navigationGeneration == requireNotNull(originalUiActor).navigationGeneration &&
                     actor.connection === live.paired && actor.committedSnapshot == committed &&
                     state.pane?.paneId == live.address.paneId && !state.sending &&
                     ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).singleOrNull() === activity &&
                     status.isShown && status.text.isNotBlank() &&
                     !activity.findViewById<View>(R.id.attach_image_button).isEnabled && !activity.findViewById<View>(R.id.send_button).isEnabled &&
                     !activity.findViewById<Chip>(R.id.composer_attachment_chip).isShown && activity.findViewById<EditText>(R.id.reply_input).text.isNullOrEmpty() &&
-                    call != null && call.isExecuted() && !call.isCanceled() &&
-                    call in live.app.container.httpClient.dispatcher.runningCalls() &&
+                    call != null && call.request().tag(Connection::class.java) === live.paired &&
+                    call.request().tag(ScopedReadContext::class.java)?.let { tagged ->
+                        tagged.laneId === requireNotNull(originalUiActor).laneId && tagged.key == requireNotNull(originalUiActor).key &&
+                            tagged.navigationGeneration == requireNotNull(originalUiActor).navigationGeneration
+                    } == true && call.isExecuted() && !call.isCanceled() &&
+                    call in originalUiClient.dispatcher.runningCalls() &&
                     call.request().url.pathSegments.takeLast(4) == listOf("api", "pane", "w1:p1", "upload")
             }
             fun phase(value: String, guard: () -> Unit) {
@@ -255,17 +269,23 @@ class PhysicalNonSpeechMediaAcceptanceTest {
             }
             val beforeOriginal = terminal(live.address)
             val beforeDestination = terminal(destination)
-            assertTrue("Do not overlap any existing app upload", uploadCalls().isEmpty())
+            assertTrue("Do not overlap any existing app upload", uploadCalls(PhysicalFixturePaths.existingLaneHttpClient(PhysicalFixturePaths.lane(live.app).lane)).isEmpty())
             val trace = TraceWindow(System.currentTimeMillis(), live.app.container.diagnosticsWriter.sealedFiles().map { it.name }.toSet())
             var destinationActivity: PaneActivity? = null
             ActivityScenario.launch<PaneActivity>(paneIntent(live)).use { scenario ->
                 try {
                     awaitComposer(scenario, live)
+                    scenario.onActivity { activity ->
+                        assertOwnedPaneActivity(live, activity)
+                        originalUiRepository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                        originalUiClient = PhysicalFixturePaths.existingActivityHttpClient(activity)
+                        originalUiActor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+                    }
                     openDocuments(live)
                     assertTrue("Select the actual owned TXT through the existing SAF helper", chooseTaskFile(live, "cc13-upload.txt"))
                     await(scenario, "the actual original upload is pending before native navigation", ::originalUploadPending)
                     current(live)
-                    val pending = uploadCalls()
+                    val pending = uploadCalls(originalUiClient)
                     assertEquals("One actual native upload must be in flight", 1, pending.size)
                     assertEquals("Only the original owned pane may receive this POST", listOf("api", "pane", "w1:p1", "upload"), pending.single().request().url.pathSegments.takeLast(4))
                     instrumentation.sendStatus(2, android.os.Bundle().apply {
@@ -274,7 +294,7 @@ class PhysicalNonSpeechMediaAcceptanceTest {
                         putString("stream", "nativeMediaSwitch=PENDING; parent must verify the held real upstream 200 and real 63-byte upload, then write the upstream-verified timing phase.\n")
                     })
                     phase("upstream-verified") { current(live); paired() }
-                    assertEquals("The verified real response must still be pending before switching", 1, uploadCalls().size)
+                    assertEquals("The verified real response must still be pending before switching", 1, uploadCalls(originalUiClient).size)
                     scenario.onActivity { activity ->
                         assertTrue("The same real original upload must remain pending until native switching", originalUploadPending(activity))
                     }
@@ -282,7 +302,7 @@ class PhysicalNonSpeechMediaAcceptanceTest {
                     var description = ""
                     var shellsClosed = false
                     scenario.onActivity { activity ->
-                        val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                        val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                         val sections = PaneSwitcherModel.sections(state.panes, live.address, true, true,
                             live.app.container.nativePreferences.dashboardShellsOpen, emptyList(), home, null, false, state.mux, state.servers, emptySet(),
                             NativePanePins(live.app).matcher(live.actor, repository::isCurrent))
@@ -318,9 +338,9 @@ class PhysicalNonSpeechMediaAcceptanceTest {
                         instrumentation.runOnMainSync {
                             val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).singleOrNull() as? PaneActivity
                             if (activity != null) {
-                                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                                 val actor = state.paneReadContext
-                                if (state.pane?.paneId == destination.paneId && actor != null && repository.isCurrent(actor) &&
+                                if (state.pane?.paneId == destination.paneId && actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
                                     actor.key.subjectIdentity == destination.paneId && actor.connection === live.paired && actor.committedSnapshot == committed &&
                                     state.canWrite && !state.sending && activity.findViewById<View>(R.id.attach_image_button).isEnabled) {
                                     destinationActivity = activity; newActor = actor
@@ -334,13 +354,16 @@ class PhysicalNonSpeechMediaAcceptanceTest {
                     val shown = requireNotNull(destinationActivity)
                     fun destinationCurrent() {
                         paired()
-                        assertTrue("Only the destination actor remains current", repository.isCurrent(destinationActor))
-                        assertFalse("The original upload actor must remain stale", repository.isCurrent(live.actor))
-                        assertFalse("The destination cannot authorize an original-pane write", repository.writesAllowed(live.address.scope, live.address.paneId))
+                        val originalDestinationRepository = requireNotNull(originalUiRepository)
+                        val originalAcceptedActor = requireNotNull(originalUiActor)
+                        assertTrue("Only the destination actor remains current", PhysicalFixturePaths.isCurrentActivityActor(shown, destinationActor))
+                        assertFalse("The original UI actor must be retired in its own Activity lane", originalDestinationRepository.isCurrent(originalAcceptedActor))
+                        assertTrue("The backend read actor remains independently current for direct evidence", repository.isCurrent(live.actor))
+                        assertFalse("The destination cannot authorize an original-pane write", originalDestinationRepository.writesAllowed(live.address.scope, live.address.paneId))
                         instrumentation.runOnMainSync {
-                            val state = androidx.lifecycle.ViewModelProvider(shown)[PaneViewModel::class.java].state.value
+                            val state = PhysicalFixturePaths.existingViewModel(shown, PaneViewModel::class.java).state.value
                             val actor = requireNotNull(state.paneReadContext)
-                            assertTrue("Destination UI retains its captured actor and navigation", actor.key == destinationActor.key && actor.navigationGeneration == destinationActor.navigationGeneration && repository.isCurrent(actor))
+                            assertTrue("Destination UI retains its captured actor and navigation", actor.key == destinationActor.key && actor.navigationGeneration == destinationActor.navigationGeneration && PhysicalFixturePaths.isCurrentActivityActor(shown, actor))
                             assertEquals("Destination remains the sole resumed pane", shown, ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).singleOrNull())
                             assertEquals("The late upload cannot insert a draft or host path", "", shown.findViewById<EditText>(R.id.reply_input).text.toString())
                             assertFalse("The late upload cannot attach to the destination", shown.findViewById<Chip>(R.id.composer_attachment_chip).isShown)
@@ -358,10 +381,10 @@ class PhysicalNonSpeechMediaAcceptanceTest {
                     val settleDeadline = SystemClock.uptimeMillis() + 5_000
                     while (SystemClock.uptimeMillis() < settleDeadline) {
                         destinationCurrent()
-                        assertTrue("Navigation cannot dispatch another upload", uploadCalls().size <= 1)
+                        assertTrue("Navigation cannot dispatch another upload", uploadCalls(originalUiClient).size <= 1)
                         SystemClock.sleep(100)
                     }
-                    assertTrue("The original upload call must finish or cancel after response release", uploadCalls().isEmpty())
+                    assertTrue("The original upload call must finish or cancel after response release", uploadCalls(originalUiClient).isEmpty())
                     assertEquals("Original terminal text and revision remain unchanged", beforeOriginal, terminal(live.address))
                     destinationCurrent()
                     assertEquals("Destination terminal text and revision remain unchanged", beforeDestination, terminal(destination))
@@ -417,21 +440,35 @@ class PhysicalNonSpeechMediaAcceptanceTest {
         }
     }
 
-    private fun current(live: Live) = assertTrue("Every UI action and read must retain the original paired actor", live.app.container.connectionStore.connection.value === live.paired && live.app.container.repository.isCurrent(live.actor))
+    private fun assertOwnedPaneActivity(live: Live, activity: PaneActivity) {
+        val target = NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId)
+        val actor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+        PhysicalFixturePaths.assertActivityOwner(activity, live.owner, target, actor)
+    }
+
+    private fun current(live: Live) = assertTrue("Every UI action and read must retain the original paired actor", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.paired && PhysicalFixturePaths.repository(live.app).isCurrent(live.actor))
     private fun readback(live: Live): Pair<String, Long> {
         current(live)
-        val result = runBlocking { live.app.container.repository.readPane(live.address, markSeen = false, conditional = false, expectedContext = live.actor) }
+        val result = runBlocking { PhysicalFixturePaths.repository(live.app).readPane(live.address, markSeen = false, conditional = false, expectedContext = live.actor) }
         current(live)
         assertTrue("Actual original-actor terminal readback must succeed", result is ApiResult.Success)
         return (result as ApiResult.Success).value.pane.let { it.text to it.revision }
     }
-    private fun paneIntent(live: Live) = Intent(live.app, PaneActivity::class.java)
+    private fun paneIntent(live: Live) = PhysicalFixturePaths.ownedIntent(Intent(live.app, PaneActivity::class.java)
         .putExtra(PaneActivity.EXTRA_PANE_ID, live.address.paneId).putExtra(PaneActivity.EXTRA_AGENT, "shell")
-        .putExtra(PaneActivity.EXTRA_TITLE, "Disposable non-speech upload acceptance")
+        .putExtra(PaneActivity.EXTRA_HOST, live.address.scope.host)
+        .putExtra(PaneActivity.EXTRA_SESSION, live.address.scope.session)
+        .putExtra(PaneActivity.EXTRA_TITLE, "Disposable non-speech upload acceptance"), live.owner,
+        NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId))
     private fun awaitComposer(scenario: ActivityScenario<PaneActivity>, live: Live) {
-        await(scenario, "actual native upload control admission") { activity -> activity.findViewById<View>(R.id.attach_image_button).isEnabled && activity.findViewById<EditText>(R.id.reply_input).isEnabled }
+        await(scenario, "actual native upload control admission") { activity ->
+            val actor = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext
+            actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
+                activity.findViewById<View>(R.id.attach_image_button).isEnabled && activity.findViewById<EditText>(R.id.reply_input).isEnabled
+        }
         current(live)
         scenario.onActivity { activity ->
+            assertOwnedPaneActivity(live, activity)
             assertEquals("Never replace a pre-existing unsent draft", "", activity.findViewById<EditText>(R.id.reply_input).text.toString())
             assertFalse("Never replace a pre-existing attachment", activity.findViewById<Chip>(R.id.composer_attachment_chip).isShown)
         }
@@ -856,7 +893,7 @@ class PhysicalNonSpeechMediaAcceptanceTest {
             ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).singleOrNull() === activity &&
                 activity.findViewById<EditText>(R.id.reply_input).text.isNullOrEmpty() &&
                 !activity.findViewById<Chip>(R.id.composer_attachment_chip).isShown &&
-                !androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value.sending
+                !PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.sending
         }
     }
 

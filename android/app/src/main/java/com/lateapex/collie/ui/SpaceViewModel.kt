@@ -88,8 +88,7 @@ internal class SpaceViewModel(
     application: Application,
     private val workspaceId: String,
     private val scope: Scope,
-    private val repository: CollieRepository =
-        (application as CollieApplication).container.repository,
+    private val repository: CollieRepository,
 ) : AndroidViewModel(application) {
     private val mutableState = MutableStateFlow(SpaceUiState())
     val state: StateFlow<SpaceUiState> = mutableState.asStateFlow()
@@ -327,10 +326,10 @@ internal class SpaceViewModel(
         private val application: Application,
         private val workspaceId: String,
         private val scope: Scope,
+        private val repository: CollieRepository,
     ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            SpaceViewModel(application, workspaceId, scope) as T
+            checkNotNull(modelClass.cast(SpaceViewModel(application, workspaceId, scope, repository)))
     }
 
     companion object {

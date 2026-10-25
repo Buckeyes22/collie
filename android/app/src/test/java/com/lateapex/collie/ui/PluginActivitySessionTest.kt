@@ -4,9 +4,14 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.data.ScopedRequestKey
+import com.lateapex.collie.data.SavedServerCustodyRoute
+import com.lateapex.collie.data.ScopedCustodyOwner
+import com.lateapex.collie.data.CommittedConnectionSnapshot
+import com.lateapex.collie.data.LaneId
 import com.lateapex.collie.domain.CollieOrigin
 import com.lateapex.collie.domain.Connection
 import com.lateapex.collie.domain.Scope
+import com.lateapex.collie.domain.ServerId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -30,6 +35,23 @@ class PluginActivitySessionTest {
             requestScope = Scope(host = host),
             connectionIncarnation = "fixture-incarnation",
             committedStore = true,
+        )
+    }
+
+    private fun committedSavedActor(identity: String, route: SavedServerCustodyRoute): ScopedReadContext {
+        val origin = CollieOrigin(route.originalScopedCustodyOwner.origin)
+        val connection = Connection(origin, "Fixture", "test-only-token")
+        val lane = LaneId.create()
+        return ScopedReadContext(
+            key = ScopedRequestKey(origin.value, 9, identity, 0, scope.host, null, null, lane),
+            connection = connection,
+            navigationGeneration = 3,
+            requestScope = scope,
+            connectionIncarnation = route.credentialIncarnation,
+            committedStore = true,
+            committedSnapshot = CommittedConnectionSnapshot(9, route.credentialIncarnation, connection),
+            laneId = lane,
+            committedServerId = route.serverId,
         )
     }
 
@@ -112,6 +134,35 @@ class PluginActivitySessionTest {
             assertEquals(PluginReceiptKind.OWNER_OPERATION, PendingPluginReceipt.parse("owner:owner-request")?.kind)
             assertEquals(PluginReceiptKind.CONTROL_OPERATION, PendingPluginReceipt.parse("control:config-request")?.kind)
             assertEquals(PluginReceiptKind.LEGACY_UNKNOWN, PendingPluginReceipt.parse("old-untyped-id")?.kind)
+        } finally {
+            preferences.edit().clear().commit()
+        }
+    }
+
+    @Test
+    fun explicitSavedReceiptOwnerCannotMatchLegacyUnownedRecordOrActor() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val preferencesName = "plugin-route-receipts-test-${UUID.randomUUID()}"
+        val preferences = context.getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
+        val identity = "f".repeat(64)
+        val origin = CollieOrigin("https://plugins.fixture/")
+        val route = SavedServerCustodyRoute(
+            ServerId.random(), UUID.randomUUID().toString(), ScopedCustodyOwner(origin.value, origin.value, identity),
+        )
+        val legacyOwner = requireNotNull(PluginReceiptOwner.create(identity, scope))
+        val routedOwner = requireNotNull(PluginReceiptOwner.create(identity, scope, route))
+        val legacyActor = committedActor(identity)
+        val savedActor = committedSavedActor(identity, route)
+        val store = PluginReceiptStore(context, preferencesName)
+        try {
+            assertTrue(legacyOwner.matches(legacyActor, requireCommitted = true))
+            assertTrue(routedOwner.matches(savedActor, requireCommitted = true))
+            assertTrue("a server route must not adopt the ownerless legacy partition", !legacyOwner.matches(savedActor, requireCommitted = true))
+            assertTrue("an ownerless route must not adopt a saved-server actor", !routedOwner.matches(legacyActor, requireCommitted = true))
+            assertTrue(store.add(legacyOwner, "legacy-request", PluginReceiptKind.OWNER_OPERATION))
+            assertTrue(store.pending(routedOwner).isEmpty())
+            assertTrue(store.add(routedOwner, "saved-request", PluginReceiptKind.OWNER_OPERATION))
+            assertEquals(setOf("saved-request"), store.pending(routedOwner).keys)
         } finally {
             preferences.edit().clear().commit()
         }

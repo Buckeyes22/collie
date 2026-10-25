@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = android.app.Application::class)
 class CommittedConnectionStoreTest {
     @Test fun sameObjectABACannotReuseOriginalSnapshotCASButLiveRecommitKeepsItsDurableId() {
         for (replace in listOf(false, true)) Fixture().use { f ->
@@ -390,6 +391,6 @@ class CommittedConnectionStoreTest {
     }
     companion object {
         private fun field(owner: Any, name: String) = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
-        private fun emptyApi(): CollieApi = object : CollieApi by ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>().container.api { }
+        private fun emptyApi(): CollieApi = object : CollieApi by explicitRepositoryTestApi() { }
     }
 }

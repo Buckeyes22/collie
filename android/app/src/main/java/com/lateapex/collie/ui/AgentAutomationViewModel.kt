@@ -10,7 +10,9 @@ import com.lateapex.collie.data.AgentAutomationCustody
 import com.lateapex.collie.data.AuthorityRetirement
 import com.lateapex.collie.data.CollieRepository
 import com.lateapex.collie.data.ScopedReadContext
+import com.lateapex.collie.data.SavedServerCustodyRoute
 import com.lateapex.collie.data.StoredAgentAction
+import com.lateapex.collie.data.savedServerCustodyRoute
 import com.lateapex.collie.data.custodyVersion
 import com.lateapex.collie.data.custodyOwner
 import com.lateapex.collie.domain.PaneAddress
@@ -33,7 +35,7 @@ import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 import java.util.UUID
 
-internal data class SavedAgentWait(val id: String, val owner: String, val incarnation: String, val witness: String)
+internal data class SavedAgentWait(val id: String, val owner: String, val incarnation: String, val witness: String, val savedServerRoute: SavedServerCustodyRoute? = null)
 internal data class AgentAutomationUiState(
     val generation: Long = 0, val busy: Boolean = false, val control: AgentAutomationResponse? = null,
     val screen: String? = null, val problemCode: String? = null, val writable: Boolean = false, val explain: AgentExplainResponse? = null,
@@ -44,7 +46,8 @@ internal data class AgentAutomationUiState(
  * attached through configuration, storage, transport and publication; stopped copies are erased. */
 internal class AgentAutomationViewModel(
     application: Application, private val address: PaneAddress,
-    private val repository: CollieRepository = (application as CollieApplication).container.repository,
+    private val repository: CollieRepository,
+    private val originalActor: ScopedReadContext?,
     private val custody: AgentAutomationCustody = (application as CollieApplication).container.agentAutomationCustody,
 ) : AndroidViewModel(application) {
     private val lock = Any(); private var context: ScopedReadContext? = null; private var generation = 0L
@@ -70,11 +73,11 @@ internal class AgentAutomationViewModel(
     fun refresh() {
         val old = synchronized(lock) { generation++; val previous = request; request = null; context = null; mutableState.value = AgentAutomationUiState(generation, busy = true, notice = "loading"); previous }
         old?.cancel()
-        repository.selectSubject(address.scope, address.paneId)
         val startingEpoch = synchronized(lock) { generation }
-        val captured = repository.readContext(address.scope, address.paneId)
+        val captured = originalActor
         if (captured == null || !repository.isCurrent(captured)) { synchronized(lock) { mutableState.value = AgentAutomationUiState(generation, notice = "retired") }; return }
         val epoch = synchronized(lock) { if (!visible || generation != startingEpoch) return; context = captured; generation }
+        val route = captured.savedServerCustodyRoute()
         request = viewModelScope.launch {
             try {
                 repository.paneSnapshot(address.scope, captured)
@@ -82,7 +85,7 @@ internal class AgentAutomationViewModel(
                 val control = repository.namedAgentControl(address, captured)
                 if (control !is ApiResult.Success || !repository.isCurrent(captured)) {
                     val restore = synchronized(lock) { savedWait }
-                    if (restore != null && restore.owner == captured.custodyOwner.storageIdentity && restore.incarnation == captured.custodyVersion.connectionIncarnation && repository.isCurrent(captured)) {
+                    if (restore != null && restore.owner == captured.custodyOwner.storageIdentity && restore.incarnation == captured.custodyVersion.connectionIncarnation && restore.savedServerRoute == route && repository.isCurrent(captured)) {
                         if (publish(captured, epoch, AgentAutomationUiState(busy = true, notice = "pending"))) pollWait(captured, epoch, restore.id, null, restore.witness)
                     } else publish(captured, epoch, AgentAutomationUiState(notice = "unavailable"))
                     return@launch
@@ -91,14 +94,14 @@ internal class AgentAutomationViewModel(
                 if (!repository.isCurrent(captured)) return@launch
                 val screen = if (control.value.info.agent != null) repository.namedAgentRead(address, captured) else null
                 if (!repository.isCurrent(captured)) return@launch
-                val records = withContext(Dispatchers.IO) { custody.owned(captured, address) }
+                val records = withContext(Dispatchers.IO) { custody.owned(captured, address, route) }
                 val pending = records.firstOrNull { it.state in setOf("pending", "unknown") }
                 val next = AgentAutomationUiState(control = control.value, screen = (screen as? ApiResult.Success)?.value?.text,
                     writable = configuration is ApiResult.Success && repository.writesAllowed(address.scope, address.paneId), pending = pending, notice = if (pending != null) "unknown" else "ready")
                 if (!publish(captured, epoch, next)) return@launch
                 val restore = synchronized(lock) { savedWait }
                 if (restore != null) {
-                    if (restore.owner == captured.custodyOwner.storageIdentity && restore.incarnation == captured.custodyVersion.connectionIncarnation && restore.witness == control.value.witness) pollWait(captured, epoch, restore.id, control.value)
+                    if (restore.owner == captured.custodyOwner.storageIdentity && restore.incarnation == captured.custodyVersion.connectionIncarnation && restore.witness == control.value.witness && restore.savedServerRoute == route) pollWait(captured, epoch, restore.id, control.value)
                     else { synchronized(lock) { savedWait = null }; publish(captured, epoch, next.copy(notice = "retired")) }
                 }
             } catch (_: CancellationException) { throw CancellationException() }
@@ -113,23 +116,29 @@ internal class AgentAutomationViewModel(
         if (!action.valid()) { publish(captured, state.generation, state.copy(notice = "invalid")); return }
         val expectedText = if (action is NamedAgentAction.Prompt || action is NamedAgentAction.Keys || action is NamedAgentAction.Input) state.screen ?: return else null
         val id = UUID.randomUUID().toString(); val canonical = action.body().toString()
-        val record = StoredAgentAction(id, captured.custodyVersion, address.scope.host, address.scope.session, address.paneId, control.info.terminalId, control.info.runtimeIdentity, control.witness, sha256(control.witness + "\u0000" + canonical + "\u0000" + expectedText.orEmpty()), action.verb, "pending")
+        val route = captured.savedServerCustodyRoute()
+        val record = StoredAgentAction(id, captured.custodyVersion, address.scope.host, address.scope.session, address.paneId, control.info.terminalId, control.info.runtimeIdentity, control.witness, sha256(control.witness + "\u0000" + canonical + "\u0000" + expectedText.orEmpty()), action.verb, "pending", route)
         if (!publish(captured, state.generation, state.copy(busy = true, pending = record, notice = "dispatching"))) return
         val epoch = state.generation
         request = viewModelScope.launch {
             var outcome = "unknown"
+            var terminalAcknowledged = false
             try {
-                val reserved = withContext(Dispatchers.IO) { custody.track(captured) && custody.reserve(record) }
+                val reserved = withContext(Dispatchers.IO) { custody.reserve(repository, captured, record) }
                 if (!reserved || !repository.isCurrent(captured)) { outcome = "refused"; publish(captured, epoch, state.copy(busy = false, notice = "storage-unavailable")); return@launch }
                 val result = repository.namedAgentAction(address, captured, id, control.witness, action, expectedText)
                 if (result is ApiResult.Success) outcome = result.value.operation.state.takeIf { it in setOf("succeeded", "refused", "unknown") } ?: "unknown"
-                val saved = withContext(Dispatchers.IO) { custody.finish(record, outcome) }
+                val saved = withContext(Dispatchers.IO) {
+                    if (outcome == "unknown") custody.markUnknown(record)
+                    else custody.finish(repository, captured, record, outcome)
+                }
+                terminalAcknowledged = saved && outcome != "unknown"
                 if (!saved || !repository.isCurrent(captured)) return@launch
                 val completed = record.copy(state = outcome)
                 publish(captured, epoch, state.copy(busy = false, problemCode = (result as? ApiResult.Success)?.value?.operation?.code, control = control.takeIf { outcome == "unknown" }, screen = null, pending = completed.takeIf { outcome == "unknown" }, notice = if (result is ApiResult.Success && result.value.progress.settled) "settled" else outcome))
             } catch (_: CancellationException) { throw CancellationException() }
             catch (_: Exception) { publish(captured, epoch, state.copy(busy = false, screen = null, pending = record.copy(state = "unknown"), notice = "unknown")) }
-            finally { withContext(NonCancellable + Dispatchers.IO) { runCatching { custody.finish(record, outcome) } } }
+            finally { if (!terminalAcknowledged) withContext(NonCancellable + Dispatchers.IO) { runCatching { custody.markUnknown(record) } } }
         }
     }
     fun reconcile(state: AgentAutomationUiState) {
@@ -146,14 +155,14 @@ internal class AgentAutomationViewModel(
             if (!repository.isCurrent(captured)) return@launch
             val sameTerminal = fresh is ApiResult.Success && fresh.value.info.terminalId == original.terminalId && fresh.value.info.runtimeIdentity == original.runtimeIdentity
             val settled = if (sameTerminal) outcome else "unknown"
-            val saved = withContext(Dispatchers.IO) { custody.finish(original, settled) }
+            val saved = withContext(Dispatchers.IO) { if (settled == "unknown") custody.markUnknown(original) else custody.finish(repository, captured, original, settled) }
             if (saved) publish(captured, state.generation, state.copy(busy = false, pending = original.copy(state = settled).takeIf { settled == "unknown" }, notice = settled))
         }
     }
     fun abandon(state: AgentAutomationUiState) {
         val captured = originalActor(state) ?: return; val original = state.pending ?: return
         if (!current(state) || state.busy) return
-        viewModelScope.launch { if (withContext(Dispatchers.IO) { custody.finish(original, "abandoned") }) publish(captured, state.generation, state.copy(pending = null, screen = null, notice = "abandoned")) }
+        viewModelScope.launch { if (withContext(Dispatchers.IO) { custody.finish(repository, captured, original, "abandoned") }) publish(captured, state.generation, state.copy(pending = null, screen = null, notice = "abandoned")) }
     }
     fun census(state: AgentAutomationUiState) {
         val captured = originalActor(state) ?: return; if (!current(state) || state.busy) return
@@ -165,7 +174,8 @@ internal class AgentAutomationViewModel(
     }
     fun clearHistory(state: AgentAutomationUiState) {
         val captured = originalActor(state) ?: return; if (!current(state) || state.busy || state.pending != null) return
-        request = viewModelScope.launch { if (withContext(Dispatchers.IO) { custody.clearSettled(captured, address) }) publish(captured, state.generation, state.copy(notice = "ready")) }
+        val route = captured.savedServerCustodyRoute()
+        request = viewModelScope.launch { if (withContext(Dispatchers.IO) { custody.clearSettled(repository, captured, address, route) }) publish(captured, state.generation, state.copy(notice = "ready")) }
     }
     fun explain(state: AgentAutomationUiState) {
         val captured = originalActor(state) ?: return; if (!current(state) || state.busy) return
@@ -176,7 +186,8 @@ internal class AgentAutomationViewModel(
         if (!current(state) || state.busy || !condition.valid() || timeoutMs !in 1..300_000 || savedWait != null) return
         val incarnation = captured.custodyVersion.connectionIncarnation ?: return
         val id = UUID.randomUUID().toString()
-        synchronized(lock) { if (!visible || context !== captured || generation != state.generation || savedWait != null) return; savedWait = SavedAgentWait(id, captured.custodyOwner.storageIdentity, incarnation, control.witness) }
+        val route = captured.savedServerCustodyRoute()
+        synchronized(lock) { if (!visible || context !== captured || generation != state.generation || savedWait != null) return; savedWait = SavedAgentWait(id, captured.custodyOwner.storageIdentity, incarnation, control.witness, route) }
         publish(captured, state.generation, state.copy(busy = true, notice = "observing"))
         waitJob = viewModelScope.launch {
             val response = repository.startAgentWait(address, captured, id, control.witness, condition, timeoutMs)
@@ -251,8 +262,8 @@ internal class AgentAutomationViewModel(
         jobs.forEach { it.cancel() }
     }
     override fun onCleared() { retire(null); registration.close(); super.onCleared() }
-    class Factory(private val application: Application, private val address: PaneAddress) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T { require(modelClass.isAssignableFrom(AgentAutomationViewModel::class.java)); return AgentAutomationViewModel(application, address) as T }
+    class Factory(private val application: Application, private val address: PaneAddress, private val repository: CollieRepository, private val originalActor: ScopedReadContext?) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T { require(modelClass.isAssignableFrom(AgentAutomationViewModel::class.java)); return AgentAutomationViewModel(application, address, repository, originalActor) as T }
     }
     private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
 }

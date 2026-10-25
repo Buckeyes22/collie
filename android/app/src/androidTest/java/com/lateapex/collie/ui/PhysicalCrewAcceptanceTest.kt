@@ -1,6 +1,7 @@
 package com.lateapex.collie.ui
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
 import android.widget.TextView
@@ -29,6 +30,8 @@ import java.util.UUID
 /** Isolated real Crew/standby/native confirmation acceptance. No API mutations or guard seeding. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalCrewAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val args get() = InstrumentationRegistry.getArguments()
     private data class Live(val app: CollieApplication, val crewId: String, val leadId: String, val deputyId: String)
@@ -45,10 +48,10 @@ class PhysicalCrewAcceptanceTest {
         assertFalse("Supplied origin must not be blank", supplied.isNullOrBlank())
         assertTrue("Crew acceptance requires the isolated app", BuildConfig.APPLICATION_ID.endsWith(".completiontest"))
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val origin = app.container.originValidator.requireValid(requireNotNull(supplied))
         assertEquals("Only the task-owned HTTPS Crew mount is allowed", app.container.originValidator.requireValid(ORIGIN), origin)
-        val connection = app.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("Use and preserve the installed pairing", connection?.isPaired == true)
         assertEquals("Pairing must match the exact configured HTTPS origin/mount", origin, connection?.origin)
         val live = Live(app, identifier("liveCrewId"), identifier("liveLeadId"), identifier("liveDeputyId"))
@@ -60,7 +63,7 @@ class PhysicalCrewAcceptanceTest {
             assertNotNull("Existing profile must admit a current unscoped actor", repository.readContext(Scope(), null))
             test(live)
         } finally {
-            assertSame("Crew recovery must not replace the original paired connection", connection, app.container.connectionStore.connection.value)
+            assertSame("Crew recovery must not replace the original paired connection", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
             instrumentation.runOnMainSync { repository.selectSubject(previousScope, previousSubject) }
         }
     }
@@ -68,13 +71,14 @@ class PhysicalCrewAcceptanceTest {
     @Test fun nativePackReadsAndRefreshesActualStandbyState() = withLive { live ->
         val expected = required("expectedState")
         assertTrue("Only explicit cold or armed standby states are supported", expected in setOf("cold", "armed"))
-        val connection = requireNotNull(live.app.container.connectionStore.connection.value)
+        val connection = requireNotNull(PhysicalFixturePaths.connectionStore(live.app).connection.value)
         val guard = DeputyTakeoverGuard(live.app)
         assertFalse("A previous takeover must be resolved before standby acceptance", guard.pending(connection))
         assertHealth(live, expected)
         val coldCrew = if (expected == "cold") crew(live).also { assertCrew(live, it, live.leadId) } else null
-        ActivityScenario.launch(PackActivity::class.java).use { scenario ->
+        ActivityScenario.launch<PackActivity>(packIntent(live)).use { scenario ->
             waitFor("Pack must render the actual $expected standby state") { stateShown(scenario, live, expected) }
+            scenario.onActivity { assertPackOwner(live, it) }
             if (coldCrew != null) assertFormation(scenario, live, coldCrew)
             onView(withText(R.string.pack_takeover_refresh)).perform(scrollTo(), click())
             waitFor("Normal Refresh must retain verified $expected state") { stateShown(scenario, live, expected) }
@@ -90,16 +94,17 @@ class PhysicalCrewAcceptanceTest {
     @Test fun nativeConfirmedTakeoverRecordsCustodyWithoutAssumingRestart() = withLive { live ->
         assertEquals("Takeover requires explicit physical acceptance intent", "true", required("liveConfirmTakeover"))
         assertEquals("Takeover selector requires an explicitly armed fixture", "armed", required("expectedState"))
-        val connection = requireNotNull(live.app.container.connectionStore.connection.value)
+        val connection = requireNotNull(PhysicalFixturePaths.connectionStore(live.app).connection.value)
         val guard = DeputyTakeoverGuard(live.app)
         assertFalse("Do not repeat an existing uncertain takeover", guard.pending(connection))
         assertHealth(live, "armed")
-        ActivityScenario.launch(PackActivity::class.java).use { scenario ->
+        ActivityScenario.launch<PackActivity>(packIntent(live)).use { scenario ->
             waitFor("Actual armed standby must enable native Take over") {
                 var enabled = false
                 scenario.onActivity { enabled = it.findViewById<android.view.View>(R.id.pack_takeover_button).isEnabled }
                 enabled && stateShown(scenario, live, "armed")
             }
+            scenario.onActivity { assertPackOwner(live, it) }
             onView(withId(R.id.pack_takeover_button)).perform(scrollTo(), click())
             onView(withText(R.string.pack_takeover_confirm_detail)).check(androidx.test.espresso.assertion.ViewAssertions.matches(androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
             onView(withId(android.R.id.button1)).perform(click()) // One real native confirmation.
@@ -138,7 +143,7 @@ class PhysicalCrewAcceptanceTest {
     /** Run after the parent actually supervises the promoted deputy's normal restart/ingress. */
     @Test fun verifyServingNewLeadAfterParentRestartThroughNormalRefresh() = withLive { live ->
         assertEquals("Restart verification is a separate explicit phase", "true", required("liveAfterParentRestart"))
-        val connection = requireNotNull(live.app.container.connectionStore.connection.value)
+        val connection = requireNotNull(PhysicalFixturePaths.connectionStore(live.app).connection.value)
         val guard = DeputyTakeoverGuard(live.app)
         val previous = guard.currentAttempt(connection)
         args.getString("liveCrewAttemptId")?.let {
@@ -149,7 +154,7 @@ class PhysicalCrewAcceptanceTest {
         val currentCrew = crew(live)
         assertCrew(live, currentCrew, live.deputyId)
         assertTrue("A real authenticated snapshot must succeed after restart", snapshotSucceeds(live))
-        ActivityScenario.launch(PackActivity::class.java).use { scenario ->
+        ActivityScenario.launch<PackActivity>(packIntent(live)).use { scenario ->
             onView(withText(R.string.pack_takeover_refresh)).perform(scrollTo(), click())
             waitFor("Pack must render the real restarted Crew formation") {
                 var visible = false
@@ -163,6 +168,7 @@ class PhysicalCrewAcceptanceTest {
                 }
                 visible
             }
+            scenario.onActivity { assertPackOwner(live, it) }
             assertFormation(scenario, live, currentCrew)
             waitFor("Normal Pack reads must expose a serving lead or preserved takeover custody") {
                 stateShown(scenario, live, "leading") || status(scenario) == live.app.getString(R.string.pack_takeover_pending)
@@ -183,7 +189,7 @@ class PhysicalCrewAcceptanceTest {
     }
 
     private fun assertHealth(live: Live, expected: String) {
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.repository(live.app)
         val actor = requireNotNull(repository.readContext(Scope(), null))
         val result = runBlocking { repository.standbyHealth(actor) }
         assertTrue("Read actual HTTPS standby health", result is ApiResult.Success)
@@ -194,7 +200,7 @@ class PhysicalCrewAcceptanceTest {
         assertTrue(success.value.valid(success.status))
     }
     private fun crewResult(live: Live): ApiResult<CrewStatusResponse> {
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.repository(live.app)
         val actor = requireNotNull(repository.readContext(Scope(), null))
         val result = runBlocking { repository.crew(actor) }
         assertTrue(repository.isCurrent(actor))
@@ -214,7 +220,7 @@ class PhysicalCrewAcceptanceTest {
         if (servingLead == live.leadId) value.deputy?.let { assertEquals(live.deputyId, it.id) }
     }
     private fun snapshotSucceeds(live: Live): Boolean {
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.repository(live.app)
         val actor = requireNotNull(repository.readContext(Scope(), null))
         val result = runBlocking { repository.snapshot(Scope(), actor) }
         assertTrue(repository.isCurrent(actor))
@@ -248,4 +254,16 @@ class PhysicalCrewAcceptanceTest {
         fail(message)
     }
     companion object { const val ORIGIN = "https://prod.lateapexllc.com/completion-crew" }
+
+    private fun packIntent(live: Live) = PhysicalFixturePaths.ownedIntent(
+        Intent(live.app, PackActivity::class.java), PhysicalFixturePaths.lane(live.app).owner,
+        NavigationTarget(NavigationTargetKind.CREW, Scope()),
+    )
+
+    private fun assertPackOwner(live: Live, activity: PackActivity) {
+        val actor = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(activity, "standbyActor"))
+        PhysicalFixturePaths.assertActivityOwner(activity, PhysicalFixturePaths.lane(live.app).owner,
+            NavigationTarget(NavigationTargetKind.CREW, Scope()), actor)
+    }
+
 }

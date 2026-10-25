@@ -74,6 +74,8 @@ internal class ChangesViewModel(
     val state: StateFlow<ChangesScreenState> = mutableState.asStateFlow()
     @Volatile private var generation = 0L
     @Volatile private var custodyActor: ScopedReadContext? = null
+    /** The already admitted read owner of this screen; observing copies never acquires authority. */
+    internal val presentationActor: ScopedReadContext? get() = custodyActor
     private val authorityRegistration: AutoCloseable
 
     init {
@@ -398,11 +400,10 @@ internal class ChangesViewModel(
         private val application: Application,
         private val target: ChangesTarget,
         private val scope: Scope,
+        private val repository: CollieRepository,
     ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            val repository = (application as CollieApplication).container.repository
-            return ChangesViewModel(application, repository, target, scope) as T
+            return checkNotNull(modelClass.cast(ChangesViewModel(application, repository, target, scope)))
         }
     }
 }

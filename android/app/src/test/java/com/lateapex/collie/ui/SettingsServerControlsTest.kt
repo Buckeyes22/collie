@@ -68,18 +68,16 @@ class SettingsServerControlsTest {
     }
 
     @Test
-    fun pairEntryScrollsThenPrefillsCodeAndTargetsTheDeviceName() {
+    fun unpairedEntryRevealsIsolatedRepairCardWithoutCollectingPairingSecrets() {
         val application = ApplicationProvider.getApplicationContext<CollieApplication>()
-        seedUnpairedConnection(application)
         val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
         val reveals = mutableListOf<Pair<View, View?>>()
         val parent = LinearLayout(activity)
         val controls = SettingsServerControls(
             activity = activity,
-            repository = application.container.repository,
+            repository = unpairedRepository(application),
             onConnection = {},
             onSpeechCapability = {},
-            initialPairCode = "AB12-CD34",
             focusDevices = true,
             onRevealDevices = { card, target -> reveals += card to target },
         )
@@ -88,21 +86,19 @@ class SettingsServerControlsTest {
 
         assertEquals(1, reveals.size)
         assertEquals(R.id.settings_parity_pairing_card, reveals.single().first.id)
-        val name = parent.findViewById<EditText>(R.id.settings_pair_label)
-        assertSame(name, reveals.single().second)
-        val code = parent.findViewById<EditText>(R.id.settings_pair_code)
-        assertEquals("AB12-CD34", code.text.toString())
-        assertFalse(code.isSaveEnabled)
-        assertEquals(View.IMPORTANT_FOR_AUTOFILL_NO, code.importantForAutofill)
+        assertSame(reveals.single().first, reveals.single().second)
+        assertNull(parent.findViewById<EditText>(R.id.settings_pair_label))
+        assertNull(parent.findViewById<EditText>(R.id.settings_pair_code))
+        assertTrue(parent.findViewById<View>(R.id.settings_pair_button) != null)
+
     }
 
     @Test
     fun settingsExposeSharedMachineAndCacheSwitchesAndTheLeadOwnedWatchList() {
         val application = ApplicationProvider.getApplicationContext<CollieApplication>()
-        seedUnpairedConnection(application)
         val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
         val parent = LinearLayout(activity)
-        val controls = SettingsServerControls(activity, application.container.repository, {}, {})
+        val controls = SettingsServerControls(activity, unpairedRepository(application), {}, {})
 
         controls.bind(parent)
 
@@ -114,10 +110,9 @@ class SettingsServerControlsTest {
     @Test
     fun orphanedWatchIsNonlinkableAndOffersOnlyForget() {
         val application = ApplicationProvider.getApplicationContext<CollieApplication>()
-        seedUnpairedConnection(application)
         val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
         val parent = LinearLayout(activity)
-        val controls = SettingsServerControls(activity, application.container.repository, {}, {})
+        val controls = SettingsServerControls(activity, unpairedRepository(application), {}, {})
         controls.bind(parent)
 
         controls.renderCacheWatchList(ApiResult.Success(
@@ -145,11 +140,18 @@ class SettingsServerControlsTest {
         return null
     }
 
-    private fun seedUnpairedConnection(application: CollieApplication) {
-        saveFixtureConnection(application, com.lateapex.collie.domain.Connection(
-            com.lateapex.collie.domain.CollieOrigin("https://collie.example.com/"),
-            "S25U-native",
-            token = null,
-        ))
+    /** Direct control-view unit input, never an Activity/runtime injection or wire fixture. */
+    private fun unpairedRepository(application: CollieApplication): com.lateapex.collie.data.CollieRepository {
+        val configured = com.lateapex.collie.domain.Connection(
+            com.lateapex.collie.domain.CollieOrigin("https://collie.example.com/"), "S25U-native", null,
+        )
+        val store = object : com.lateapex.collie.data.ConnectionStore {
+            override val connection = kotlinx.coroutines.flow.MutableStateFlow<com.lateapex.collie.domain.Connection?>(configured)
+            override fun save(connection: com.lateapex.collie.domain.Connection) { error("Unit view does not pair") }
+            override fun clear() { connection.value = null }
+        }
+        return com.lateapex.collie.data.CollieRepository(
+            com.lateapex.collie.network.UnavailableFixtureApi, store, application.container.originValidator,
+        )
     }
 }

@@ -30,6 +30,7 @@
         <activity android:name=".ui.DurableChatActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".ui.ProxySignInActivity" android:exported="false" />
         <activity android:name=".ui.LinkImportActivity" android:exported="false" />
+        <activity android:name=".ui.ServerPairingActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".ui.OpenLinkActivity" android:exported="true" android:noHistory="true" android:excludeFromRecents="true">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -43,6 +44,7 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <activity android:name=".ui.DashboardActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
@@ -55,7 +57,7 @@
         <activity
             android:name=".ui.PaneActivity"
             android:exported="false"
-            android:parentActivityName=".ui.MainActivity"
+            android:parentActivityName=".ui.DashboardActivity"
             android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".ui.LayoutActivity"
@@ -97,11 +99,11 @@
         <activity
             android:name=".ui.FilesActivity"
             android:exported="false"
-            android:parentActivityName=".ui.MainActivity" />
+            android:parentActivityName=".ui.DashboardActivity" />
         <activity
             android:name=".ui.SettingsActivity"
             android:exported="false"
-            android:parentActivityName=".ui.MainActivity" />
+            android:parentActivityName=".ui.DashboardActivity" />
         <activity
             android:name=".ui.AgentCatalogActivity"
             android:exported="false"
@@ -137,23 +139,23 @@
         <activity
             android:name=".ui.MachinesActivity"
             android:exported="false"
-            android:parentActivityName=".ui.MainActivity" />
+            android:parentActivityName=".ui.DashboardActivity" />
         <activity
             android:name=".ui.SpaceActivity"
             android:exported="false"
-            android:parentActivityName=".ui.MainActivity" />
+            android:parentActivityName=".ui.DashboardActivity" />
         <activity
             android:name=".ui.OrganizeSpacesActivity"
             android:exported="false"
-            android:parentActivityName=".ui.MainActivity" />
+            android:parentActivityName=".ui.DashboardActivity" />
         <activity
             android:name=".ui.TabTransferActivity"
             android:exported="false"
-            android:parentActivityName=".ui.MainActivity" />
+            android:parentActivityName=".ui.DashboardActivity" />
         <activity
             android:name=".ui.NewActivity"
             android:exported="false"
-            android:parentActivityName=".ui.MainActivity"
+            android:parentActivityName=".ui.DashboardActivity"
             android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".ui.LaunchRecipeActivity"

@@ -27,25 +27,42 @@ import com.lateapex.collie.network.MachineAlerts
 import com.lateapex.collie.network.MachineRow
 import com.lateapex.collie.network.MACHINE_MINUTE_MS
 import com.lateapex.collie.data.MachineRuleAttemptState
+import com.lateapex.collie.data.ScopedReadContext
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.util.Locale
 
 /** Native lead-owned machine census and resource history. The original read actor stays in its VM. */
 class MachinesActivity : AppCompatActivity() {
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
+    private var returnScope = com.lateapex.collie.domain.Scope()
     private lateinit var viewModel: MachinesViewModel
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
     private var machinePageIndex = 0
     private var activeRuleDialog: AlertDialog? = null
+    private var activeAcknowledgementDialog: AlertDialog? = null
     private var activeRuleEditors: List<MetricRuleEditor> = emptyList()
     private var activeRuleExpectedRow: MachineRow? = null
+    private var activityActor: ScopedReadContext? = null
+    private var authorityRegistration: AutoCloseable? = null
+    private var retired = false
+    private var stopped = false
+    private var awaitingFreshRender = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind != NavigationTargetKind.MACHINES) {
+            destination.showUnavailable(this); return
+        }
+        returnScope = addressed?.scope ?: com.lateapex.collie.domain.Scope()
         window.prepareEdgeToEdgeContent()
         val app = application as CollieApplication
-        viewModel = ViewModelProvider(this, MachinesViewModel.Factory(app, app.container.repository))[MachinesViewModel::class.java]
+        viewModel = ViewModelProvider(this, MachinesViewModel.Factory(app, repository))[MachinesViewModel::class.java]
+        activityActor = viewModel.state.value.actor
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(color(R.color.collie_background))
@@ -69,6 +86,14 @@ class MachinesActivity : AppCompatActivity() {
         setContentView(root)
         window.applySafeContentInsets(root)
         root.applyAppTypeface()
+        authorityRegistration = repository.onReadContextRetired { event ->
+            if (event.retiresReadActor) withRetirementOnMain(event, { activityActor }) {
+                retired = true
+                awaitingFreshRender = false
+                clearVisibleCopies()
+                status.setText(R.string.machines_unavailable)
+            }
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.state.collect(::render)
@@ -78,13 +103,28 @@ class MachinesActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (!::viewModel.isInitialized) return
+        stopped = false
+        if (awaitingFreshRender) viewModel.refresh()
         viewModel.startPolling()
     }
 
     override fun onStop() {
-        viewModel.stopPolling()
-        clearRuleEditor()
+        if (::viewModel.isInitialized) viewModel.stopPolling()
+        withMainCustodyAck {
+            stopped = true
+            awaitingFreshRender = !retired
+            clearVisibleCopies()
+            if (::status.isInitialized) status.setText(R.string.machines_unavailable)
+        }
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        authorityRegistration?.close()
+        authorityRegistration = null
+        clearVisibleCopies()
+        super.onDestroy()
     }
 
     private fun header(): View = LinearLayout(this).apply {
@@ -99,7 +139,7 @@ class MachinesActivity : AppCompatActivity() {
             setOnClickListener { returnToDashboard() }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
         addView(CollieHeadingTextView(this@MachinesActivity).apply {
-            setText(R.string.machines_title)
+            text = listOfNotNull(destination.ownerDisplayName, getString(R.string.machines_title)).joinToString(" · ")
             textSize = 18f
             setTextColor(color(R.color.collie_foreground))
             setPadding(dp(8), 0, 0, 0)
@@ -113,6 +153,15 @@ class MachinesActivity : AppCompatActivity() {
     }
 
     private fun render(state: MachinesScreenState) {
+        val owner = activityActor
+        if (retired || stopped || state.actor !== owner || (owner != null && !repository.isCurrent(owner))) {
+            if (owner != null && !repository.isCurrent(owner)) retired = true
+            clearVisibleCopies()
+            if (::status.isInitialized) status.setText(R.string.machines_unavailable)
+            return
+        }
+        if (awaitingFreshRender && state.loading) return
+        if (!state.loading) awaitingFreshRender = false
         activeRuleExpectedRow?.let { expected ->
             val latest = state.response?.machines?.firstOrNull { it.id == expected.id }
             if (latest == null || latest.rulesRevision != expected.rulesRevision ||
@@ -126,7 +175,7 @@ class MachinesActivity : AppCompatActivity() {
             state.response == null -> getString(R.string.machines_empty)
             else -> getString(R.string.machines_updated, DateFormat.format("MMM d, HH:mm", state.response.ts))
         }
-        content.removeAllViews()
+        wipePluginViews(content)
         val response = state.response
         if (response == null) {
             state.ruleWriteState?.let { writeState -> content.addView(bodyText(getString(ruleWriteLabel(writeState))).apply {
@@ -362,7 +411,7 @@ class MachinesActivity : AppCompatActivity() {
         )
         val scroll = ScrollView(this).apply { addView(form) }
         val dialog = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.machines_edit_rules_title, row.name))
+            .setTitle(listOfNotNull(destination.ownerDisplayName, getString(R.string.machines_edit_rules_title, row.name)).joinToString(" · "))
             .setView(scroll)
             .setNegativeButton(R.string.machines_cancel, null)
             .setPositiveButton(R.string.machines_save_rules, null)
@@ -398,9 +447,9 @@ class MachinesActivity : AppCompatActivity() {
     }
 
     private fun confirmRuleAttemptAcknowledgement(machineId: String, attempt: com.lateapex.collie.data.MachineRuleAttempt) {
-        AlertDialog.Builder(this)
+        activeAcknowledgementDialog = AlertDialog.Builder(this)
             .setTitle(R.string.machines_rules_ack_title)
-            .setMessage(R.string.machines_rules_ack_message)
+            .setMessage(listOfNotNull(destination.ownerDisplayName, getString(R.string.machines_rules_ack_message)).joinToString("\n"))
             .setNegativeButton(R.string.machines_cancel, null)
             .setPositiveButton(R.string.machines_rules_acknowledge) { _, _ ->
                 if (!viewModel.acknowledgeRuleAttempt(machineId, attempt.attemptId)) {
@@ -410,6 +459,7 @@ class MachinesActivity : AppCompatActivity() {
                 }
             }
             .show()
+            .also { it.setOnDismissListener { activeAcknowledgementDialog = null } }
     }
 
     private fun clearRuleEditor(clearViews: Boolean = true) {
@@ -423,7 +473,30 @@ class MachinesActivity : AppCompatActivity() {
             it.duration.text?.clear()
             it.enabled.isChecked = false
         }
-        if (dialog?.isShowing == true) dialog.dismiss()
+        if (dialog != null) scrubDialog(dialog)
+        activeAcknowledgementDialog?.let(::scrubDialog)
+        activeAcknowledgementDialog = null
+    }
+
+    private fun clearVisibleCopies() {
+        if (::content.isInitialized) wipePluginViews(content)
+        if (::status.isInitialized) status.text = ""
+        clearRuleEditor()
+    }
+
+    private fun scrubDialog(dialog: AlertDialog) {
+        dialog.window?.decorView?.let(::wipePluginViews)
+        dialog.setOnShowListener(null)
+        dialog.setOnCancelListener(null)
+        dialog.setOnDismissListener(null)
+        dialog.setOnKeyListener(null)
+        dialog.setTitle("")
+        dialog.setMessage(null)
+        dialog.setView(null)
+        listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL).forEach { which ->
+            dialog.setButton(which, "", null as android.content.DialogInterface.OnClickListener?)
+        }
+        dialog.dismiss()
     }
 
     private fun metricRuleEditor(parent: LinearLayout, metricLabel: Int, rule: MachineAlertRule?): MetricRuleEditor {
@@ -473,7 +546,8 @@ class MachinesActivity : AppCompatActivity() {
     }
 
     private fun returnToDashboard() {
-        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        startActivity(destination.putOn(Intent(this, DashboardActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            NavigationTarget(NavigationTargetKind.SERVER_HOME, returnScope)))
         finish()
     }
 

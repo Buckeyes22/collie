@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.CollieApplication
+import com.lateapex.collie.AppContainer
 import com.lateapex.collie.R
 import com.lateapex.collie.data.AuthorityInvalidation
 import com.lateapex.collie.data.CipherEnvelope
@@ -24,6 +25,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,67 +36,144 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import java.util.concurrent.atomic.AtomicInteger
 
+class CredentialStorageRetirementFixtureApplication : com.lateapex.collie.LegacyCompatibilityTestApplication() {
+    private val faultCipher = CredentialRetirementFaultCipher()
+    private val failRegistryCommit = AtomicBoolean(false)
+    private var wrappedRegistryPreferences: SharedPreferences? = null
+    private val noEgressClient = OkHttpClient.Builder().addInterceptor {
+        throw IOException("Credential retirement response fixture must not open the network")
+    }.build()
+
+    override fun createContainer(): AppContainer = AppContainer(this, faultCipher, noEgressClient)
+
+    override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
+        val delegate = super.getSharedPreferences(name, mode)
+        if (name != com.lateapex.collie.data.EncryptedServerRegistryStore.PREFERENCES) return delegate
+        return wrappedRegistryPreferences ?: synchronized(this) {
+            wrappedRegistryPreferences ?: CommitFailurePreferences(delegate, failRegistryCommit).also {
+                wrappedRegistryPreferences = it
+            }
+        }
+    }
+
+    internal fun failNextRegistryEncryption() = faultCipher.failNextEncrypt.set(true)
+    internal fun failNextRegistryCommit() = failRegistryCommit.set(true)
+}
+
+private class CredentialRetirementFaultCipher : SecretCipher {
+    private val delegate = com.lateapex.collie.data.AgentFixtureCipher()
+    val failNextEncrypt = AtomicBoolean(false)
+    override fun encrypt(plaintext: ByteArray): CipherEnvelope {
+        if (failNextEncrypt.compareAndSet(true, false)) throw IllegalStateException("fixture registry cipher unavailable")
+        return delegate.encrypt(plaintext)
+    }
+    override fun decrypt(envelope: CipherEnvelope): ByteArray = delegate.decrypt(envelope)
+}
+
+private class CommitFailurePreferences(
+    private val delegate: SharedPreferences,
+    private val failNextCommit: AtomicBoolean,
+) : SharedPreferences by delegate {
+    override fun edit(): SharedPreferences.Editor = CommitFailureEditor(delegate.edit(), failNextCommit)
+}
+
+private class CommitFailureEditor(
+    private val delegate: SharedPreferences.Editor,
+    private val failNextCommit: AtomicBoolean,
+) : SharedPreferences.Editor {
+    override fun putString(key: String?, value: String?) = chain { putString(key, value) }
+    override fun putStringSet(key: String?, values: MutableSet<String>?) = chain { putStringSet(key, values) }
+    override fun putInt(key: String?, value: Int) = chain { putInt(key, value) }
+    override fun putLong(key: String?, value: Long) = chain { putLong(key, value) }
+    override fun putFloat(key: String?, value: Float) = chain { putFloat(key, value) }
+    override fun putBoolean(key: String?, value: Boolean) = chain { putBoolean(key, value) }
+    override fun remove(key: String?) = chain { remove(key) }
+    override fun clear() = chain { clear() }
+    override fun apply() = delegate.apply()
+    override fun commit(): Boolean = if (failNextCommit.compareAndSet(true, false)) false else delegate.commit()
+    private inline fun chain(action: SharedPreferences.Editor.() -> SharedPreferences.Editor): SharedPreferences.Editor {
+        delegate.action()
+        return this
+    }
+}
+
 @RunWith(RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = CredentialStorageRetirementFixtureApplication::class)
 class CredentialStorageRetirementTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(androidx.test.core.app.ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     private val app = ApplicationProvider.getApplicationContext<CollieApplication>()
     private val address = PaneAddress(Scope(), "w1:p1")
 
     @Test
     fun actualCipherAndCommitFailuresRetireViewsAndFreezeRetainedCurrentCredentials() {
         for (fault in listOf("cipher", "commit")) {
+            if (fault == "commit") {
+                legacyActivityFixture.close()
+                legacyActivityFixture = LegacyActivityFixture(app)
+            }
             val f = Fixture()
-            val original = app.container.repository
-            install(f.repository)
+            val owner = install(f.repository)
+            val intent = AgentIdentityActivity.intent(app, address)
+            owner.envelope(NavigationTarget(NavigationTargetKind.AGENT, address.scope, subjectId = address.paneId)).putOn(intent)
             val controller = Robolectric.buildActivity(AgentIdentityActivity::class.java,
-                AgentIdentityActivity.intent(app, address)).create().start().resume().visible()
+                intent).create().start().resume().visible()
+            val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
             val acknowledgements = AtomicInteger()
-            val registration = f.repository.onAuthorityInvalidated { acknowledgements.incrementAndGet() }
+            val registration = repository.onAuthorityInvalidated { acknowledgements.incrementAndGet() }
             try {
                 val activity = controller.get()
                 shadowOf(activity.mainLooper).idle()
                 assertTrue(text(activity.window.decorView).contains("private-current"))
-                assertTrue(runBlocking { f.repository.snapshot() } is ApiResult.Success)
-                assertTrue(f.repository.writesAllowed())
-                f.fault = fault
+                assertTrue(runBlocking { repository.snapshot() } is ApiResult.Success)
+                assertTrue(repository.writesAllowed())
+                if (fault == "cipher") (app as CredentialStorageRetirementFixtureApplication).failNextRegistryEncryption()
+                else (app as CredentialStorageRetirementFixtureApplication).failNextRegistryCommit()
                 f.refusal = true
-                assertTrue(runBlocking { f.repository.config() } is ApiResult.Failure)
+                assertTrue(runBlocking { repository.config() } is ApiResult.Failure)
                 shadowOf(activity.mainLooper).idle()
                 assertEquals(1, acknowledgements.get())
                 assertFalse(text(activity.window.decorView).contains("private-current"))
                 assertTrue(text(activity.window.decorView).contains(activity.getString(R.string.pairing_storage_retained)))
-                assertEquals(CredentialRetirementFailure.PERSISTENCE_FAILED, f.repository.credentialRetirementFailure)
-                assertTrue("failed removal retains the original encrypted custody", f.store.connection.value === f.old)
-                assertFalse(f.repository.writesAllowed())
-                assertFalse(f.repository.readSource.value is ReadSourceState.Live)
-                assertNull(f.repository.readContext())
-                assertTrue(runBlocking { f.repository.keys(address, listOf("Enter")) } is ApiResult.Failure)
+                assertEquals(CredentialRetirementFailure.PERSISTENCE_FAILED, repository.credentialRetirementFailure)
+                assertSame("failed registry retirement retains the exact original saved credential", f.old,
+                    app.container.serverRegistry.find(owner.serverId)?.activeConnection)
+                assertFalse(repository.writesAllowed())
+                assertFalse(repository.readSource.value is ReadSourceState.Live)
+                assertNull(repository.readContext())
+                assertTrue(runBlocking { repository.keys(address, listOf("Enter")) } is ApiResult.Failure)
                 f.fault = null
-                assertEquals(f.old.token, EncryptedConnectionStore(app, f.cipher, Json, app.container.originValidator).connection.value?.token)
-                assertTrue("a new optimistic snapshot cannot resurrect a known retired credential", runBlocking { f.repository.snapshot() } is ApiResult.Failure)
+                assertEquals(f.old.token, app.container.serverRegistry.find(owner.serverId)?.activeConnection?.token)
+                assertTrue("a new optimistic snapshot cannot resurrect a known retired credential", runBlocking { repository.snapshot() } is ApiResult.Failure)
                 assertEquals(0, f.posts.get())
             } finally {
                 registration.close()
                 controller.destroy()
-                install(original)
             }
         }
     }
 
     @Test
-    fun failedCipherRetirementCannotRemoveReplacementInstalledDuringActualWipeCallbacks() {
+    fun retirementCallbackCommittedSuccessorIsNotOverwrittenAndFreshActivityWorks() {
         val f = Fixture()
-        val original = app.container.repository
-        install(f.repository)
+        val owner = install(f.repository)
+        val intent = AgentIdentityActivity.intent(app, address)
+        owner.envelope(NavigationTarget(NavigationTargetKind.AGENT, address.scope, subjectId = address.paneId)).putOn(intent)
         val controller = Robolectric.buildActivity(AgentIdentityActivity::class.java,
-            AgentIdentityActivity.intent(app, address)).create().start().resume().visible()
+            intent).create().start().resume().visible()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
         val replacement = Connection(f.old.origin, "phone", "replacement-fixture-token")
+        val replacementResult = java.util.concurrent.atomic.AtomicReference<com.lateapex.collie.data.SavedCredentialReplacementResult?>()
         val callbacks = AtomicInteger()
-        val registration = f.repository.onReadContextInvalidated { reason ->
+        var successorOwner: SavedFixtureOwner? = null
+        var successorController: org.robolectric.android.controller.ActivityController<AgentIdentityActivity>? = null
+        val registration = repository.onReadContextInvalidated { reason ->
             if (reason == AuthorityInvalidation.PAIRING_RETIRED) {
-                assertTrue(f.store.connection.value === f.old)
-                assertEquals(CredentialRetirementFailure.PERSISTENCE_FAILED, f.repository.credentialRetirementFailure)
-                f.fault = null
-                f.store.save(replacement)
+                replacementResult.set(owner.replaceCredentialAfterPairingDemotion(replacement))
                 callbacks.incrementAndGet()
             }
         }
@@ -100,27 +181,40 @@ class CredentialStorageRetirementTest {
             val activity = controller.get()
             shadowOf(activity.mainLooper).idle()
             assertTrue(text(activity.window.decorView).contains("private-current"))
-            assertTrue(runBlocking { f.repository.snapshot() } is ApiResult.Success)
-            f.fault = "cipher"
+            assertTrue(runBlocking { repository.snapshot() } is ApiResult.Success)
             f.refusal = true
-            assertTrue(runBlocking { f.repository.config() } is ApiResult.Failure)
+            assertTrue(runBlocking { repository.config() } is ApiResult.Failure)
             assertEquals(1, callbacks.get())
-            assertTrue(f.store.connection.value === replacement)
+            val committedSuccessor = requireNotNull(replacementResult.get())
+            assertTrue(committedSuccessor.mutation is com.lateapex.collie.data.RegistryMutationResult.Committed)
+            assertSame(replacement, app.container.serverRegistry.find(owner.serverId)?.activeConnection)
             assertFalse(text(activity.window.decorView).contains("private-current"))
+
+            val successor = LegacyFixtureDependencies.captureCommittedSuccessor(
+                app.container, owner, committedSuccessor, replacement, f.api,
+            )
+            successorOwner = successor
+            // The original Activity proved refusal-triggered retirement. The independent explicit
+            // successor Activity now exercises the healthy replacement credential.
             f.refusal = false
-            assertTrue(runBlocking { f.repository.snapshot() } is ApiResult.Success)
-            assertNull(f.repository.credentialRetirementFailure)
-            assertNull(f.repository.accessFailure)
-            assertTrue(f.repository.writesAllowed())
-            val identity = runBlocking { f.repository.paneAgentIdentity(address) }
+            val successorIntent = AgentIdentityActivity.intent(app, address)
+            successor.envelope(NavigationTarget(NavigationTargetKind.AGENT, address.scope, subjectId = address.paneId)).putOn(successorIntent)
+            val freshController = Robolectric.buildActivity(AgentIdentityActivity::class.java, successorIntent)
+                .create().start().resume().visible()
+            successorController = freshController
+            val successorRepository = ActivityServerDestination.retain(freshController.get(), app.container).repository
+            assertEquals("a new Activity explicitly resolves the exact committed successor incarnation",
+                successor.credentialIncarnation, ActivityServerDestination.retain(freshController.get(), app.container).credentialIncarnation)
+            assertTrue(runBlocking { successorRepository.snapshot() } is ApiResult.Success)
+            val identity = runBlocking { successorRepository.paneAgentIdentity(address) }
             assertTrue(identity is ApiResult.Success)
             assertEquals("replacement-current", (identity as ApiResult.Success).value.agent)
-            assertEquals(replacement.token, EncryptedConnectionStore(app, f.cipher, Json, app.container.originValidator).connection.value?.token)
             assertEquals(0, f.posts.get())
         } finally {
             registration.close()
+            successorController?.pause()?.stop()?.destroy()
+            runCatching { successorOwner?.remove() }
             controller.destroy()
-            install(original)
         }
     }
 
@@ -212,7 +306,7 @@ class CredentialStorageRetirementTest {
             }
         }
         val store = EncryptedConnectionStore(app, cipher, Json, app.container.originValidator, failingPrefs).apply { save(old) }
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(
                 SnapshotResponse("fixture", device = DeviceAuthorization(true, "phone", true), agents = emptyList(),
                     shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1), 200)
@@ -235,8 +329,10 @@ class CredentialStorageRetirementTest {
         val repository = CollieRepository(api, store, app.container.originValidator)
     }
 
-    private fun install(repository: CollieRepository) {
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository)
+    private fun install(repository: CollieRepository): SavedFixtureOwner {
+        val owner = legacyActivityFixture.installRepository(repository)
+        repository.dispose()
+        return owner
     }
     private fun text(view: View): String = when (view) {
         is TextView -> view.text.toString()

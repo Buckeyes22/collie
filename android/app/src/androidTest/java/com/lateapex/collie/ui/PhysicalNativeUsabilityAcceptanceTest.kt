@@ -49,11 +49,14 @@ import org.junit.runner.RunWith
 /** Physical checks for native theme, IME, large-text, and TalkBack behavior on a paired stock pane. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalNativeUsabilityAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private data class Live(
         val app: CollieApplication,
         val connection: Connection,
         val actor: ScopedReadContext,
         val address: PaneAddress,
+        val owner: PhysicalFixturePaths.Owner,
     )
 
     @Test
@@ -72,7 +75,7 @@ class PhysicalNativeUsabilityAcceptanceTest {
         } finally {
             selectTheme(live.app, preferences, originalTheme)
         }
-        assertTrue("Physical usability checks must preserve the original paired connection", live.app.container.connectionStore.connection.value === live.connection)
+        assertTrue("Physical usability checks must preserve the original paired connection", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
     }
 
     @Test
@@ -93,7 +96,16 @@ class PhysicalNativeUsabilityAcceptanceTest {
         serviceInfo.flags = previousFlags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         automation.serviceInfo = serviceInfo
         try {
-            ActivityScenario.launch(MainActivity::class.java).use { main ->
+            ActivityScenario.launch<DashboardActivity>(PhysicalFixturePaths.ownedIntent(
+                Intent(live.app, DashboardActivity::class.java), live.owner,
+                NavigationTarget(NavigationTargetKind.SERVER_HOME, live.address.scope),
+            )).use { main ->
+                main.onActivity { PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, live.address.scope), null) }
+                assertNotNull("The live dashboard exposes its actual Settings action to accessibility",
+                    awaitNode(automation, live.app.resources.getResourceName(R.id.settings_button)))
+                main.onActivity { PhysicalFixturePaths.assertDashboardActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, live.address.scope)) }
                 activateNode(
                     automation,
                     live.app.resources.getResourceName(R.id.settings_button),
@@ -117,7 +129,8 @@ class PhysicalNativeUsabilityAcceptanceTest {
                     automation,
                     live.app.resources.getResourceName(R.id.pane_title),
                 ))
-                assertCurrentLivePane(live)
+                val originalPane = assertCurrentLivePane(live)
+                assertTrue("TalkBack Back retains the exact accepted Pane actor before its gesture", originalPane.first.isCurrent(originalPane.second))
                 activateNode(
                     automation,
                     live.app.resources.getResourceName(R.id.back_button),
@@ -127,12 +140,17 @@ class PhysicalNativeUsabilityAcceptanceTest {
                     automation,
                     live.app.resources.getResourceName(R.id.settings_button),
                 ))
+                val retiredDeadline = SystemClock.uptimeMillis() + WAIT_MS
+                while (originalPane.first.isCurrent(originalPane.second) && SystemClock.uptimeMillis() < retiredDeadline) SystemClock.sleep(50)
+                assertTrue("TalkBack Back disposes the original Pane lane without retargeting its accepted actor", !originalPane.first.isCurrent(originalPane.second))
+                main.onActivity { PhysicalFixturePaths.assertDashboardActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, live.address.scope)) }
             }
         } finally {
             serviceInfo.flags = previousFlags
             automation.serviceInfo = serviceInfo
         }
-        assertTrue("TalkBack interaction must preserve the original paired connection", live.app.container.connectionStore.connection.value === live.connection)
+        assertTrue("TalkBack interaction must preserve the original paired connection", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
     }
 
     private fun live(): Live {
@@ -148,12 +166,13 @@ class PhysicalNativeUsabilityAcceptanceTest {
         assertEquals("Physical usability acceptance requires the controlled stock pane", CONTROLLED_PANE_ID, paneId)
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Physical usability acceptance requires the isolated completion app", app.packageName.endsWith(".completiontest"))
-        val connection = app.container.connectionStore.connection.value
+        val owner = PhysicalFixturePaths.captureOwner(app, expectedOrigin.value)
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("The existing completion pairing must be installed", connection?.isPaired == true)
         val paired = requireNotNull(connection)
         assertEquals("The existing pairing must match the exact completion mount", expectedOrigin, paired.origin)
 
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val scope = Scope(
             host = args.getString("liveHost")?.trim()?.takeIf(String::isNotEmpty),
             session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
@@ -171,7 +190,7 @@ class PhysicalNativeUsabilityAcceptanceTest {
             (data.shellPanes + data.agents).any { it.paneId == CONTROLLED_PANE_ID && it.host == scope.host && it.session == scope.session && (it.agent == "shell" || it.kind == "shell") },
         )
         assertTrue("Large-font acceptance requires the parent-configured 2x system font scale", app.resources.configuration.fontScale >= 1.8f)
-        return Live(app, paired, captured, address)
+        return Live(app, paired, captured, address, owner)
     }
 
     private fun selectTheme(
@@ -215,6 +234,11 @@ class PhysicalNativeUsabilityAcceptanceTest {
     private fun assertPaneChromeAndKeyboard(live: Live, mode: NativePreferences.ThemeMode) {
         ActivityScenario.launch<PaneActivity>(paneIntent(live)).use { scenario ->
             awaitLivePaneInputReady(live, scenario)
+            scenario.onActivity { activity ->
+                val actor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+                PhysicalFixturePaths.assertActivityOwner(activity, live.owner,
+                    NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId), actor)
+            }
             var originalDraft = ""
             scenario.onActivity { activity ->
                 val back = activity.findViewById<View>(R.id.back_button)
@@ -262,7 +286,7 @@ class PhysicalNativeUsabilityAcceptanceTest {
         val deadline = SystemClock.uptimeMillis() + WAIT_MS
         var ready = false
         while (!ready && SystemClock.uptimeMillis() < deadline) {
-            assertTrue("The original completion pairing must remain installed during pane load", live.app.container.connectionStore.connection.value === live.connection)
+            assertTrue("The original completion pairing must remain installed during pane load", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
             scenario.onActivity { activity ->
                 val reply = activity.findViewById<EditText>(R.id.reply_input)
                 ready = activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID) == live.address.paneId &&
@@ -277,19 +301,39 @@ class PhysicalNativeUsabilityAcceptanceTest {
         assertCurrentLivePane(live)
     }
 
-    private fun assertCurrentLivePane(live: Live) {
-        // PaneViewModel selects the pane subject during native navigation, advancing the
-        // navigation generation. Capture the new read actor only after the actual pane is
-        // visible; never reuse the pre-navigation actor for this confirmation read.
-        val admittedActor = live.app.container.repository.readContext(live.address.scope, live.address.paneId)
-        assertNotNull("The current native pane must admit a fresh exact-scope actor", admittedActor)
+    private fun assertCurrentLivePane(live: Live): Pair<com.lateapex.collie.data.CollieRepository, ScopedReadContext> {
+        var actualPaneRepository: com.lateapex.collie.data.CollieRepository? = null
+        var actualPaneActor: ScopedReadContext? = null
+        val deadline = SystemClock.uptimeMillis() + WAIT_MS
+        while (actualPaneActor == null && SystemClock.uptimeMillis() < deadline) {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val pane = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+                    .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED).filterIsInstance<PaneActivity>().singleOrNull()
+                if (pane != null) {
+                    val accepted = PhysicalFixturePaths.existingViewModel(pane, PaneViewModel::class.java).state.value.paneReadContext
+                    if (accepted != null && PhysicalFixturePaths.isCurrentActivityActor(pane, accepted)) {
+                        PhysicalFixturePaths.assertActivityOwner(pane, live.owner,
+                            NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId), accepted)
+                        actualPaneRepository = PhysicalFixturePaths.existingActivityDestination(pane).repository
+                        actualPaneActor = accepted
+                    }
+                }
+            }
+            if (actualPaneActor == null) SystemClock.sleep(100)
+        }
+        val uiRepository = requireNotNull(actualPaneRepository)
+        val uiActor = requireNotNull(actualPaneActor) { "The actual resumed Pane must admit its exact original owner actor" }
+        // Direct snapshot evidence uses its separate backend lane. It cannot substitute for
+        // the actual UI actor/repository retained above through the TalkBack gesture.
+        val admittedActor = PhysicalFixturePaths.repository(live.app).readContext(live.address.scope, live.address.paneId)
+        assertNotNull("The separate backend verification lane must admit an exact-scope actor", admittedActor)
         val actor = requireNotNull(admittedActor)
         assertEquals("The fresh actor must remain scoped to the controlled pane host/session", live.address.scope, actor.key.scope)
         assertEquals("The fresh actor must be scoped to the controlled pane subject", live.address.paneId, actor.key.subjectIdentity)
-        assertTrue("The fresh native pane actor must be current", live.app.container.repository.isCurrent(actor))
-        val result = runBlocking { live.app.container.repository.snapshot(live.address.scope, actor) }
+        assertTrue("The independent backend verification actor must be current", PhysicalFixturePaths.repository(live.app).isCurrent(actor))
+        val result = runBlocking { PhysicalFixturePaths.repository(live.app).snapshot(live.address.scope, actor) }
         assertTrue("The exact pane must remain readable under its fresh native actor", result is ApiResult.Success)
-        assertTrue("The fresh native pane actor must remain current after the read", live.app.container.repository.isCurrent(actor))
+        assertTrue("The independent backend verification actor remains current after the read", PhysicalFixturePaths.repository(live.app).isCurrent(actor))
         val snapshot = (result as ApiResult.Success).value
         assertTrue(
             "The exact controlled stock pane must still be present after native loading",
@@ -298,7 +342,9 @@ class PhysicalNativeUsabilityAcceptanceTest {
                     it.session == live.address.scope.session && (it.agent == "shell" || it.kind == "shell")
             },
         )
-        assertTrue("The original completion pairing must remain installed after pane admission", live.app.container.connectionStore.connection.value === live.connection)
+        assertTrue("The original completion pairing must remain installed after pane admission", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
+        assertTrue("Independent backend verification preserves actual original Pane admission", uiRepository.isCurrent(uiActor))
+        return uiRepository to uiActor
     }
 
     private fun awaitImeAndComposer(scenario: ActivityScenario<PaneActivity>) {
@@ -340,12 +386,13 @@ class PhysicalNativeUsabilityAcceptanceTest {
         assertTrue("Physical IME must be visible and leave the focused composer inside the usable window", visible)
     }
 
-    private fun paneIntent(live: Live) = Intent(live.app, PaneActivity::class.java)
+    private fun paneIntent(live: Live) = PhysicalFixturePaths.ownedIntent(Intent(live.app, PaneActivity::class.java)
         .putExtra(PaneActivity.EXTRA_PANE_ID, live.address.paneId)
         .putExtra(PaneActivity.EXTRA_HOST, live.address.scope.host)
         .putExtra(PaneActivity.EXTRA_SESSION, live.address.scope.session)
         .putExtra(PaneActivity.EXTRA_AGENT, "shell")
-        .putExtra(PaneActivity.EXTRA_TITLE, "Controlled stock shell")
+        .putExtra(PaneActivity.EXTRA_TITLE, "Controlled stock shell"), live.owner,
+        NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId))
 
     private fun hasMonospaceMetrics(view: TextView): Boolean {
         val sample = "iiiiWWWW0123456789"

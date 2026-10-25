@@ -21,8 +21,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlin.coroutines.coroutineContext
 
 sealed interface ScopedImageResult {
@@ -47,6 +45,7 @@ class ScopedImageLoader(
     private val repository: CollieRepository,
     private val maxCacheBytes: Int = 8 * 1024 * 1024,
     private val maxResidentBytes: Int = 24 * 1024 * 1024,
+    private val sharedBudget: ScopedImageBudget = ScopedImageBudget(maxResidentBytes.toLong(), maxCacheBytes.toLong()),
 ) : AutoCloseable {
     private val lock = Any()
     private val main = Handler(Looper.getMainLooper())
@@ -59,7 +58,6 @@ class ScopedImageLoader(
     }
     private val actorListeners = CopyOnWriteArrayList<ActorListener>()
     private val retirementListeners = CopyOnWriteArrayList<() -> Unit>()
-    private val decodeSlots = Semaphore(2)
     private val entries = mutableMapOf<CacheKey, CachedBitmap>()
     private val cache = LinkedHashMap<CacheKey, CachedBitmap>(16, 0.75f, true)
     private var residentBytes = 0
@@ -74,7 +72,10 @@ class ScopedImageLoader(
     private val storeObservation = repository.onCommittedConnectionChanged { retireOriginalActors() }
     @Volatile private var closed = false
 
-    init { require(maxCacheBytes > 0 && maxResidentBytes >= maxCacheBytes) }
+    init {
+        require(maxCacheBytes > 0 && maxResidentBytes >= maxCacheBytes)
+        require(sharedBudget.maxResidentBytes >= maxResidentBytes && sharedBudget.maxCacheBytes >= maxCacheBytes)
+    }
 
     fun onRetired(listener: () -> Unit): AutoCloseable {
         retirementListeners += listener
@@ -98,6 +99,9 @@ class ScopedImageLoader(
     internal fun committedBitmapBytesForTest(): Long = synchronized(lock) { residentBytes.toLong() }
     internal fun pendingDeliveriesForTest(): Int = synchronized(lock) { pendingDeliveries }
 
+    /** Local diagnostics remain useful while the injected budget reports the phone-wide total. */
+    internal fun sharedResidentBytesForTest(): Long = sharedBudget.residentAndReservedBytesForTest()
+
     fun load(
         context: ScopedReadContext?,
         reference: String?,
@@ -119,7 +123,7 @@ class ScopedImageLoader(
             var pendingReadyLease: ScopedImageLease? = null
             fun ready(lease: ScopedImageLease) = ScopedImageResult.Ready(lease).also { pendingReadyLease = lease }
             val result = try {
-                decodeSlots.withPermit {
+                sharedBudget.withDecodePermit {
                     if (!isGenerationCurrent(requestRetirementGeneration)) throw StaleImage()
                     val parsed = fileRequest?.let { ImageReference.File(it) } ?: parse(reference!!, context) ?: throw RefusedImage()
                     if (!isGenerationCurrent(requestRetirementGeneration) || !repository.isCurrent(context)) throw StaleImage()
@@ -162,27 +166,20 @@ class ScopedImageLoader(
                         val sample = sampleSize(bounds.first, bounds.second, width, height)
                         if (!isGenerationCurrent(requestRetirementGeneration) || !repository.isCurrent(context)) throw StaleImage()
                         val reservation = reserveBytes(estimateBytes(bounds.first, bounds.second, sample)) ?: throw MemoryBudgetExceeded()
-                        var reservationHeld = true
-                        fun releaseReservationOnce() {
-                            if (reservationHeld) {
-                                releaseReservation(reservation)
-                                reservationHeld = false
-                            }
-                        }
                         val bitmap = try { decode(bytes, mime, sample) }
-                        catch (error: Throwable) { releaseReservationOnce(); throw error }
-                            ?: run { releaseReservationOnce(); throw UnsupportedImage() }
+                        catch (error: Throwable) { reservation.release(); throw error }
+                            ?: run { reservation.release(); throw UnsupportedImage() }
                         try {
                             if (!isGenerationCurrent(requestRetirementGeneration) || !repository.isCurrent(context)) {
                                 bitmap.recycle()
-                                releaseReservationOnce()
+                                reservation.release()
                                 throw StaleImage()
                             }
                             val committed = try {
                                 synchronized(lock) {
                                     if (closed || cancelled.get() || retirementGeneration != requestRetirementGeneration || !repository.isCurrent(context)) {
                                         null
-                                    } else if (bitmap.allocationByteCount > reservation) {
+                                    } else if (bitmap.allocationByteCount.toLong() > reservation.bytes) {
                                         null
                                     } else {
                                         val existingAfterDecode = if (cacheAllowed) entries[key] else null
@@ -190,8 +187,7 @@ class ScopedImageLoader(
                                             if (existingAfterDecode.retired || existingAfterDecode.mime != mime) null else {
                                                 if (existingAfterDecode.cached) {
                                                     cache.remove(key)
-                                                    cachedBytes -= existingAfterDecode.bytes
-                                                    existingAfterDecode.cached = false
+                                                    leaveCache(existingAfterDecode)
                                                 }
                                                 existingAfterDecode.references++
                                                 lease(key, existingAfterDecode) to false
@@ -199,24 +195,43 @@ class ScopedImageLoader(
                                         } else {
                                             // Atomically exchange the conservative reservation for
                                             // actual resident accounting before exposing this bitmap.
-                                            reservedBytes -= reservation
-                                            reservationHeld = false
-                                            val effectiveKey = if (cacheAllowed) key else key.copy(content = "${key.content}:uncached:${java.util.UUID.randomUUID()}")
-                                            val entry = CachedBitmap(bitmap, mime, bitmap.allocationByteCount, references = 1, cacheable = cacheAllowed, actor = context)
-                                            entries[effectiveKey] = entry
-                                            residentBytes += entry.bytes
-                                            lease(effectiveKey, entry) to true
+                                            val charge = reservation.commitLocked(bitmap.allocationByteCount.toLong())
+                                            if (charge == null) null else {
+                                                var publishedKey: CacheKey? = null
+                                                var publishedEntry: CachedBitmap? = null
+                                                var localCounted = false
+                                                try {
+                                                    val effectiveKey = if (cacheAllowed) key else key.copy(content = "${key.content}:uncached:${java.util.UUID.randomUUID()}")
+                                                    val entry = CachedBitmap(bitmap, mime, bitmap.allocationByteCount, references = 1, cacheable = cacheAllowed, actor = context, charge = charge)
+                                                    val result = lease(effectiveKey, entry) to true
+                                                    publishedKey = effectiveKey
+                                                    publishedEntry = entry
+                                                    entries[effectiveKey] = entry
+                                                    residentBytes += entry.bytes
+                                                    localCounted = true
+                                                    result
+                                                } catch (error: Throwable) {
+                                                    if (publishedKey != null && publishedEntry != null && entries.remove(publishedKey, publishedEntry) && localCounted) {
+                                                        residentBytes -= publishedEntry.bytes
+                                                    }
+                                                    // The budget charge follows the allocation: recycle first,
+                                                    // then release the token, even on publication failure.
+                                                    if (!bitmap.isRecycled) bitmap.recycle()
+                                                    charge.close()
+                                                    throw error
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             } catch (error: Throwable) {
                                 bitmap.recycle()
-                                releaseReservationOnce()
+                                reservation.release()
                                 throw error
                             }
                             if (committed == null) {
                                 bitmap.recycle()
-                                releaseReservationOnce()
+                                reservation.release()
                                 if (!isGenerationCurrent(requestRetirementGeneration) || !repository.isCurrent(context)) throw StaleImage()
                                 throw MemoryBudgetExceeded()
                             }
@@ -224,11 +239,11 @@ class ScopedImageLoader(
                                 // A second concurrent decode found an existing cache entry. Keep
                                 // its reservation charged until its duplicate allocation is gone.
                                 bitmap.recycle()
-                                releaseReservationOnce()
+                                reservation.release()
                             }
                             ready(committed.first)
                         } finally {
-                            releaseReservationOnce()
+                            reservation.release()
                         }
                     }
                 }
@@ -308,8 +323,7 @@ class ScopedImageLoader(
                     entry.retired = true
                     if (entry.cached) {
                         cache.remove(key)
-                        cachedBytes -= entry.bytes
-                        entry.cached = false
+                        leaveCache(entry)
                     }
                 }
             }
@@ -407,33 +421,72 @@ class ScopedImageLoader(
         return rowBytes * height
     }
 
-    private fun reserveBytes(bytes: Long): Long? = synchronized(lock) {
-        if (closed || bytes <= 0 || bytes > maxResidentBytes) return@synchronized null
-        while (residentBytes.toLong() + reservedBytes + bytes > maxResidentBytes) {
+    private fun reserveBytes(bytes: Long): LocalReservation? = synchronized(lock) {
+        if (closed || bytes <= 0 || bytes > maxResidentBytes.toLong()) return@synchronized null
+        var admitted: LocalReservation? = null
+        while (admitted == null) {
+            val localAtCapacity = residentBytes.toLong() + reservedBytes + bytes > maxResidentBytes
+            val reservation = if (localAtCapacity) null else sharedBudget.reserve(bytes)
+            if (reservation != null) {
+                reservedBytes += bytes
+                admitted = LocalReservation(bytes, reservation)
+                continue
+            }
+            // A local zero-reference bitmap can be dropped to make room under the aggregate cap.
+            // Another loader's cache stays untouched; no cross-owner callback or eviction is needed.
             val victim = cache.entries.firstOrNull { it.value.references == 0 } ?: return@synchronized null
             cache.remove(victim.key)
-            victim.value.cached = false
-            cachedBytes -= victim.value.bytes
+            leaveCache(victim.value)
             removeEntry(victim.key, victim.value)
         }
-        reservedBytes += bytes
-        bytes
+        admitted
     }
 
-    private fun releaseReservation(bytes: Long) = synchronized(lock) {
-        reservedBytes = (reservedBytes - bytes).coerceAtLeast(0)
+    private inner class LocalReservation(
+        val bytes: Long,
+        private val budgetReservation: ScopedImageBudget.Reservation,
+    ) {
+        private var held = true
+
+        fun release() = synchronized(lock) { releaseLocked() }
+
+        fun releaseLocked() {
+            if (held) {
+                held = false
+                reservedBytes -= bytes
+                budgetReservation.close()
+            }
+        }
+
+        /** Caller holds the loader lock, preserving the loader → budget lock order. */
+        fun commitLocked(actualBytes: Long): ScopedImageBudget.ResidentCharge? {
+            if (!held) return null
+            val charge = budgetReservation.commit(actualBytes)
+            held = false
+            reservedBytes -= bytes
+            return charge
+        }
     }
 
     private fun isGenerationCurrent(expected: Long): Boolean = synchronized(lock) {
         !closed && retirementGeneration == expected
     }
 
-    private fun trimCache() {
-        while (cachedBytes > maxCacheBytes && cache.isNotEmpty()) {
+    private fun leaveCache(entry: CachedBitmap) {
+        if (entry.cached) {
+            entry.cached = false
+            cachedBytes -= entry.bytes
+            entry.cacheAdmission?.close()
+            entry.cacheAdmission = null
+        }
+    }
+
+    /** Make local LRU room before requesting aggregate admission, as the legacy cache did. */
+    private fun makeLocalCacheRoom(incomingBytes: Int) {
+        while (cachedBytes.toLong() + incomingBytes > maxCacheBytes && cache.isNotEmpty()) {
             val eldest = cache.entries.first()
             cache.remove(eldest.key)
-            eldest.value.cached = false
-            cachedBytes -= eldest.value.bytes
+            leaveCache(eldest.value)
             if (eldest.value.references == 0) removeEntry(eldest.key, eldest.value)
         }
     }
@@ -443,11 +496,12 @@ class ScopedImageLoader(
             check(entry.references == 0) { "cannot remove a bitmap while a view lease is active" }
             residentBytes -= entry.bytes
             if (!entry.bitmap.isRecycled) entry.bitmap.recycle()
+            check(entry.bitmap.isRecycled) { "bitmap must be recycled before releasing its resident charge" }
+            entry.charge.close()
         }
         if (entry.cached) {
             cache.remove(key)
-            cachedBytes -= entry.bytes
-            entry.cached = false
+            leaveCache(entry)
         }
     }
 
@@ -461,8 +515,7 @@ class ScopedImageLoader(
         if (closed || entry.retired || entries[key] !== entry) return@synchronized null
         if (entry.cached) {
             cache.remove(key)
-            cachedBytes -= entry.bytes
-            entry.cached = false
+            leaveCache(entry)
         }
         entry.references++
         lease(key, entry)
@@ -479,10 +532,16 @@ class ScopedImageLoader(
         if (entry.references > 0) entry.references--
         if (entry.references == 0 && !entry.cached) {
             if (!entry.retired && entry.cacheable && entry.bytes <= maxCacheBytes) {
-                entry.cached = true
-                cache[key] = entry
-                cachedBytes += entry.bytes
-                trimCache()
+                makeLocalCacheRoom(entry.bytes)
+                val admission = sharedBudget.tryAdmitCache(entry.bytes.toLong())
+                if (admission != null) {
+                    entry.cacheAdmission = admission
+                    entry.cached = true
+                    cache[key] = entry
+                    cachedBytes += entry.bytes
+                } else {
+                    removeEntry(key, entry)
+                }
             } else removeEntry(key, entry)
         }
     }
@@ -518,6 +577,8 @@ class ScopedImageLoader(
         var retired: Boolean = false,
         val cacheable: Boolean = true,
         val actor: ScopedReadContext,
+        val charge: ScopedImageBudget.ResidentCharge,
+        var cacheAdmission: ScopedImageBudget.CacheAdmission? = null,
     )
     private class MissingImage : Exception()
     private class ImageUnavailable : Exception()

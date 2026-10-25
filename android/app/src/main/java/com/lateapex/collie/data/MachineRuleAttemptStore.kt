@@ -7,6 +7,7 @@ import com.lateapex.collie.network.isValidMachineId
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
 
 @Serializable
 enum class MachineRuleAttemptState { pending, unknown }
@@ -21,6 +22,8 @@ data class MachineRuleAttempt(
     val machineIncarnation: String,
     val rulesRevision: String,
     val state: MachineRuleAttemptState = MachineRuleAttemptState.pending,
+    /** Inert saved-server routing captured with the admitted attempt; never replay authority. */
+    val savedServerRoute: SavedServerCustodyRoute? = null,
     /** True when memory treats an inactive durable PENDING row as UNKNOWN after same-process contention. */
     @Transient val durablePendingWarning: Boolean = false,
 ) {
@@ -46,20 +49,54 @@ interface MachineRuleAttemptStore {
     /** Null means encrypted custody is unavailable; an empty list means no unresolved attempt. */
     fun unresolved(ownerDigest: String, connectionIncarnation: String, machineId: String): List<MachineRuleAttempt>?
 
+    /** Route-specific reads keep sibling saved destinations separate while sharing the row budget. */
+    fun unresolved(route: SavedServerCustodyRoute, machineId: String? = null): List<MachineRuleAttempt>? {
+        val rows = if (machineId == null) unresolved(route.ownerHash, route.credentialIncarnation)
+            else unresolved(route.ownerHash, route.credentialIncarnation, machineId)
+        return rows?.filter { it.savedServerRoute == route }
+    }
+
     /** Encrypts outside locks, then commits pending through original-actor final admission. */
     fun reserve(attempt: MachineRuleAttempt, finalCommit: MachineRuleAttemptFinalCommit): MachineRuleAttemptReservation
+
+    fun reserve(route: SavedServerCustodyRoute, attempt: MachineRuleAttempt,
+        finalCommit: MachineRuleAttemptFinalCommit): MachineRuleAttemptReservation {
+        if (attempt.savedServerRoute != null && attempt.savedServerRoute != route) return MachineRuleAttemptReservation.Unavailable
+        return reserve(attempt.copy(savedServerRoute = route), finalCommit)
+    }
 
     /** Preserve uncertainty under this exact original owner and attempt, including after retirement. */
     fun markUnknown(ownerDigest: String, connectionIncarnation: String, attemptId: String): Boolean
 
+    fun markUnknown(route: SavedServerCustodyRoute, attemptId: String): Boolean {
+        val row = unresolved(route)?.singleOrNull { it.attemptId == attemptId } ?: return false
+        return markUnknown(row.ownerDigest, row.connectionIncarnation, attemptId)
+    }
+
     /** End the exact process-local dispatch before best-effort durable UNKNOWN publication. */
     fun finishLive(ownerDigest: String, connectionIncarnation: String, attemptId: String): Boolean
+
+    fun finishLive(route: SavedServerCustodyRoute, attemptId: String): Boolean {
+        val row = unresolved(route)?.singleOrNull { it.attemptId == attemptId } ?: return false
+        return finishLive(row.ownerDigest, row.connectionIncarnation, attemptId)
+    }
 
     /** Clear a known terminal response through original-actor final admission. */
     fun settleKnown(ownerDigest: String, connectionIncarnation: String, attemptId: String, finalCommit: MachineRuleAttemptFinalCommit): Boolean
 
+    fun settleKnown(route: SavedServerCustodyRoute, attemptId: String, finalCommit: MachineRuleAttemptFinalCommit): Boolean {
+        val row = unresolved(route)?.singleOrNull { it.attemptId == attemptId } ?: return false
+        return settleKnown(row.ownerDigest, row.connectionIncarnation, attemptId, finalCommit)
+    }
+
     /** Clear an UNKNOWN only after the user reviewed a fresh authorized census and acknowledged risk. */
     fun acknowledgeReviewed(ownerDigest: String, connectionIncarnation: String, attemptId: String, finalCommit: MachineRuleAttemptFinalCommit): Boolean
+
+    fun acknowledgeReviewed(route: SavedServerCustodyRoute, attemptId: String,
+        finalCommit: MachineRuleAttemptFinalCommit): Boolean {
+        val row = unresolved(route)?.singleOrNull { it.attemptId == attemptId } ?: return false
+        return acknowledgeReviewed(row.ownerDigest, row.connectionIncarnation, attemptId, finalCommit)
+    }
 }
 
 /** AES/GCM custody using a dedicated Keystore alias supplied by the application container. */
@@ -71,6 +108,8 @@ class EncryptedMachineRuleAttemptStore(
 ) : MachineRuleAttemptStore {
     private val preferences = preferencesOverride
         ?: context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private val migration = StartupMutationState(context, "machine-rules", cipher)
+    internal val startupMigrationStateForTesting get() = migration
     private val journalMonitor = Any()
     private val records = linkedMapOf<String, MachineRuleAttempt>()
     /** Exact live tuples exist only in memory and are bounded by the 64 persisted attempt rows. */
@@ -84,7 +123,7 @@ class EncryptedMachineRuleAttemptStore(
         // Construction is single-threaded. Decode and possible pending->unknown re-encryption happen
         // before publishing this instance, and never while holding the journal monitor.
         try {
-            val encoded = preferences.getString(RECORD, null)
+            val encoded = migration.read(RECORD) { preferences.getString(RECORD, null) }
             val decoded = if (encoded == null) emptyList() else decode(encoded)
             val recovered = decoded.map { row ->
                 if (row.state == MachineRuleAttemptState.pending) row.copy(state = MachineRuleAttemptState.unknown) else row
@@ -92,7 +131,7 @@ class EncryptedMachineRuleAttemptStore(
             if (recovered != decoded) {
                 when (val prepared = prepare(recovered.associateByTo(linkedMapOf()) { it.attemptId })) {
                     is Preparation.Ready -> {
-                        if (!preferences.edit().putString(RECORD, prepared.encoded).commit()) unavailable = true
+                        if (!migration.write(mapOf(RECORD to prepared.encoded)) { preferences.edit().putString(RECORD, prepared.encoded).commit() }) unavailable = true
                         else version = 1L
                     }
                     Preparation.TooLarge, Preparation.Failed -> unavailable = true
@@ -109,22 +148,42 @@ class EncryptedMachineRuleAttemptStore(
 
     override fun unresolved(ownerDigest: String, connectionIncarnation: String): List<MachineRuleAttempt>? = synchronized(journalMonitor) {
         if (!validOwner(ownerDigest, connectionIncarnation) || unavailable) return@synchronized null
-        records.values.filter { it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation }.map(::project)
+        records.values.filter { it.savedServerRoute == null && it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation }.map(::project)
     }
 
     override fun unresolved(ownerDigest: String, connectionIncarnation: String, machineId: String): List<MachineRuleAttempt>? = synchronized(journalMonitor) {
         if (!validOwner(ownerDigest, connectionIncarnation) || !isValidMachineId(machineId) || unavailable) return@synchronized null
         records.values.filter {
-            it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation && it.machineId == machineId
+            it.savedServerRoute == null && it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation && it.machineId == machineId
+        }.map(::project)
+    }
+
+    override fun unresolved(route: SavedServerCustodyRoute, machineId: String?): List<MachineRuleAttempt>? = synchronized(journalMonitor) {
+        if (!validRoute(route) || machineId != null && !isValidMachineId(machineId) || unavailable) return@synchronized null
+        records.values.filter {
+            it.savedServerRoute == route && it.ownerDigest == route.ownerHash &&
+                it.connectionIncarnation == route.credentialIncarnation && (machineId == null || it.machineId == machineId)
         }.map(::project)
     }
 
     override fun reserve(attempt: MachineRuleAttempt, finalCommit: MachineRuleAttemptFinalCommit): MachineRuleAttemptReservation {
+        if (attempt.savedServerRoute != null) return MachineRuleAttemptReservation.Unavailable
+        return reserveExact(attempt, finalCommit)
+    }
+
+    override fun reserve(route: SavedServerCustodyRoute, attempt: MachineRuleAttempt,
+        finalCommit: MachineRuleAttemptFinalCommit): MachineRuleAttemptReservation {
+        if (!validRoute(route) || attempt.savedServerRoute != null && attempt.savedServerRoute != route) return MachineRuleAttemptReservation.Unavailable
+        return reserveExact(attempt.copy(savedServerRoute = route), finalCommit)
+    }
+
+    private fun reserveExact(attempt: MachineRuleAttempt, finalCommit: MachineRuleAttemptFinalCommit): MachineRuleAttemptReservation {
         if (!valid(attempt)) return MachineRuleAttemptReservation.Unavailable
         val snapshot = snapshot() ?: return MachineRuleAttemptReservation.Unavailable
         if (snapshot.rows.values.any {
                 it.ownerDigest == attempt.ownerDigest && it.connectionIncarnation == attempt.connectionIncarnation &&
-                    it.machineId == attempt.machineId
+                    it.machineId == attempt.machineId && (it.savedServerRoute == null ||
+                        attempt.savedServerRoute == null || it.savedServerRoute == attempt.savedServerRoute)
             }) return MachineRuleAttemptReservation.Unresolved
         if (snapshot.rows.containsKey(attempt.attemptId) || snapshot.rows.size >= MAX_ROWS ||
             synchronized(journalMonitor) { attempt.attemptId in usedAttemptIds }) return MachineRuleAttemptReservation.Unavailable
@@ -137,13 +196,21 @@ class EncryptedMachineRuleAttemptStore(
     }
 
     override fun markUnknown(ownerDigest: String, connectionIncarnation: String, attemptId: String): Boolean {
-        if (!validOwner(ownerDigest, connectionIncarnation) || !ATTEMPT_ID.matches(attemptId)) return false
+        return markUnknownExact(ownerDigest, connectionIncarnation, attemptId, null)
+    }
+
+    override fun markUnknown(route: SavedServerCustodyRoute, attemptId: String): Boolean =
+        markUnknownExact(route.ownerHash, route.credentialIncarnation, attemptId, route)
+
+    private fun markUnknownExact(ownerDigest: String, connectionIncarnation: String, attemptId: String,
+        route: SavedServerCustodyRoute?): Boolean {
+        if (!validOwner(ownerDigest, connectionIncarnation) || route != null && !validRoute(route) || !ATTEMPT_ID.matches(attemptId)) return false
         // A concurrent mutation invalidates a prepared candidate. Re-snapshot and re-encrypt the
         // exact operation so a concurrent successor's rows are preserved, never overwritten.
         repeat(RETRY_LIMIT) {
             val snapshot = snapshot() ?: return false
             val row = snapshot.rows[attemptId]?.takeIf {
-                it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation
+                it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation && it.savedServerRoute == route
             } ?: return false
             if (synchronized(journalMonitor) { live[attemptId] == tuple(row) }) return false
             if (row.state == MachineRuleAttemptState.unknown) return true
@@ -160,8 +227,16 @@ class EncryptedMachineRuleAttemptStore(
     }
 
     override fun finishLive(ownerDigest: String, connectionIncarnation: String, attemptId: String): Boolean = synchronized(journalMonitor) {
-        if (!validOwner(ownerDigest, connectionIncarnation) || !ATTEMPT_ID.matches(attemptId) || unavailable) return@synchronized false
-        val row = records[attemptId]?.takeIf { it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation }
+        finishLiveExact(ownerDigest, connectionIncarnation, attemptId, null)
+    }
+
+    override fun finishLive(route: SavedServerCustodyRoute, attemptId: String): Boolean =
+        finishLiveExact(route.ownerHash, route.credentialIncarnation, attemptId, route)
+
+    private fun finishLiveExact(ownerDigest: String, connectionIncarnation: String, attemptId: String,
+        route: SavedServerCustodyRoute?): Boolean = synchronized(journalMonitor) {
+        if (!validOwner(ownerDigest, connectionIncarnation) || route != null && !validRoute(route) || !ATTEMPT_ID.matches(attemptId) || unavailable) return@synchronized false
+        val row = records[attemptId]?.takeIf { it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation && it.savedServerRoute == route }
             ?: return@synchronized false
         val expected = tuple(row)
         if (live[attemptId] != expected) return@synchronized false
@@ -179,14 +254,24 @@ class EncryptedMachineRuleAttemptStore(
         connectionIncarnation: String,
         attemptId: String,
         finalCommit: MachineRuleAttemptFinalCommit,
-    ): Boolean = removeExact(ownerDigest, connectionIncarnation, attemptId, finalCommit, requireUnknown = false, requireInactive = false, clearLive = true)
+    ): Boolean = removeExact(ownerDigest, connectionIncarnation, attemptId, finalCommit, requireUnknown = false, requireInactive = false, clearLive = true, route = null)
+
+    override fun settleKnown(route: SavedServerCustodyRoute, attemptId: String,
+        finalCommit: MachineRuleAttemptFinalCommit): Boolean =
+        removeExact(route.ownerHash, route.credentialIncarnation, attemptId, finalCommit,
+            requireUnknown = false, requireInactive = false, clearLive = true, route = route)
 
     override fun acknowledgeReviewed(
         ownerDigest: String,
         connectionIncarnation: String,
         attemptId: String,
         finalCommit: MachineRuleAttemptFinalCommit,
-    ): Boolean = removeExact(ownerDigest, connectionIncarnation, attemptId, finalCommit, requireUnknown = true, requireInactive = true, clearLive = false)
+    ): Boolean = removeExact(ownerDigest, connectionIncarnation, attemptId, finalCommit, requireUnknown = true, requireInactive = true, clearLive = false, route = null)
+
+    override fun acknowledgeReviewed(route: SavedServerCustodyRoute, attemptId: String,
+        finalCommit: MachineRuleAttemptFinalCommit): Boolean =
+        removeExact(route.ownerHash, route.credentialIncarnation, attemptId, finalCommit,
+            requireUnknown = true, requireInactive = true, clearLive = false, route = route)
 
     private fun removeExact(
         ownerDigest: String,
@@ -196,11 +281,12 @@ class EncryptedMachineRuleAttemptStore(
         requireUnknown: Boolean,
         requireInactive: Boolean,
         clearLive: Boolean,
+        route: SavedServerCustodyRoute?,
     ): Boolean {
-        if (!validOwner(ownerDigest, connectionIncarnation) || !ATTEMPT_ID.matches(attemptId)) return false
+        if (!validOwner(ownerDigest, connectionIncarnation) || route != null && !validRoute(route) || !ATTEMPT_ID.matches(attemptId)) return false
         val snapshot = snapshot() ?: return false
         val row = snapshot.rows[attemptId]?.takeIf {
-            it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation &&
+            it.ownerDigest == ownerDigest && it.connectionIncarnation == connectionIncarnation && it.savedServerRoute == route &&
                 (!requireUnknown || it.state == MachineRuleAttemptState.unknown ||
                     it.state == MachineRuleAttemptState.pending && !isLive(it)) &&
                 (!requireInactive || !isLive(it))
@@ -271,7 +357,7 @@ class EncryptedMachineRuleAttemptStore(
             unavailable = true
             return@synchronized CommitResult.Unavailable
         }
-        val committed = try { preferences.edit().putString(RECORD, encoded).commit() } catch (_: Exception) { false }
+        val committed = try { migration.write(mapOf(RECORD to encoded)) { preferences.edit().putString(RECORD, encoded).commit() } } catch (_: Exception) { false }
         if (!committed) {
             unavailable = true
             return@synchronized CommitResult.Unavailable
@@ -283,6 +369,54 @@ class EncryptedMachineRuleAttemptStore(
         version = nextVersion
         CommitResult.Committed
     }
+
+    /** Durable original-route UNKNOWN, without constructing an actor or acknowledging a mutation. */
+    internal fun quarantineSavedServer(route: SavedServerCustodyRoute): Boolean = synchronized(journalMonitor) {
+        try {
+            val refreshed = migration.retireFromCommitted { values ->
+                val fresh = values[RECORD]?.let(::decode).orEmpty()
+                val next = fresh.map { if (it.savedServerRoute == route) it.copy(state = MachineRuleAttemptState.unknown) else it }
+                    .associateByTo(linkedMapOf()) { it.attemptId }
+                val prepared = prepare(next) as? Preparation.Ready ?: error("Machine custody could not be prepared")
+                values.toMutableMap().apply { put(RECORD, prepared.encoded) }
+            }
+            if (refreshed != null) {
+                val fresh = decode(requireNotNull(refreshed[RECORD]))
+                records.clear(); fresh.forEach { records[it.attemptId] = it }
+                live.entries.removeAll { (_, held) -> records[held.attemptId]?.let { it.savedServerRoute == route || tuple(it) != held } != false }
+                usedAttemptIds.addAll(records.keys); version = Math.addExact(version, 1L); unavailable = false
+                return@synchronized true
+            }
+        } catch (_: Exception) { return@synchronized false }
+        val prior = snapshot() ?: return@synchronized false
+        val next = prior.rows.mapValuesTo(linkedMapOf()) { (_, row) ->
+            if (row.savedServerRoute == route) row.copy(state = MachineRuleAttemptState.unknown) else row
+        }
+        if (commitUnadmitted(prior, next) != CommitResult.Committed) return@synchronized false
+        live.entries.removeAll { (_, tuple) -> records[tuple.attemptId]?.savedServerRoute == route }
+        true
+    }
+
+    internal fun reconcileStartupMigration(source: StartupMigrationSource): StartupMigrationStepResult = synchronized(journalMonitor) {
+        if (unavailable || live.isNotEmpty()) return@synchronized StartupMigrationStepResult.Unavailable
+        try {
+            migration.existing(source)?.let { cleanupMappedMigrationSources(); return@synchronized StartupMigrationStepResult.Reconciled(it) }
+            val route = source.importedRoute
+            val original = records.values.toList()
+            val matched = original.filter { it.savedServerRoute == null && route != null && it.ownerDigest == route.ownerHash && it.connectionIncarnation == route.credentialIncarnation }
+            val next = original.map { if (it in matched) it.copy(savedServerRoute = route) else it }
+            val ready = prepare(next.associateBy { it.attemptId }) as? Preparation.Ready ?: return@synchronized StartupMigrationStepResult.Unavailable
+            val receipt = migration.reconcile(source, matched.size, original.count { it.savedServerRoute == null } - matched.size) {
+                check(migration.write(mapOf(RECORD to ready.encoded)) { false })
+            }
+            records.clear(); records.putAll(next.associateBy { it.attemptId }); version = Math.addExact(version, 1L)
+            cleanupMappedMigrationSources()
+            StartupMigrationStepResult.Reconciled(receipt)
+        } catch (_: Exception) { unavailable = true; StartupMigrationStepResult.Unavailable }
+    }
+
+    private fun cleanupMappedMigrationSources() = cleanupStartupMutationPreference(preferences, RECORD, cipher, json,
+        mapOf("rows" to records.values.filter { it.savedServerRoute != null }.map { json.encodeToJsonElement(MachineRuleAttempt.serializer(), it) }))
 
     private fun snapshot(): Snapshot? = synchronized(journalMonitor) {
         if (unavailable) null else Snapshot(version, LinkedHashMap(records))
@@ -299,8 +433,8 @@ class EncryptedMachineRuleAttemptStore(
         }
     }
 
-    private data class AttemptTuple(val attemptId: String, val ownerDigest: String, val connectionIncarnation: String)
-    private fun tuple(row: MachineRuleAttempt) = AttemptTuple(row.attemptId, row.ownerDigest, row.connectionIncarnation)
+    private data class AttemptTuple(val attemptId: String, val ownerDigest: String, val connectionIncarnation: String, val routeHash: String?)
+    private fun tuple(row: MachineRuleAttempt) = AttemptTuple(row.attemptId, row.ownerDigest, row.connectionIncarnation, row.savedServerRoute?.routeHash)
 
     private fun decode(encoded: String): List<MachineRuleAttempt> {
         require(encoded.length <= MAX_ENVELOPE_BYTES)
@@ -364,7 +498,18 @@ class EncryptedMachineRuleAttemptStore(
 
         private fun valid(attempt: MachineRuleAttempt): Boolean =
             ATTEMPT_ID.matches(attempt.attemptId) && validOwner(attempt.ownerDigest, attempt.connectionIncarnation) &&
+                (attempt.savedServerRoute == null || (validRoute(attempt.savedServerRoute) &&
+                    attempt.savedServerRoute.ownerHash == attempt.ownerDigest &&
+                    attempt.savedServerRoute.credentialIncarnation == attempt.connectionIncarnation)) &&
                 isValidMachineId(attempt.machineId) && MACHINE_INCARNATION.matches(attempt.machineIncarnation) &&
                 RULE_REVISION.matches(attempt.rulesRevision) && runCatching { attempt.rulesRevision.toULong() }.isSuccess
+
+        private fun validRoute(route: SavedServerCustodyRoute): Boolean =
+            DIGEST.matches(route.ownerHash) && CONNECTION_INCARNATION.matches(route.credentialIncarnation) &&
+                runCatching { java.util.UUID.fromString(route.credentialIncarnation).toString() == route.credentialIncarnation }.getOrDefault(false)
     }
 }
+
+/** Production startup requires the durable encrypted implementation, never an in-memory stand-in. */
+internal fun MachineRuleAttemptStore.reconcileStartupMigration(source: StartupMigrationSource): StartupMigrationStepResult =
+    (this as? EncryptedMachineRuleAttemptStore)?.reconcileStartupMigration(source) ?: StartupMigrationStepResult.Unavailable

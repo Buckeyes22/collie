@@ -28,6 +28,8 @@ import com.lateapex.collie.network.SnapshotResponse
 import com.lateapex.collie.network.TranscriptEntry
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -38,6 +40,8 @@ import java.util.UUID
 /** Private candidate: read-only evidence for one real Claude image turn in the owned completion profile. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalClaudeJournalImageAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     @Test
     fun actualClaudeInputImageProjectsAndRendersThroughScopedNativeHistory() {
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
@@ -59,17 +63,19 @@ class PhysicalClaudeJournalImageAcceptanceTest {
         assertTrue("The expected marker must be the harmless task-owned acceptance marker",
             expectedPrompt.matches(Regex("COLLIE_CC13_CLAUDE_IMAGE_[A-Z0-9_]{1,48}")))
 
-        val store = app.container.connectionStore
-        val repository = app.container.repository
+        val store = PhysicalFixturePaths.connectionStore(app)
+        val repository = PhysicalFixturePaths.repository(app)
         val connection = requireNotNull(store.connection.value)
         assertTrue("Use the existing paired profile", connection.isPaired)
         assertEquals("The existing pair must match the exact supplied origin", origin, connection.origin)
         val committed = requireNotNull(store.captureCommitted())
         assertSame("The original committed profile must belong to the selected connection", connection, committed.connection)
         val address = PaneAddress(scope, paneId)
+        val owner = PhysicalFixturePaths.lane(app).owner
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
-        val launchIntent = Intent(app, PaneActivity::class.java).apply {
+        val launchIntent = PhysicalFixturePaths.ownedIntent(Intent(app, PaneActivity::class.java), owner,
+            NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = paneId)).apply {
             putExtra(PaneActivity.EXTRA_PANE_ID, paneId)
             putExtra(PaneActivity.EXTRA_HOST, scope.host)
             putExtra(PaneActivity.EXTRA_SESSION, scope.session)
@@ -85,8 +91,10 @@ class PhysicalClaudeJournalImageAcceptanceTest {
                         activity.findViewById<View>(R.id.body_mode_row)?.isShown == true
                 }
                 val actor = awaitOwnedPaneActor(app, paneScenario, connection, committed, scope, paneId, root)
+                paneScenario.onActivity { PhysicalFixturePaths.assertActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = paneId), actor) }
                 assertCurrentOriginal(app, connection, committed, actor, scope, paneId)
-                val snapshotResult = runBlocking { repository.snapshot(scope, actor) }
+                val snapshotResult = runBlocking { PhysicalFixturePaths.actorRepository(app, actor).snapshot(scope, actor) }
                 assertTrue("Exact read-only snapshot must succeed (failureType=${safeFailureType(snapshotResult)})",
                     snapshotResult is ApiResult.Success)
                 assertCurrentOriginal(app, connection, committed, actor, scope, paneId)
@@ -160,22 +168,23 @@ class PhysicalClaudeJournalImageAcceptanceTest {
         assertEquals("Reuse only the genuine original technical-image marker", "COLLIE_CC13_CLAUDE_IMAGE_INPUT", required("liveImagePrompt"))
         val root = required("liveRepoPath")
         assertEquals("Reuse only the actual dated fixture root", PhysicalFixturePaths.root, root)
-        val store = app.container.connectionStore
+        val store = PhysicalFixturePaths.connectionStore(app)
         val connection = requireNotNull(store.connection.value)
         assertTrue("The original installed fixture profile must be paired", connection.isPaired)
         assertEquals("The paired origin must be exact", origin, connection.origin)
         assertEquals("Only the task-owned native pairing may be revoked", "completion Pixel", connection.label)
         val committed = requireNotNull(store.captureCommitted())
         assertTrue("The original committed incarnation is required", committed.connection === connection && committed.incarnationId != null)
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         if (mode == "host") assertEquals("First select qa-lead through the normal dashboard host menu; never seed preferences", scope,
             app.container.nativePreferences.dashboardScope)
         val address = PaneAddress(scope, "w9:p1")
-        val launchIds = app.container.launchIntentStore.all().map { it.intent.requestId }.toSet()
+        val launchIds = app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(app)).map { it.intent.requestId }.toSet()
         val phaseFile = java.io.File(app.cacheDir, "cc13-image-retirement-$run.marker")
         assertTrue("Never reuse a parent timing marker", !phaseFile.exists())
         val expectedPathSegments = java.net.URI(origin.value).path.trim('/').split('/') + listOf("api", "pane", "w9:p1", "history")
-        fun historyCalls() = app.container.httpClient.dispatcher.runningCalls().filter { call ->
+        lateinit var historyClient: okhttp3.OkHttpClient
+        fun historyCalls(): List<okhttp3.Call> = historyClient.dispatcher.runningCalls().filter { call ->
             val request = call.request()
             request.method == "GET" && request.url.scheme == "https" && request.url.host == "prod.lateapexllc.com" &&
                 request.url.port == 443 && request.url.pathSegments == expectedPathSegments &&
@@ -209,7 +218,9 @@ class PhysicalClaudeJournalImageAcceptanceTest {
             retirementAckToken?.let { putString("nativeImageRetirementAckToken", it) }
             putString("stream", "Native pending image-bearing History read phase=$phase; this proves pending-read cancellation, not delivery of a late client 200 or decoder/bitmap purge.\n")
         })
-        val paneIntent = Intent(app, PaneActivity::class.java).apply {
+        val owner = PhysicalFixturePaths.lane(app).owner
+        val paneIntent = PhysicalFixturePaths.ownedIntent(Intent(app, PaneActivity::class.java), owner,
+            NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = address.paneId)).apply {
             putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
             putExtra(PaneActivity.EXTRA_HOST, scope.host)
             putExtra(PaneActivity.EXTRA_AGENT, "claude")
@@ -218,6 +229,8 @@ class PhysicalClaudeJournalImageAcceptanceTest {
         }
         ActivityScenario.launch<PaneActivity>(paneIntent).use { paneScenario ->
             val actor = awaitOwnedPaneActor(app, paneScenario, connection, committed, scope, address.paneId, root)
+            paneScenario.onActivity { PhysicalFixturePaths.assertActivityOwner(it, owner,
+                NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = address.paneId), actor) }
             assertIdentityUnchanged(app, address, actor, required("liveClaudeSessionId"))
             val chat = awaitActualImageChat(app, address, actor, connection, committed, scope, address.paneId, required("liveImagePrompt"))
             val part = chat.upserts.single { it.role == "user" && textOf(it) == required("liveImagePrompt") }
@@ -227,24 +240,41 @@ class PhysicalClaudeJournalImageAcceptanceTest {
             val imageSha256 = java.security.MessageDigest.getInstance("SHA-256").digest(imageBytes)
                 .joinToString("") { "%02x".format(it.toInt() and 255) }
             val retiredObservation = java.util.concurrent.atomic.AtomicReference<Pair<Long, com.lateapex.collie.data.AuthorityInvalidation>?>(null)
-            // Observe the shipping retirement event; never synthesize retirement or write state.
-            val retirement = repository.onReadContextRetired { event ->
-                if (event.retiresReadActor && event.affects(actor)) {
-                    retiredObservation.compareAndSet(null, SystemClock.elapsedRealtime() to event.reason)
-                }
-            }
-            var mainScenario: ActivityScenario<MainActivity>? = null
+            var retirement: AutoCloseable? = null
+            var mainScenario: ActivityScenario<DashboardActivity>? = null
             try {
                 val historyLaunchedAt = SystemClock.elapsedRealtime()
+                val historyIntent = PhysicalFixturePaths.ownedIntent(
+                    HistoryActivity.intent(app, address, "Existing Claude image retirement", "claude"), owner,
+                    NavigationTarget(NavigationTargetKind.HISTORY, scope, subjectId = address.paneId),
+                )
+                ActivityScenario.launch<HistoryActivity>(historyIntent).use { historyScenario ->
+                    lateinit var historyActivity: HistoryActivity
+                    lateinit var actor: ScopedReadContext
+                    lateinit var originalUiRepository: com.lateapex.collie.data.CollieRepository
+                    historyScenario.onActivity { activity ->
+                        historyActivity = activity
+                        actor = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(activity, "custodyActor"))
+                        PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                            NavigationTarget(NavigationTargetKind.HISTORY, scope, subjectId = address.paneId), actor)
+                        originalUiRepository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                        historyClient = PhysicalFixturePaths.existingActivityHttpClient(activity)
+                    }
+                    // Observe the actual pending History request's lane. The preflight Pane lane
+                    // is independent and cannot witness this History page's retirement.
+                    retirement = originalUiRepository.onReadContextRetired { event ->
+                        if (event.retiresReadActor && event.affects(actor)) {
+                            retiredObservation.compareAndSet(null, SystemClock.elapsedRealtime() to event.reason)
+                        }
+                    }
                 fun retiredBeforeTimeout(reason: com.lateapex.collie.data.AuthorityInvalidation) {
                     val observation = requireNotNull(retiredObservation.get()) { "The actual original-actor retirement event was not observed" }
                     val at = observation.first
                     assertTrue("Actual authority retirement must precede the real 10-second timeout by a conservative margin",
                         at > 0L && at >= historyLaunchedAt && at - historyLaunchedAt < 9_000L)
                     assertEquals("The original actor must retire through the expected normal native boundary", reason, observation.second)
-                    assertTrue("The original image-bearing read actor must be retired", !repository.isCurrent(actor))
+                    assertTrue("The original image-bearing read actor must be retired", !originalUiRepository.isCurrent(actor))
                 }
-                ActivityScenario.launch<HistoryActivity>(HistoryActivity.intent(app, address, "Existing Claude image retirement", "claude")).use { historyScenario ->
                     var historyRoot: View? = null
                     historyScenario.onActivity { historyRoot = it.window.decorView }
                     var held: okhttp3.Call? = null
@@ -300,25 +330,40 @@ class PhysicalClaudeJournalImageAcceptanceTest {
                     responseEvidence(upstream)
                     pending()
                     if (mode == "host") {
-                        // Launching the shipped dashboard retires the pane subject before its host
-                        // row is clicked. That launch, not the later row click, is this boundary.
+                        // The Dashboard owns an independent lane. Its host choice must preserve
+                        // the stopped History lane's original owner/scope; explicit native History
+                        // close below is the cancellation/retirement boundary for the held page.
                         pending()
-                        mainScenario = ActivityScenario.launch(MainActivity::class.java)
-                        retiredBeforeTimeout(com.lateapex.collie.data.AuthorityInvalidation.SCOPE_CHANGED)
+                        mainScenario = ActivityScenario.launch<DashboardActivity>(PhysicalFixturePaths.ownedIntent(
+                            Intent(app, DashboardActivity::class.java), owner,
+                            NavigationTarget(NavigationTargetKind.SERVER_HOME, scope),
+                        ))
+                        assertTrue("A second task destination cannot retire the original History authority", originalUiRepository.isCurrent(actor))
+                        assertNull("Dashboard launch must not emit a retirement for the independent History lane", retiredObservation.get())
                         var leadName: String? = null
                         val dashboardDeadline = SystemClock.uptimeMillis() + 5_000
                         while (leadName == null && SystemClock.uptimeMillis() < dashboardDeadline) {
                             requireNotNull(mainScenario).onActivity { activity ->
-                                val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+                                val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
+                                if (state.snapshot != null) {
+                                    val dashboardActor = requireNotNull(state.originalReadContext)
+                                    PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                                        NavigationTarget(NavigationTargetKind.SERVER_HOME, scope), dashboardActor)
+                                }
                                 val servers = state.snapshot?.servers.orEmpty()
                                 val lead = servers.singleOrNull { it.isLead && it.id == "qa-deputy" }
                                 val fresh = state.originalReadContext
-                                if (repository.selectedScope.value == scope && state.savedCopy == null && state.lastSuccessAt != null &&
-                                    fresh != null && repository.isCurrent(fresh) && fresh.connection === connection &&
+                                if (PhysicalFixturePaths.existingActivityDestination(activity).repository.selectedScope.value == scope && state.savedCopy == null && state.lastSuccessAt != null &&
+                                    fresh != null && PhysicalFixturePaths.isCurrentActivityActor(activity, fresh) && fresh.connection === connection &&
                                     fresh.committedSnapshot == committed && lead != null &&
                                     activity.findViewById<View>(R.id.host_switcher).isShown) leadName = lead.name.ifBlank { lead.id }
                             }
                             if (leadName == null) SystemClock.sleep(50)
+                        }
+                        lateinit var dashboardRepository: com.lateapex.collie.data.CollieRepository
+                        requireNotNull(mainScenario).onActivity {
+                            dashboardRepository = PhysicalFixturePaths.existingActivityDestination(it).repository
+                            assertNotSame("Dashboard and stopped History retain independent runtime lanes", originalUiRepository.laneId, dashboardRepository.laneId)
                         }
                         val title = requireNotNull(leadName) { "Native dashboard did not expose the existing promoted lead" }
                         androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(R.id.host_switcher))
@@ -327,17 +372,35 @@ class PhysicalClaudeJournalImageAcceptanceTest {
                             .inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog())
                             .perform(androidx.test.espresso.action.ViewActions.click())
                         val selectedDeadline = SystemClock.uptimeMillis() + 5_000
-                        while (repository.selectedScope.value != Scope() && SystemClock.uptimeMillis() < selectedDeadline) SystemClock.sleep(25)
-                        assertEquals("The actual native host row must select the promoted lead", Scope(), repository.selectedScope.value)
+                        while (dashboardRepository.selectedScope.value != Scope() && SystemClock.uptimeMillis() < selectedDeadline) SystemClock.sleep(25)
+                        assertEquals("The actual native host row must select the promoted lead", Scope(), dashboardRepository.selectedScope.value)
                         assertSame("Native host navigation preserves the original paired credential", connection, store.connection.value)
                         assertEquals("Native host navigation preserves its committed pairing incarnation", committed, store.captureCommitted())
+                        assertTrue("Dashboard host choice cannot retire or retarget the independent History actor", originalUiRepository.isCurrent(actor))
+                        assertEquals("The original History lane retains its original scope across the sibling host choice", scope, originalUiRepository.selectedScope.value)
+                        assertNull("A sibling host choice must not masquerade as History retirement", retiredObservation.get())
+                        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                            val retained = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(historyActivity, "custodyActor"))
+                            assertEquals("Stopped History retains its original accepted actor key", actor.key, retained.key)
+                            assertEquals("Stopped History retains its original navigation generation", actor.navigationGeneration, retained.navigationGeneration)
+                        }
+                        requireNotNull(mainScenario).close()
+                        mainScenario = null
+                        historyScenario.onActivity { activity ->
+                            assertTrue("Returning from the independent Dashboard preserves the original History actor", PhysicalFixturePaths.isCurrentActivityActor(activity, actor))
+                        }
+                        androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(R.id.history_close))
+                            .perform(androidx.test.espresso.action.ViewActions.click())
+                        val closeDeadline = SystemClock.uptimeMillis() + 2_000
+                        while (retiredObservation.get() == null && SystemClock.uptimeMillis() < closeDeadline) SystemClock.sleep(25)
+                        retiredBeforeTimeout(com.lateapex.collie.data.AuthorityInvalidation.SCOPE_CHANGED)
                     } else {
                         emit("WAIT_REVOKE", actor)
                         // Every poll, including the acknowledgement poll, must still observe the
                         // same live uncanceled request. Timeout/automatic prior retirement fails.
                         phase("revoked", ::pending)
                         pending()
-                        val read = runBlocking { repository.snapshot(scope, actor) }
+                        val read = runBlocking { PhysicalFixturePaths.actorRepository(app, actor).snapshot(scope, actor) }
                         val failure = (read as? ApiResult.Failure)?.error as? com.lateapex.collie.network.ApiFailure.Http
                         assertEquals("Normal parent CLI revocation must yield a real pairing denial", 403, failure?.status)
                         retiredBeforeTimeout(com.lateapex.collie.data.AuthorityInvalidation.PAIRING_RETIRED)
@@ -382,15 +445,15 @@ class PhysicalClaudeJournalImageAcceptanceTest {
                         released.getLong("relayHoldEndedAtEpochMs") >= released.getLong("upstreamCompletedAtEpochMs"))
                     val lateDeadline = SystemClock.uptimeMillis() + 3_000
                     while (SystemClock.uptimeMillis() < lateDeadline) { erased(); SystemClock.sleep(50) }
-                    assertTrue("Read/navigation/retirement must not create any new mutation intent", app.container.launchIntentStore.all().all { it.intent.requestId in launchIds })
+                    assertTrue("Read/navigation/retirement must not create any new mutation intent", app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(app)).all { it.intent.requestId in launchIds })
                     emit("VERIFIED", actor, requireNotNull(retiredObservation.get()).first - historyLaunchedAt)
                 }
-            } finally { retirement.close(); mainScenario?.close() }
+            } finally { retirement?.close(); mainScenario?.close() }
         }
     }
 
     private fun readIdentity(app: CollieApplication, address: PaneAddress, actor: ScopedReadContext): AgentIdentityResponse {
-        val repo = app.container.repository
+        val repo = PhysicalFixturePaths.actorRepository(app, actor)
         val result = runBlocking { repo.paneAgentIdentity(address, actor) }
         assertTrue("Actual read-only pane identity must succeed", result is ApiResult.Success)
         assertTrue("The original pane actor remains current after identity read", repo.isCurrent(actor))
@@ -410,7 +473,7 @@ class PhysicalClaudeJournalImageAcceptanceTest {
         app: CollieApplication, address: PaneAddress, actor: ScopedReadContext, connection: Connection,
         committed: com.lateapex.collie.data.CommittedConnectionSnapshot, scope: Scope, paneId: String, prompt: String,
     ): PaneChatResponse {
-        val repo = app.container.repository
+        val repo = PhysicalFixturePaths.actorRepository(app, actor)
         val end = SystemClock.uptimeMillis() + WAIT_MS
         while (SystemClock.uptimeMillis() < end) {
             assertCurrentOriginal(app, connection, committed, actor, scope, paneId)
@@ -436,17 +499,17 @@ class PhysicalClaudeJournalImageAcceptanceTest {
         paneId: String,
         root: String,
     ): ScopedReadContext {
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val end = SystemClock.uptimeMillis() + WAIT_MS
         var accepted: ScopedReadContext? = null
         while (accepted == null && SystemClock.uptimeMillis() < end) {
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val actor = state.paneReadContext
                 val summary = state.panes.singleOrNull {
                     it.paneId == paneId && it.host == scope.host && it.session == scope.session
                 }
-                val authorityMatches = actor != null && repository.isCurrent(actor) &&
+                val authorityMatches = actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
                     actor.connection === connection && actor.requestScope == scope &&
                     actor.key.host == scope.host && actor.key.session == scope.session &&
                     actor.key.subjectIdentity == paneId && actor.connectionIncarnation == committed.incarnationId &&
@@ -517,9 +580,9 @@ class PhysicalClaudeJournalImageAcceptanceTest {
         committed: com.lateapex.collie.data.CommittedConnectionSnapshot,
         actor: ScopedReadContext, scope: Scope, paneId: String,
     ) {
-        val repo = app.container.repository
-        assertSame("The original installed profile cannot change", connection, app.container.connectionStore.connection.value)
-        assertEquals("The original committed profile witness cannot change", committed, app.container.connectionStore.captureCommitted())
+        val repo = PhysicalFixturePaths.actorRepository(app, actor)
+        assertSame("The original installed profile cannot change", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
+        assertEquals("The original committed profile witness cannot change", committed, PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertTrue("The original exact-scope pane actor must remain current", repo.isCurrent(actor))
         assertEquals("The original actor must remain scoped to the supplied pane", scope, actor.requestScope)
         assertEquals("The original actor must remain scoped to the supplied subject", paneId, actor.key.subjectIdentity)

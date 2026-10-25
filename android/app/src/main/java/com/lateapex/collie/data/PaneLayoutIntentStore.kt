@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -21,11 +22,17 @@ data class PaneLayoutIntentOwner(
     val session: String?,
     val subject: String?,
     val paneId: String,
+    val savedServerRoute: SavedServerCustodyRoute? = null,
+    val credentialIncarnation: String? = null,
+    val startupRouting: StartupMutationRouting? = null,
 ) {
     companion object {
-        fun from(context: ScopedReadContext, paneId: String): PaneLayoutIntentOwner =
-            PaneLayoutIntentOwner(context.key.origin, context.key.pairedDeviceIdentity, context.key.host,
-                context.key.session, context.key.subjectIdentity, paneId)
+        fun from(context: ScopedReadContext, paneId: String, route: SavedServerCustodyRoute? = null): PaneLayoutIntentOwner {
+            require(route == null || (context.custodyOwner == route.originalScopedCustodyOwner &&
+                context.connectionIncarnation == route.credentialIncarnation && context.committedServerId == route.serverId))
+            return PaneLayoutIntentOwner(context.key.origin, context.key.pairedDeviceIdentity, context.key.host,
+                context.key.session, context.key.subjectIdentity, paneId, route, route?.credentialIncarnation)
+        }
     }
 }
 
@@ -46,7 +53,20 @@ data class PaneLayoutIntent(
 data class PaneTransferOwner(
     val origin: String, val deviceIdentity: String, val host: String?, val session: String?, val subject: String?,
     val sourceWorkspaceId: String, val sourceTabId: String,
-)
+    val savedServerRoute: SavedServerCustodyRoute? = null,
+    val credentialIncarnation: String? = null,
+    val startupRouting: StartupMutationRouting? = null,
+) {
+    companion object {
+        fun from(context: ScopedReadContext, sourceWorkspaceId: String, sourceTabId: String,
+            route: SavedServerCustodyRoute? = null): PaneTransferOwner {
+            require(route == null || (context.custodyOwner == route.originalScopedCustodyOwner &&
+                context.connectionIncarnation == route.credentialIncarnation && context.committedServerId == route.serverId))
+            return PaneTransferOwner(context.key.origin, context.key.pairedDeviceIdentity, context.key.host, context.key.session,
+                context.key.subjectIdentity, sourceWorkspaceId, sourceTabId, route, route?.credentialIncarnation)
+        }
+    }
+}
 @Serializable
 data class PaneTransferMember(val originalPaneId: String, val witness: String, val attemptIds: List<String> = emptyList())
 @Serializable
@@ -92,6 +112,8 @@ class PaneLayoutIntentStore(
     private val json: Json,
     private val preferences: SharedPreferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE),
 ) {
+    private val migration = StartupMutationState(context, "layout-intents", cipher)
+    internal val startupMigrationStateForTesting get() = migration
     private var loaded = false
     private var unavailable = false
     // A failed commit may change SharedPreferences' memory without proving what reached disk.
@@ -99,18 +121,23 @@ class PaneLayoutIntentStore(
     private var recoveryRequired = false
     private val rows = linkedMapOf<String, PaneLayoutIntent>()
     private val transfers = linkedMapOf<String, PaneTransferIntent>()
+    private val retiredRoutes = linkedSetOf<String>()
 
     @Synchronized
     fun unresolved(owner: PaneLayoutIntentOwner): PaneLayoutIntent? {
         if (!load() && !loaded) return null
-        return rows[ownerKey(owner)]?.takeIf { it.owner == owner }
+        return rows[resolveOwnerKey(owner)]?.takeIf { sameStoredOwner(it.owner, owner) }
     }
 
     @Synchronized
     fun reserve(intent: PaneLayoutIntent): PaneLayoutReservation {
         if (!valid(intent) || (!load() && !loaded)) return PaneLayoutReservation.Unavailable
         if (unavailable || recoveryRequired) return PaneLayoutReservation.Unavailable
+        if (isRetired(intent.owner.savedServerRoute)) return PaneLayoutReservation.Unavailable
         val key = ownerKey(intent.owner)
+        if (rows.values.any {
+                (ownerKey(it.owner) != key) && (it.owner.savedServerRoute == null || intent.owner.savedServerRoute == null || it.owner.savedServerRoute == intent.owner.savedServerRoute) && sameLegacyScope(it.owner, intent.owner) && it.state in setOf("pending", "unknown")
+            }) return PaneLayoutReservation.UnresolvedIntent
         val old = rows[key]
         if (old != null) {
             if (old.requestId == intent.requestId && old.planToken == intent.planToken && old.actionJson == intent.actionJson &&
@@ -132,8 +159,8 @@ class PaneLayoutIntentStore(
     @Synchronized
     fun markUnknown(owner: PaneLayoutIntentOwner, requestId: String): Boolean {
         if (!load() && !loaded) return false
-        val key = ownerKey(owner)
-        val row = rows[key]?.takeIf { it.owner == owner && it.requestId == requestId } ?: return false
+        val key = resolveOwnerKey(owner)
+        val row = rows[key]?.takeIf { sameStoredOwner(it.owner, owner) && it.requestId == requestId } ?: return false
         if (row.state == "unknown") return true
         rows[key] = row.copy(state = "unknown")
         if (!persist()) {
@@ -151,8 +178,8 @@ class PaneLayoutIntentStore(
     @Synchronized
     fun resolve(owner: PaneLayoutIntentOwner, requestId: String): Boolean {
         if (!load() || recoveryRequired) return false
-        val key = ownerKey(owner)
-        val row = rows[key]?.takeIf { it.owner == owner && it.requestId == requestId } ?: return false
+        val key = resolveOwnerKey(owner)
+        val row = rows[key]?.takeIf { sameStoredOwner(it.owner, owner) && it.requestId == requestId } ?: return false
         rows.remove(key)
         if (!persist()) {
             rows[key] = row.copy(state = "unknown")
@@ -171,7 +198,7 @@ class PaneLayoutIntentStore(
 
     @Synchronized
     fun needsRecovery(owner: PaneLayoutIntentOwner, requestId: String): Boolean =
-        recoveryRequired && rows[ownerKey(owner)]?.let { it.owner == owner && it.requestId == requestId } == true
+        recoveryRequired && rows[resolveOwnerKey(owner)]?.let { sameStoredOwner(it.owner, owner) && it.requestId == requestId } == true
 
     /** A separate deliberate ACK re-establishes the whole retained journal; it deletes no row. */
     @Synchronized
@@ -189,14 +216,18 @@ class PaneLayoutIntentStore(
     @Synchronized
     fun transfer(owner: PaneTransferOwner): PaneTransferIntent? {
         if (!load() && !loaded) return null
-        return transfers[transferOwnerKey(owner)]?.takeIf { it.owner == owner }
+        return transfers[resolveTransferOwnerKey(owner)]?.takeIf { sameStoredOwner(it.owner, owner) }
     }
 
     /** Create the parent in the same encrypted journal as pane operations; no child has run yet. */
     @Synchronized
     fun beginTransfer(intent: PaneTransferIntent): Boolean {
         if (unavailable || recoveryRequired || (!load() && !loaded) || !validTransfer(intent) || intent.state != "ready" || intent.activeChild != null || intent.mappings.isNotEmpty()) return false
+        if (isRetired(intent.owner.savedServerRoute)) return false
         val key = transferOwnerKey(intent.owner)
+        if (transfers.values.any {
+                (it.owner.savedServerRoute == null || intent.owner.savedServerRoute == null) && sameLegacyTransferScope(it.owner, intent.owner) && it.state in setOf("pending", "unknown", "ready")
+            }) return false
         if (transfers[key] != null || transfers.size >= MAX_TRANSFER_ROWS) return false
         transfers[key] = intent
         if (!persist()) { transfers.remove(key); recoveryRequired = true; return false }
@@ -207,10 +238,15 @@ class PaneLayoutIntentStore(
     @Synchronized
     fun reserveTransferChild(owner: PaneTransferOwner, transferId: String, child: PaneLayoutIntent): Boolean {
         if (unavailable || recoveryRequired || !load()) return false
-        val key = transferOwnerKey(owner)
-        val parent = transfers[key]?.takeIf { it.owner == owner && it.transferId == transferId && it.state == "ready" && it.activeChild == null } ?: return false
+        val key = resolveTransferOwnerKey(owner)
+        val parent = transfers[key]?.takeIf { sameStoredOwner(it.owner, owner) && it.transferId == transferId && it.state == "ready" && it.activeChild == null } ?: return false
+        if (isRetired(owner.savedServerRoute)) return false
         if (!valid(child) || child.owner.origin != owner.origin || child.owner.deviceIdentity != owner.deviceIdentity || child.owner.host != owner.host ||
-            child.owner.session != owner.session || child.owner.subject != owner.subject || parent.sourceMembers.sumOf { it.attemptIds.size } >= MAX_TRANSFER_ATTEMPTS) return false
+            child.owner.session != owner.session || child.owner.subject != owner.subject || child.owner.savedServerRoute != owner.savedServerRoute ||
+            child.owner.credentialIncarnation != owner.credentialIncarnation ||
+            (owner.savedServerRoute != null && rows.values.any {
+                it.owner.savedServerRoute == null && sameLegacyScope(it.owner, child.owner) && it.state in setOf("pending", "unknown")
+            }) || parent.sourceMembers.sumOf { it.attemptIds.size } >= MAX_TRANSFER_ATTEMPTS) return false
         val member = parent.sourceMembers.firstOrNull { row -> (parent.mappings.find { it.originalPaneId == row.originalPaneId }?.currentPaneId ?: row.originalPaneId) == child.owner.paneId } ?: return false
         if (parent.mappings.any { it.originalPaneId == member.originalPaneId }) return false
         if (child.requestId in member.attemptIds) return false
@@ -226,8 +262,8 @@ class PaneLayoutIntentStore(
     @Synchronized
     fun completeTransferChild(owner: PaneTransferOwner, transferId: String, requestId: String, result: PaneTransferStepResult): Boolean {
         if (unavailable || recoveryRequired || !load() || !result.changed) return false
-        val key = transferOwnerKey(owner)
-        val parent = transfers[key]?.takeIf { it.owner == owner && it.transferId == transferId } ?: return false
+        val key = resolveTransferOwnerKey(owner)
+        val parent = transfers[key]?.takeIf { sameStoredOwner(it.owner, owner) && it.transferId == transferId } ?: return false
         val child = parent.activeChild?.takeIf { it.requestId == requestId && it.state in setOf("pending", "unknown") } ?: return false
         val originalId = child.owner.paneId
         val member = parent.sourceMembers.find { it.originalPaneId == originalId } ?: return false
@@ -266,8 +302,8 @@ class PaneLayoutIntentStore(
     @Synchronized
     fun markTransferUnknown(owner: PaneTransferOwner, transferId: String, requestId: String): Boolean {
         if (!load() && !loaded) return false
-        val key = transferOwnerKey(owner)
-        val parent = transfers[key]?.takeIf { it.owner == owner && it.transferId == transferId && it.activeChild?.requestId == requestId } ?: return false
+        val key = resolveTransferOwnerKey(owner)
+        val parent = transfers[key]?.takeIf { sameStoredOwner(it.owner, owner) && it.transferId == transferId && it.activeChild?.requestId == requestId } ?: return false
         transfers[key] = parent.copy(activeChild = parent.activeChild?.copy(state = "unknown"), state = "unknown")
         if (!persist()) { recoveryRequired = true; return false }
         return true
@@ -276,8 +312,8 @@ class PaneLayoutIntentStore(
     @Synchronized
     fun finishRefusedTransferChild(owner: PaneTransferOwner, transferId: String, requestId: String): Boolean {
         if (unavailable || recoveryRequired || !load()) return false
-        val key = transferOwnerKey(owner)
-        val parent = transfers[key]?.takeIf { it.owner == owner && it.transferId == transferId && it.state in setOf("pending", "unknown") && it.activeChild?.requestId == requestId } ?: return false
+        val key = resolveTransferOwnerKey(owner)
+        val parent = transfers[key]?.takeIf { sameStoredOwner(it.owner, owner) && it.transferId == transferId && it.state in setOf("pending", "unknown") && it.activeChild?.requestId == requestId } ?: return false
         transfers[key] = parent.copy(activeChild = null, state = "ready")
         if (!persist()) {
             transfers[key] = parent.copy(activeChild = parent.activeChild?.copy(state = "unknown"), state = "unknown")
@@ -288,11 +324,85 @@ class PaneLayoutIntentStore(
         return true
     }
 
+    /**
+     * Tombstone this exact route before erasing rows, including a zero-row route. Call only for
+     * explicit committed saved-server/credential removal; lane disposal, navigation/scope changes,
+     * and ordinary authentication freezes must preserve unresolved UNKNOWN custody.
+     */
+    @Synchronized
+    fun retireSavedServer(route: SavedServerCustodyRoute): Boolean {
+        try {
+            val refreshed = migration.retireFromCommitted { values ->
+                val fresh = values[RECORD]?.let(::decodeRetirement) ?: RecordList(emptyList())
+                val routes = fresh.retiredRoutes.toSet() + routeRetirementKey(route)
+                require(routes.size <= MAX_RETIRED_ROUTES)
+                val next = RecordList(fresh.rows.filterNot { it.owner.savedServerRoute == route },
+                    fresh.transfers.filterNot { it.owner.savedServerRoute == route }, routes.toList())
+                values.toMutableMap().apply { put(RECORD, encodeRetirement(next)) }
+            }
+            if (refreshed != null) {
+                val fresh = decodeRetirement(requireNotNull(refreshed[RECORD]))
+                rows.clear(); fresh.rows.forEach { rows[ownerKey(it.owner)] = it }
+                transfers.clear(); fresh.transfers.forEach { transfers[transferOwnerKey(it.owner)] = it }
+                retiredRoutes.clear(); retiredRoutes.addAll(fresh.retiredRoutes)
+                loaded = true; recoveryRequired = false; unavailable = false
+                return true
+            }
+        } catch (_: Exception) { return false }
+        if (unavailable || recoveryRequired || (!load() && !loaded)) return false
+        val marker = routeRetirementKey(route)
+        if (marker in retiredRoutes) return true
+        if (retiredRoutes.size >= MAX_RETIRED_ROUTES) return false
+        retiredRoutes += marker
+        if (!persist()) {
+            recoveryRequired = true
+            return false
+        }
+        rows.entries.removeAll { it.value.owner.savedServerRoute == route }
+        transfers.entries.removeAll { it.value.owner.savedServerRoute == route }
+        if (!persist()) {
+            // The acknowledged tombstone remains in the journal and load() filters any old rows.
+            recoveryRequired = true
+            return false
+        }
+        return true
+    }
+
+    @Synchronized internal fun reconcileStartupMigration(source: StartupMigrationSource): StartupMigrationStepResult {
+        if (!load() || recoveryRequired) return StartupMigrationStepResult.Unavailable
+        return try {
+            migration.existing(source)?.let { cleanupMappedMigrationSources(); return StartupMigrationStepResult.Reconciled(it) }
+            val route = source.importedRoute
+            fun matches(origin: String, identity: String) = source.importedServerId != null && source.originalOwner != null && source.originalOwner.mount == origin && origin == source.originalOwner.origin && identity == source.originalOwner.pairedDeviceIdentity
+            val originalRows = rows.values.toList(); val originalTransfers = transfers.values.toList()
+            val matchedRows = originalRows.filter { it.owner.savedServerRoute == null && matches(it.owner.origin, it.owner.deviceIdentity) }
+            val matchedTransfers = originalTransfers.filter { it.owner.savedServerRoute == null && matches(it.owner.origin, it.owner.deviceIdentity) }
+            val nextRows = originalRows.map { if (it in matchedRows) it.copy(owner = it.owner.copy(savedServerRoute = route, startupRouting = StartupMutationRouting.from(source))) else it }
+            val nextTransfers = originalTransfers.map { if (it in matchedTransfers) it.copy(owner = it.owner.copy(savedServerRoute = route, startupRouting = StartupMutationRouting.from(source)),
+                activeChild = it.activeChild?.let { child -> child.copy(owner = child.owner.copy(savedServerRoute = route, startupRouting = StartupMutationRouting.from(source))) }) else it }
+            require(nextRows.all(::valid) && nextTransfers.all(::validTransfer))
+            require(nextRows.map { ownerKey(it.owner) }.distinct().size == nextRows.size && nextTransfers.map { transferOwnerKey(it.owner) }.distinct().size == nextTransfers.size)
+            rows.clear(); nextRows.forEach { rows[ownerKey(it.owner)] = it }
+            transfers.clear(); nextTransfers.forEach { transfers[transferOwnerKey(it.owner)] = it }
+            val mapped = matchedRows.size + matchedTransfers.size
+            val receipt = migration.reconcile(source, mapped,
+                originalRows.count { it.owner.savedServerRoute == null } + originalTransfers.count { it.owner.savedServerRoute == null } - mapped) { check(persist()) }
+            cleanupMappedMigrationSources()
+            StartupMigrationStepResult.Reconciled(receipt)
+        } catch (_: Exception) { unavailable = true; StartupMigrationStepResult.Unavailable }
+    }
+
+    private fun cleanupMappedMigrationSources() = cleanupStartupMutationPreference(preferences, RECORD, cipher, json,
+        mapOf("rows" to rows.values.filter { it.owner.startupRouting != null || it.owner.savedServerRoute != null }
+                .map { json.encodeToJsonElement(PaneLayoutIntent.serializer(), it) },
+            "transfers" to transfers.values.filter { it.owner.startupRouting != null || it.owner.savedServerRoute != null }
+                .map { json.encodeToJsonElement(PaneTransferIntent.serializer(), it) }))
+
     @Synchronized
     private fun load(): Boolean {
         if (unavailable) return false
         if (loaded) return true
-        val encoded = preferences.getString(RECORD, null)
+        val encoded = try { migration.read(RECORD) { preferences.getString(RECORD, null) } } catch (_: Exception) { unavailable = true; return false }
         if (encoded == null) { loaded = true; return true }
         try {
             require(encoded.length <= MAX_ENVELOPE_CHARS)
@@ -303,11 +413,14 @@ class PaneLayoutIntentStore(
             require(clear.size <= MAX_CLEAR_BYTES)
             val decoded = json.decodeFromString(RecordList.serializer(), clear.decodeToString())
             val records = decoded.rows
-            require(records.size <= MAX_ROWS && records.all(::valid) && decoded.transfers.size <= MAX_TRANSFER_ROWS && decoded.transfers.all(::validTransfer))
+            require(records.size <= MAX_ROWS && records.all(::valid) && decoded.transfers.size <= MAX_TRANSFER_ROWS && decoded.transfers.all(::validTransfer) &&
+                decoded.retiredRoutes.size <= MAX_RETIRED_ROUTES && decoded.retiredRoutes.all { it.matches(Regex("[a-f0-9]{64}")) } && decoded.retiredRoutes.distinct().size == decoded.retiredRoutes.size)
+            retiredRoutes += decoded.retiredRoutes
             require(records.map { ownerKey(it.owner) }.distinct().size == records.size)
             require(decoded.transfers.map { transferOwnerKey(it.owner) }.distinct().size == decoded.transfers.size)
-            records.forEach { rows[ownerKey(it.owner)] = it.copy(state = "unknown") }
+            records.filterNot { isRetired(it.owner.savedServerRoute) }.forEach { rows[ownerKey(it.owner)] = it.copy(state = "unknown") }
             decoded.transfers.forEach { row ->
+                if (isRetired(row.owner.savedServerRoute)) return@forEach
                 val restored = if (row.activeChild != null) row.copy(activeChild = row.activeChild.copy(state = "unknown"), state = "unknown") else row
                 transfers[transferOwnerKey(row.owner)] = restored
             }
@@ -320,17 +433,41 @@ class PaneLayoutIntentStore(
         }
     }
 
+    private fun decodeRetirement(encoded: String): RecordList {
+        require(encoded.length <= MAX_ENVELOPE_CHARS)
+        val envelope = json.decodeFromString(Envelope.serializer(), encoded)
+        require(envelope.version == VERSION && envelope.iv.length == IV_BASE64_CHARS && envelope.ciphertext.length in 24..MAX_CIPHERTEXT_BASE64_CHARS)
+        val clear = cipher.decrypt(CipherEnvelope(Base64.decode(envelope.iv, Base64.NO_WRAP), Base64.decode(envelope.ciphertext, Base64.NO_WRAP)))
+        return try {
+            require(clear.size <= MAX_CLEAR_BYTES)
+            json.decodeFromString(RecordList.serializer(), clear.decodeToString(throwOnInvalidSequence = true)).also {
+                require(it.rows.size <= MAX_ROWS && it.rows.all(::valid) && it.rows.distinctBy { row -> ownerKey(row.owner) }.size == it.rows.size)
+                require(it.transfers.size <= MAX_TRANSFER_ROWS && it.transfers.all(::validTransfer) && it.transfers.distinctBy { row -> transferOwnerKey(row.owner) }.size == it.transfers.size)
+                require(it.retiredRoutes.size <= MAX_RETIRED_ROUTES && it.retiredRoutes.distinct().size == it.retiredRoutes.size && it.retiredRoutes.all { key -> key.matches(Regex("[a-f0-9]{64}")) })
+            }
+        } finally { clear.fill(0) }
+    }
+    private fun encodeRetirement(value: RecordList): String {
+        val clear = json.encodeToString(RecordList.serializer(), value).encodeToByteArray()
+        require(clear.size <= MAX_CLEAR_BYTES)
+        val encrypted = try { cipher.encrypt(clear) } finally { clear.fill(0) }
+        require(encrypted.iv.size == IV_BYTES && encrypted.ciphertext.size <= MAX_CIPHERTEXT_BYTES)
+        return json.encodeToString(Envelope.serializer(), Envelope(VERSION,
+            Base64.encodeToString(encrypted.iv, Base64.NO_WRAP), Base64.encodeToString(encrypted.ciphertext, Base64.NO_WRAP)))
+            .also { require(it.length <= MAX_ENVELOPE_CHARS) }
+    }
+
     @SuppressLint("ApplySharedPref")
     private fun persist(): Boolean {
         return try {
-            val clear = json.encodeToString(RecordList.serializer(), RecordList(rows.values.toList(), transfers.values.toList())).encodeToByteArray()
+            val clear = json.encodeToString(RecordList.serializer(), RecordList(rows.values.toList(), transfers.values.toList(), retiredRoutes.toList())).encodeToByteArray()
             if (clear.size > MAX_CLEAR_BYTES) return false
             val encrypted = cipher.encrypt(clear)
             if (encrypted.iv.size != IV_BYTES || encrypted.ciphertext.size > MAX_CIPHERTEXT_BYTES) return false
             val encoded = json.encodeToString(Envelope.serializer(), Envelope(VERSION,
                 Base64.encodeToString(encrypted.iv, Base64.NO_WRAP), Base64.encodeToString(encrypted.ciphertext, Base64.NO_WRAP)))
             if (encoded.length > MAX_ENVELOPE_CHARS) return false
-            preferences.edit().putString(RECORD, encoded).commit()
+            migration.write(mapOf(RECORD to encoded)) { preferences.edit().putString(RECORD, encoded).commit() }
         } catch (_: Exception) { false }
     }
 
@@ -342,14 +479,19 @@ class PaneLayoutIntentStore(
             row.planToken.matches(Regex("[A-Za-z0-9_.:-]{1,128}")) && row.actionJson.toByteArray(Charsets.UTF_8).size <= MAX_ACTION_BYTES &&
             (row.sourceTabId == null || row.sourceTabId.matches(Regex("[A-Za-z0-9_.:-]{1,128}"))) &&
             (row.sourceWorkspaceId == null || row.sourceWorkspaceId.matches(Regex("[A-Za-z0-9_.:-]{1,128}"))) &&
-            (row.state == "pending" || row.state == "unknown")
+            (row.state == "pending" || row.state == "unknown") && validRoute(row.owner.savedServerRoute, row.owner.origin, row.owner.deviceIdentity, row.owner.credentialIncarnation)
+
+    private fun validRoute(route: SavedServerCustodyRoute?, origin: String, deviceIdentity: String, incarnation: String?): Boolean = if (route == null) incarnation == null else
+        (route.originalScopedCustodyOwner.origin == origin && route.originalScopedCustodyOwner.mount == origin &&
+            route.originalScopedCustodyOwner.pairedDeviceIdentity == deviceIdentity && (incarnation == null || route.credentialIncarnation == incarnation) &&
+            runCatching { java.util.UUID.fromString(route.credentialIncarnation).toString() == route.credentialIncarnation }.getOrDefault(false))
 
     private fun validTransfer(row: PaneTransferIntent): Boolean {
         val owner = row.owner
         val layout = row.sourceLayout ?: return false
         if (owner.origin.isBlank() || owner.origin.length > 2048 || !owner.deviceIdentity.matches(Regex("[a-f0-9]{64}")) ||
             (owner.host != null && owner.host.length !in 1..256) || (owner.session != null && owner.session.length !in 1..256) || (owner.subject != null && owner.subject.length !in 1..256) ||
-            !validId(owner.sourceWorkspaceId) || !validId(owner.sourceTabId) || row.connectionGeneration < 0 || row.leadEpoch < 0 || !row.transferId.matches(Regex("[A-Za-z0-9_-]{1,128}")) ||
+            !validId(owner.sourceWorkspaceId) || !validId(owner.sourceTabId) || !validRoute(owner.savedServerRoute, owner.origin, owner.deviceIdentity, owner.credentialIncarnation) || row.connectionGeneration < 0 || row.leadEpoch < 0 || !row.transferId.matches(Regex("[A-Za-z0-9_-]{1,128}")) ||
             layout.x < 0 || layout.y < 0 || layout.width !in 1..100_000 || layout.height !in 1..100_000 ||
             layout.x.toLong() + layout.width > 100_000 || layout.y.toLong() + layout.height > 100_000 || !validId(layout.focusedPaneId) || layout.cells.size !in 1..64 ||
             layout.cells.map { it.paneId } != row.sourceMembers.map { it.originalPaneId } || layout.cells.map { it.paneId }.distinct().size != layout.cells.size ||
@@ -389,8 +531,8 @@ class PaneLayoutIntentStore(
     private fun validTransferChild(parent: PaneTransferIntent, child: PaneLayoutIntent): Boolean {
         val owner = parent.owner
         if (child.owner.origin != owner.origin || child.owner.deviceIdentity != owner.deviceIdentity || child.owner.host != owner.host ||
-            child.owner.session != owner.session || child.owner.subject != owner.subject || child.sourceTabId != owner.sourceTabId ||
-            child.sourceWorkspaceId != owner.sourceWorkspaceId || parent.sourceMembers.none { member ->
+            child.owner.session != owner.session || child.owner.subject != owner.subject || child.owner.credentialIncarnation != owner.credentialIncarnation || child.sourceTabId != owner.sourceTabId ||
+            child.sourceWorkspaceId != owner.sourceWorkspaceId || child.owner.savedServerRoute != owner.savedServerRoute || parent.sourceMembers.none { member ->
                 member.originalPaneId == child.owner.paneId && parent.mappings.none { it.originalPaneId == member.originalPaneId }
             }) return false
         val action = runCatching { json.parseToJsonElement(child.actionJson) as? JsonObject }.getOrNull() ?: return false
@@ -457,6 +599,19 @@ class PaneLayoutIntentStore(
 
     private fun validId(value: String): Boolean = value.matches(Regex("[A-Za-z0-9_.:-]{1,128}"))
 
+    // Migration route provenance is deliberately outside the frozen operation owner. A current
+    // exact route may find that original receipt without rewriting its missing operation stamp.
+    private fun sameStoredOwner(held: PaneLayoutIntentOwner, requested: PaneLayoutIntentOwner): Boolean = held == requested ||
+        held.startupRouting != null && held.savedServerRoute != null && held.savedServerRoute == requested.savedServerRoute &&
+            sameLegacyScope(held, requested)
+    private fun sameStoredOwner(held: PaneTransferOwner, requested: PaneTransferOwner): Boolean = held == requested ||
+        held.startupRouting != null && held.savedServerRoute != null && held.savedServerRoute == requested.savedServerRoute &&
+            sameLegacyTransferScope(held, requested)
+    private fun resolveOwnerKey(owner: PaneLayoutIntentOwner): String = rows.values.singleOrNull { sameStoredOwner(it.owner, owner) }
+        ?.let { ownerKey(it.owner) } ?: ownerKey(owner)
+    private fun resolveTransferOwnerKey(owner: PaneTransferOwner): String = transfers.values.singleOrNull { sameStoredOwner(it.owner, owner) }
+        ?.let { transferOwnerKey(it.owner) } ?: transferOwnerKey(owner)
+
     private fun ownerKey(owner: PaneLayoutIntentOwner): String = MessageDigest.getInstance("SHA-256")
         .digest(json.encodeToString(PaneLayoutIntentOwner.serializer(), owner).encodeToByteArray())
         .joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -464,7 +619,23 @@ class PaneLayoutIntentStore(
         .digest(json.encodeToString(PaneTransferOwner.serializer(), owner).encodeToByteArray())
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 
-    @Serializable private data class RecordList(val rows: List<PaneLayoutIntent>, val transfers: List<PaneTransferIntent> = emptyList())
+    private fun isRetired(route: SavedServerCustodyRoute?): Boolean = route != null && routeRetirementKey(route) in retiredRoutes
+    private fun routeRetirementKey(route: SavedServerCustodyRoute): String = framedDigest("saved-server-pane-layout-retirement-v1", route.routeHash, route.ownerHash)
+    private fun framedDigest(vararg parts: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        parts.forEach { part ->
+            val bytes = part.encodeToByteArray()
+            digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+            digest.update(bytes)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+    private fun sameLegacyScope(legacy: PaneLayoutIntentOwner, routed: PaneLayoutIntentOwner): Boolean =
+        legacy.copy(savedServerRoute = null, credentialIncarnation = null, startupRouting = null) == routed.copy(savedServerRoute = null, credentialIncarnation = null, startupRouting = null)
+    private fun sameLegacyTransferScope(legacy: PaneTransferOwner, routed: PaneTransferOwner): Boolean =
+        legacy.copy(savedServerRoute = null, credentialIncarnation = null, startupRouting = null) == routed.copy(savedServerRoute = null, credentialIncarnation = null, startupRouting = null)
+
+    @Serializable private data class RecordList(val rows: List<PaneLayoutIntent>, val transfers: List<PaneTransferIntent> = emptyList(), val retiredRoutes: List<String> = emptyList())
     @Serializable private data class Envelope(val version: Int, val iv: String, val ciphertext: String)
 
     companion object {
@@ -473,6 +644,7 @@ class PaneLayoutIntentStore(
         private const val VERSION = 1
         private const val MAX_ROWS = 64
         private const val MAX_TRANSFER_ROWS = 16
+        private const val MAX_RETIRED_ROUTES = 128
         private const val MAX_TRANSFER_ATTEMPTS = 256
         private const val MAX_ACTION_BYTES = 16 * 1024
         private const val MAX_CLEAR_BYTES = 1024 * 1024

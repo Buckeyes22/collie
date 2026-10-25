@@ -25,22 +25,36 @@ import kotlinx.coroutines.launch
 
 /** Read-only capability evidence for the current owning bridge; unmeasured is shown explicitly. */
 class AgentCatalogActivity : AppCompatActivity() {
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
     private lateinit var content: LinearLayout
     private lateinit var refresh: MaterialButton
     private var authorityRegistration: AutoCloseable? = null
     @Volatile private var retired = false
     private var custodyActor: com.lateapex.collie.data.ScopedReadContext? = null
     private var inFlight = false
+    private var presentationGeneration = 0L
     private lateinit var scope: Scope
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind != NavigationTargetKind.CATALOG) {
+            destination.showUnavailable(this); return
+        }
         window.prepareEdgeToEdgeContent()
-        scope = Scope(
+        val extraScope = Scope(
             host = intent.getStringExtra(EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
             session = intent.getStringExtra(EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty),
         )
+        if (addressed != null && ((extraScope.host != null && extraScope.host != addressed.scope.host) ||
+                (extraScope.session != null && extraScope.session != addressed.scope.session))) {
+            destination.showUnavailable(this); return
+        }
+        scope = addressed?.scope ?: extraScope
+        custodyActor = repository.readContext(scope)
+        if (custodyActor == null) { destination.showUnavailable(this); return }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(16), dp(20), dp(24))
@@ -48,7 +62,7 @@ class AgentCatalogActivity : AppCompatActivity() {
         val scroller = ScrollView(this).apply { addView(content) }
         setContentView(scroller)
         window.applySafeContentInsets(scroller)
-        content.addView(text(getString(R.string.agent_catalog_title), 22f, bold = true))
+        content.addView(text(listOfNotNull(destination.ownerDisplayName, getString(R.string.agent_catalog_title)).joinToString(" · "), 22f, bold = true))
         content.addView(text(getString(R.string.agent_catalog_explanation), 15f))
         refresh = MaterialButton(this).apply {
             text = getString(R.string.agent_catalog_refresh)
@@ -58,10 +72,33 @@ class AgentCatalogActivity : AppCompatActivity() {
         authorityRegistration = repository.onReadContextRetired { event ->
             withRetirementOnMain(event, { custodyActor }) {
                 retired = true
-                runOnUiThread { showMessage(getString(R.string.agent_catalog_unavailable)) }
+                presentationGeneration++
+                inFlight = false
+                showMessage(getString(R.string.agent_catalog_unavailable))
+                refresh.isEnabled = false
             }
         }
-        load()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!::content.isInitialized) return
+        val actor = custodyActor
+        if (retired || actor == null || !repository.isCurrent(actor)) {
+            retired = true
+            showMessage(getString(R.string.agent_catalog_unavailable))
+            refresh.isEnabled = false
+        } else load()
+    }
+
+    override fun onStop() {
+        if (::content.isInitialized) {
+            presentationGeneration++
+            inFlight = false
+            showMessage(getString(R.string.agent_catalog_unavailable))
+            if (::refresh.isInitialized) refresh.isEnabled = false
+        }
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -71,23 +108,15 @@ class AgentCatalogActivity : AppCompatActivity() {
     }
 
     private fun load() {
-        if (inFlight || retired) return
+        val captured = custodyActor ?: return
+        if (inFlight || retired || !repository.isCurrent(captured) || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return
         inFlight = true
         refresh.isEnabled = false
+        val generation = ++presentationGeneration
         showMessage(getString(R.string.agent_catalog_loading))
         lifecycleScope.launch {
-            val captured = repository.readContext(scope)
-            if (captured == null) {
-                showMessage(getString(R.string.agent_catalog_unavailable))
-                finishLoad()
-                return@launch
-            }
-            custodyActor = captured
             val result = repository.agentCapabilities(scope, captured)
-            if (isFinishing || retired || !repository.isCurrent(captured)) {
-                finishLoad()
-                return@launch
-            }
+            if (!presentationCurrent(captured, generation)) return@launch
             when (result) {
                 is ApiResult.Success -> render(result.value)
                 is ApiResult.NotModified -> showMessage(getString(R.string.agent_catalog_unavailable))
@@ -99,15 +128,12 @@ class AgentCatalogActivity : AppCompatActivity() {
                     showMessage(getString(if (unsupported) R.string.agent_catalog_unsupported else R.string.agent_catalog_unavailable))
                 }
             }
-            finishLoad()
+            finishLoad(generation)
         }
     }
 
     private fun render(response: AgentCapabilitiesResponse) {
-        content.removeAllViews()
-        content.addView(text(getString(R.string.agent_catalog_title), 22f, bold = true))
-        content.addView(text(getString(R.string.agent_catalog_explanation), 15f))
-        content.addView(refresh)
+        clearRenderedRows()
         content.addView(text(getString(R.string.agent_catalog_backend, response.mux), 14f, bold = true))
         content.addView(text(response.note, 14f))
         response.muxCapabilities?.let { capabilities ->
@@ -164,16 +190,25 @@ class AgentCatalogActivity : AppCompatActivity() {
 
     private fun showMessage(message: String) {
         if (!::content.isInitialized) return
-        val header = content.getChildAt(0)
-        val explanation = content.getChildAt(1)
-        content.removeAllViews()
-        header?.let(content::addView)
-        explanation?.let(content::addView)
-        if (::refresh.isInitialized && refresh.parent == null) content.addView(refresh)
+        clearRenderedRows()
         content.addView(text(message, 15f))
     }
 
-    private fun finishLoad() {
+    private fun clearRenderedRows() {
+        if (!::content.isInitialized) return
+        for (index in content.childCount - 1 downTo 3) {
+            val child = content.getChildAt(index)
+            wipePluginViews(child)
+            content.removeViewAt(index)
+        }
+    }
+
+    private fun presentationCurrent(actor: com.lateapex.collie.data.ScopedReadContext, generation: Long): Boolean =
+        generation == presentationGeneration && !retired && custodyActor === actor &&
+            lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) && repository.isCurrent(actor)
+
+    private fun finishLoad(generation: Long) {
+        if (generation != presentationGeneration) return
         inFlight = false
         if (::refresh.isInitialized) refresh.isEnabled = !retired
     }

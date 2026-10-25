@@ -1,0 +1,10 @@
+<resources>
+    <string name="startup_storage_recovery_title">Saved servers need local storage recovery</string>
+    <string name="startup_storage_recovery_message">Your saved connection data is preserved. Retry to finish the local upgrade.</string>
+    <string name="startup_storage_recovery_retry">Retry local upgrade</string>
+    <string name="startup_storage_recovery_settings">Phone settings and diagnostics</string>
+    <string name="startup_storage_recovery_updates">Android app updates</string>
+    <string name="startup_servers_onboarding">Add a server to get started.</string>
+    <string name="startup_servers_choose">Choose a saved server to continue. All servers is not available yet.</string>
+    <string name="startup_server_pairing_required">This saved server needs pairing before it can open.</string>
+</resources>

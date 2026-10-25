@@ -64,7 +64,7 @@ class ChangesViewModelTest {
                     val hash = "a".repeat(40)
                     val file = ChangedFile("src/a.kt", null, ChangeStatus.MODIFIED, 1, 0, false)
                     val calls = mutableListOf<String>()
-                    val api = object : CollieApi by app.container.api {
+                    val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
                         override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                             ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
                                 "/listed/root", listOf(ChangedRepo(".", "repo", listOf(file))), false, false, emptyList(),
@@ -125,7 +125,7 @@ class ChangesViewModelTest {
                 val target = ChangesTarget.Workspace("workspace")
                 val scope = Scope()
                 var denied = false
-                val api = object : CollieApi by app.container.api {
+                val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
                     override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup): ApiResult<ChangesListAnswer> =
                         if (denied) ApiResult.Failure(ApiFailure.Http(401, "fixture gateway denial", null)) else
                             ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
@@ -176,7 +176,7 @@ class ChangesViewModelTest {
                 val pendingDiff = CompletableDeferred<ApiResult<ChangeDiffAnswer>>()
                 var diffCalls = 0
                 val target = ChangesTarget.Pane("pane")
-                val api = object : CollieApi by app.container.api {
+                val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
                     override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                         ApiResult.Success(ChangesListAnswer(target, null, null, ChangesListState.Available(
                             "/listed/root", listOf(ChangedRepo(".", "repo", listOf(file))), false, false, emptyList(),
@@ -231,7 +231,7 @@ class ChangesViewModelTest {
                 val target = ChangesTarget.Workspace("workspace")
                 val pending = CompletableDeferred<ApiResult<ChangeCommitHistoryAnswer>>()
                 var historyCalls = 0
-                val api = object : CollieApi by app.container.api {
+                val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
                     override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                         ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
                             "/listed/root", emptyList(), false, false, emptyList(),
@@ -295,7 +295,7 @@ class ChangesViewModelTest {
                 val hash = "0123456789abcdef0123456789abcdef01234567"
                 val oldHash = "1123456789abcdef0123456789abcdef01234567"
                 var historyCalls = 0
-                val api = object : CollieApi by app.container.api {
+                val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
                     override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                         ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
                             "/listed/root", emptyList(), false, false, emptyList(),

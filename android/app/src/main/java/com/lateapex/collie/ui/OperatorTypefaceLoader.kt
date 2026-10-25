@@ -21,7 +21,7 @@ internal class OperatorTypefaceLoader(
     private val fetch: suspend (OperatorFontRow, ScopedReadContext) -> ApiResult<ByteArray> = repository::operatorFont,
     private val parse: ((OperatorFontRow, ByteArray) -> Typeface)? = null,
     private val publish: (OperatorFontRow, ScopedReadContext, Typeface, () -> Boolean) -> Boolean =
-        { row, actor, face, current -> PreferredTypeface.publishOperator(context.applicationContext, row, actor, face, current) },
+        { row, actor, face, current -> PreferredTypeface.publishOperator(context.applicationContext, repository, row, actor, face, current) },
 ) {
     private val appContext = context.applicationContext
 
@@ -36,17 +36,19 @@ internal class OperatorTypefaceLoader(
         actor: ScopedReadContext,
         isCurrentSelection: () -> Boolean = { true },
     ): Result {
+        val version = OperatorTypefaceRestorer.selectionVersion()
+        val currentChoice = { isCurrentSelection() && OperatorTypefaceRestorer.selectionVersion() == version }
         if (!row.valid()) return Result.Failed("Invalid font declaration")
-        if (!isCurrentSelection() || !actorIsCurrent(actor)) return Result.Stale
+        if (!currentChoice() || !actorIsCurrent(actor)) return Result.Stale
         return when (val response = fetch(row, actor)) {
             is ApiResult.Failure -> Result.Failed(response.error.displayText())
             is ApiResult.NotModified -> Result.Failed("Font response was not available")
             is ApiResult.Success -> {
-                if (!isCurrentSelection() || !actorIsCurrent(actor)) return Result.Stale
+                if (!currentChoice() || !actorIsCurrent(actor)) return Result.Stale
                 val typeface = try {
                     withContext(Dispatchers.IO) {
                         parseMutex.withLock {
-                            if (!isCurrentSelection() || !actorIsCurrent(actor)) null
+                            if (!currentChoice() || !actorIsCurrent(actor)) null
                             else parse?.invoke(row, response.value) ?: buildTypeface(row, response.value)
                         }
                     } ?: return Result.Stale
@@ -57,8 +59,8 @@ internal class OperatorTypefaceLoader(
                 }
                 // The selection fence is checked after synchronous platform parsing, immediately
                 // before publication; an older held response can never overwrite a newer choice.
-                if (!isCurrentSelection() || !actorIsCurrent(actor)) return Result.Stale
-                if (!publish(row, actor, typeface, isCurrentSelection)) return Result.Stale
+                if (!currentChoice() || !actorIsCurrent(actor)) return Result.Stale
+                if (!publish(row, actor, typeface, currentChoice)) return Result.Stale
                 Result.Loaded(row)
             }
         }

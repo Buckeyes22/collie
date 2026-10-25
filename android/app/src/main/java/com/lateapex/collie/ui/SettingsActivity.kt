@@ -18,6 +18,7 @@ import com.lateapex.collie.databinding.ActivitySettingsBinding
 import com.lateapex.collie.domain.Connection
 import com.lateapex.collie.data.AuthorityRetirement
 import com.lateapex.collie.data.ScopedReadContext
+import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.data.custodyOwner
 import com.lateapex.collie.network.ApiResult
 import com.lateapex.collie.network.OperatorFontRow
@@ -33,22 +34,12 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.Job
 import java.util.concurrent.atomic.AtomicLong
 
-internal data class SettingsEntryRequest(
-    val pairCode: String?,
-    val focusDevices: Boolean,
-) {
+internal data class SettingsEntryRequest(val focusDevices: Boolean) {
     companion object {
-        /** Read navigation once. Removing the extras keeps recreation or a later clear-top delivery
-         * from restoring a pairing code whose field the operator has already edited or submitted. */
         fun consume(intent: Intent): SettingsEntryRequest {
-            val pairCode = intent.getStringExtra(SettingsActivity.EXTRA_PAIR_CODE)
-                ?.trim()
-                ?.takeIf(String::isNotEmpty)
-                ?.uppercase(Locale.ENGLISH)
-            val focusDevices = intent.getBooleanExtra(SettingsActivity.EXTRA_FOCUS_DEVICES, false) || pairCode != null
-            intent.removeExtra(SettingsActivity.EXTRA_PAIR_CODE)
+            val focus = intent.getBooleanExtra(SettingsActivity.EXTRA_FOCUS_DEVICES, false)
             intent.removeExtra(SettingsActivity.EXTRA_FOCUS_DEVICES)
-            return SettingsEntryRequest(pairCode, focusDevices)
+            return SettingsEntryRequest(focus)
         }
     }
 }
@@ -60,6 +51,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var serverControls: SettingsServerControls
     private var disconnecting = false
     private var disconnectSheet: CollieBottomSheetDialog? = null
+    private var disconnectActor: ScopedReadContext? = null
     private var operatorFontActor: ScopedReadContext? = null
     private var operatorFontsObserver: AutoCloseable? = null
     private val operatorTypefaceGeneration = AtomicLong(0)
@@ -70,21 +62,32 @@ class SettingsActivity : AppCompatActivity() {
     private var operatorFontCatalogLoading = false
     private var operatorFontCatalogAdmitted = false
 
-    @androidx.annotation.VisibleForTesting internal var repositoryForTests: com.lateapex.collie.data.CollieRepository? = null
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private var explicitServerDestination = false
+    private val hasServerLane: Boolean get() = destination.hasLane
     private val repository
-        get() = repositoryForTests ?: (application as CollieApplication).container.repository
+        get() = check(hasServerLane) { "Phone settings have no server repository" }.let { destination.repository }
+    internal val serverSettingsScope get() = destination.target?.scope ?: Scope()
+    internal fun putOnServerDestination(intent: Intent, kind: NavigationTargetKind, scope: Scope = serverSettingsScope): Intent =
+        destination.putOn(intent, NavigationTarget(kind, scope))
+    internal fun putOnServerDestination(intent: Intent, target: NavigationTarget): Intent =
+        destination.putOn(intent, target)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        explicitServerDestination = intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION)
+        if (explicitServerDestination && (!destination.available || destination.target?.kind != NavigationTargetKind.SERVER_SETTINGS)) {
+            destination.showUnavailable(this)
+            return
+        }
         window.prepareEdgeToEdgeContent()
         binding = ActivitySettingsBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        binding.settingsHeaderTitle.text = listOfNotNull(destination.ownerDisplayName, getString(R.string.settings_title)).joinToString(" · ")
         window.applySafeContentInsets(binding.root)
-        val legacyEntry = SettingsEntryRequest.consume(intent)
-        val imported = LinkImportHandoff.consumeConfirmed(intent, application as CollieApplication)
-        val pairing = imported?.candidate as? LinkImportCoordinator.Candidate.Pairing
-        val entry = if (pairing != null && imported.owner.current(application as CollieApplication))
-            SettingsEntryRequest(pairing.code, true) else legacyEntry
+        val entry = SettingsEntryRequest.consume(intent)
+        // Import confirmation enters the dedicated pairing host, never Settings code fields.
+        intent.removeExtra(LinkImportHandoff.EXTRA_ID)
 
         nativePreferences = NativePreferences(this)
         binding.settingsBackButton.setOnClickListener { returnToDashboard() }
@@ -93,25 +96,35 @@ class SettingsActivity : AppCompatActivity() {
             it.bindDisplay(binding.settingsLocalPreferences)
             it.bindBehavior(binding.settingsBehaviorPreferences)
             it.setOnOperatorTypefaceSelected(::selectOperatorTypeface)
-            it.setOnTypefaceSelectionInvalidated(::invalidateOperatorTypefaceSelection)
+            it.setOnTypefaceSelectionInvalidated {
+                OperatorTypefaceRestorer.supersede()
+                invalidateOperatorTypefaceSelection()
+            }
         }
-        PreferredTypeface.observe(repository)
-        operatorFontsObserver = repository.onReadContextRetired(::onOperatorFontActorRetired)
-        RetentionSettingsSection(this, nativePreferences, repository).bind(binding.settingsBehaviorPreferences)
-        serverControls = SettingsServerControls(
-            this,
-            repository,
-            onConnection = { presentation ->
-                renderServerConnection(presentation)
-                retryOperatorFontCatalogAfterRefresh()
-            },
-            onSpeechCapability = localPreferences::setHandsFreeCapability,
-            initialPairCode = entry.pairCode,
-            importedPairing = imported?.takeIf { pairing != null },
-            focusDevices = entry.focusDevices,
-            onRevealDevices = ::revealDevices,
-        ).also { it.bind(binding.settingsServerControls, binding.settingsPairingHost) }
-        binding.settingsServerControls.addView(
+        val laneRepository = if (hasServerLane) destination.repository else null
+        if (laneRepository != null) {
+            operatorFontsObserver = laneRepository.onReadContextRetired(::onOperatorFontActorRetired)
+        }
+        RetentionSettingsSection(this, nativePreferences, laneRepository).bind(binding.settingsBehaviorPreferences)
+        if (laneRepository != null) {
+            serverControls = SettingsServerControls(
+                this,
+                laneRepository,
+                onConnection = { presentation ->
+                    renderServerConnection(presentation)
+                    retryOperatorFontCatalogAfterRefresh()
+                },
+                onSpeechCapability = localPreferences::setHandsFreeCapability,
+                focusDevices = entry.focusDevices,
+                onRevealDevices = ::revealDevices,
+            ).also { it.bind(binding.settingsServerControls, binding.settingsPairingHost) }
+        } else {
+            binding.settingsServerControls.visibility = View.GONE
+            binding.settingsConnectionCard.visibility = View.GONE
+            binding.root.findViewById<View>(R.id.settings_agent_catalog_button)?.visibility = View.GONE
+            binding.settingsLocalPreferences.addView(phoneUpdatesButton())
+        }
+        if (laneRepository != null) binding.settingsServerControls.addView(
             com.google.android.material.button.MaterialButton(this).apply {
                 id = R.id.settings_import_link
                 setText(R.string.link_import_title)
@@ -120,13 +133,14 @@ class SettingsActivity : AppCompatActivity() {
                 setOnClickListener { startActivity(LinkImportActivity.intent(this@SettingsActivity)) }
             },
         )
-        binding.settingsServerControls.addView(
+        if (laneRepository != null) binding.settingsServerControls.addView(
             com.google.android.material.button.MaterialButton(this).apply {
                 setText(R.string.settings_manage_launchers)
                 isAllCaps = false
                 minHeight = (48 * resources.displayMetrics.density).toInt()
                 setOnClickListener {
-                    startActivity(LaunchRecipeActivity.intent(this@SettingsActivity, repository.selectedScope.value, LaunchRecipeActivity.MODE_RECIPES))
+                    startActivity(destination.putOn(LaunchRecipeActivity.intent(this@SettingsActivity, serverSettingsScope, LaunchRecipeActivity.MODE_RECIPES),
+                        NavigationTarget(NavigationTargetKind.NEW_LAUNCH, serverSettingsScope)))
                 }
             },
             android.widget.LinearLayout.LayoutParams(
@@ -136,18 +150,19 @@ class SettingsActivity : AppCompatActivity() {
         )
 
 
-        binding.settingsServerControls.addView(
+        if (laneRepository != null) binding.settingsServerControls.addView(
             com.google.android.material.button.MaterialButton(this).apply {
                 setText(R.string.android_updates_title)
                 isAllCaps = false
                 setOnClickListener { startActivity(Intent(this@SettingsActivity, AndroidAppUpdatesActivity::class.java)) }
             },
         )
-        binding.settingsServerControls.addView(
+        if (laneRepository != null) binding.settingsServerControls.addView(
             com.google.android.material.button.MaterialButton(this).apply {
                 setText(R.string.native_notifications_title)
                 isAllCaps = false
-                setOnClickListener { startActivity(Intent(this@SettingsActivity, NativeNotificationsActivity::class.java)) }
+                setOnClickListener { startActivity(destination.putOn(Intent(this@SettingsActivity, NativeNotificationsActivity::class.java),
+                    NavigationTarget(NavigationTargetKind.NOTIFICATION_ENROLLMENT, serverSettingsScope))) }
             },
         )
         binding.root.applyAppTypeface()
@@ -166,20 +181,21 @@ class SettingsActivity : AppCompatActivity() {
             startActivity(Intent(this, LicensesActivity::class.java))
         }
         binding.root.findViewById<View>(R.id.settings_agent_catalog_button)?.setOnClickListener {
-            startActivity(AgentCatalogActivity.intent(this))
+            startActivity(destination.putOn(AgentCatalogActivity.intent(this, serverSettingsScope),
+                NavigationTarget(NavigationTargetKind.CATALOG, serverSettingsScope)))
         }
         binding.root.findViewById<View>(R.id.settings_diagnostics_send_button)?.setOnClickListener {
             confirmSendDiagnostics()
         }
 
-        lifecycleScope.launch {
+        if (laneRepository != null) lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    repository.connection.collect(::renderConnection)
+                    laneRepository.connection.collect(::renderConnection)
                 }
                 launch {
-                    combine(repository.connection, repository.selectedScope, repository.readSource) { _, scope, _ -> scope }
-                        .map { scope -> repository.readContext(scope) }
+                    combine(laneRepository.connection, laneRepository.selectedScope, laneRepository.readSource) { _, scope, _ -> if (explicitServerDestination) serverSettingsScope else scope }
+                        .map { scope -> laneRepository.readContext(scope) }
                         .distinctUntilChanged { previous, current ->
                             previous?.key == current?.key && previous?.navigationGeneration == current?.navigationGeneration
                         }
@@ -195,7 +211,7 @@ class SettingsActivity : AppCompatActivity() {
                 previousActor.navigationGeneration != actor.navigationGeneration)) {
             invalidateOperatorTypefaceSelection()
             operatorAdmittedFonts = emptyList()
-            PreferredTypeface.clearLoadedOperator()
+            PreferredTypeface.clearLoadedOperatorFor(repository)
             binding.root.applyAppTypeface()
         }
         operatorFontActor = actor
@@ -203,7 +219,7 @@ class SettingsActivity : AppCompatActivity() {
         if (actor == null) {
             operatorFontCatalogLoading = false
             localPreferences.updateOperatorFonts(emptyList(), null, loading = false)
-            PreferredTypeface.clearLoadedOperator()
+            PreferredTypeface.clearLoadedOperatorFor(repository)
             binding.root.applyAppTypeface()
             return
         }
@@ -224,17 +240,17 @@ class SettingsActivity : AppCompatActivity() {
                     }
                     localPreferences.updateOperatorFonts(rows, owner, loading = false)
                     val selected = nativePreferences.operatorTypefaceSelection
-                    if (selected?.ownerFingerprint == owner) {
+                    if (selected?.matches(actor) == true) {
                         val row = rows.firstOrNull { it.family == selected.family && it.basename == selected.basename }
                         if (row != null) launchOperatorTypefaceLoad(row, actor, showLoading = false)
                         else {
                             nativePreferences.clearOperatorTypeface()
-                            PreferredTypeface.clearLoadedOperator()
+                            PreferredTypeface.clearLoadedOperatorFor(repository)
                             binding.root.applyAppTypeface()
                             localPreferences.operatorFontUnavailable()
                         }
                     } else {
-                        PreferredTypeface.clearLoadedOperator()
+                        PreferredTypeface.clearLoadedOperatorFor(repository)
                         binding.root.applyAppTypeface()
                     }
                 }
@@ -243,7 +259,7 @@ class SettingsActivity : AppCompatActivity() {
                         invalidateOperatorTypefaceSelection()
                         operatorAdmittedFonts = emptyList()
                         localPreferences.updateOperatorFonts(emptyList(), owner, loading = false)
-                        PreferredTypeface.clearLoadedOperator()
+                        PreferredTypeface.clearLoadedOperatorFor(repository)
                         binding.root.applyAppTypeface()
                         localPreferences.operatorFontUnavailable()
                     }
@@ -269,11 +285,11 @@ class SettingsActivity : AppCompatActivity() {
     private fun selectOperatorTypeface(row: OperatorFontRow) {
         val actor = operatorFontActor ?: return
         if (row !in operatorAdmittedFonts) return
+        OperatorTypefaceRestorer.supersede()
         launchOperatorTypefaceLoad(row, actor, showLoading = true)
     }
 
     private fun invalidateOperatorTypefaceSelection() {
-        OperatorTypefaceRestorer.supersede()
         operatorTypefaceGeneration.incrementAndGet()
         operatorTypefaceJob?.cancel()
         operatorTypefaceJob = null
@@ -301,7 +317,7 @@ class SettingsActivity : AppCompatActivity() {
             }
             OperatorTypefaceLoader.Result.Stale -> {
                 if (isCurrentSelection() && operatorFontActor === actor) {
-                    PreferredTypeface.clearLoadedOperator()
+                    PreferredTypeface.clearLoadedOperatorFor(repository)
                     binding.root.applyAppTypeface()
                     localPreferences.updateOperatorFonts(emptyList(), null, loading = false)
                 }
@@ -311,7 +327,6 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun onOperatorFontActorRetired(event: AuthorityRetirement) {
-        PreferredTypeface.onActorRetired(event)
         val actor = operatorFontActor ?: return
         if (!event.affects(actor)) return
         runOnUiThread {
@@ -327,9 +342,27 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    internal fun openSavedPairingReview() {
+        if (!hasServerLane || isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val actor = repository.readContext() ?: return
+        if (!repository.isCurrent(actor)) return
+        val app = (application as CollieApplication).container
+        if (!app.savedServerManagementEnabled) return
+        val id = actor.committedServerId ?: return
+        val record = app.serverRegistry.capture().find(id) ?: return
+        if (record.activeConnection !== actor.connection || record.credentialIncarnationId != actor.connectionIncarnation) return
+        val originalNavigation = app.dashboardNavigation.capture().revision
+        startActivity(ServerPairingActivity.repairIntent(this, id, originalNavigation,
+            record.credentialRevision, record.credentialIncarnationId))
+    }
+
     override fun onStop() {
         operatorFontCatalogRetryJob?.cancel()
         operatorFontCatalogRetryJob = null
+        if (!disconnecting) {
+            disconnectSheet?.dismiss()
+            disconnectActor = null
+        }
         super.onStop()
     }
 
@@ -355,10 +388,21 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun returnToDashboard() {
-        startActivity(Intent(this, MainActivity::class.java).apply {
+        if (!hasServerLane) {
+            finish()
+            return
+        }
+        startActivity(destination.putOn(Intent(this, DashboardActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        })
+        }, NavigationTarget(NavigationTargetKind.SERVER_HOME, serverSettingsScope)))
         finish()
+    }
+
+    private fun phoneUpdatesButton(): View = com.google.android.material.button.MaterialButton(this).apply {
+        setText(R.string.android_updates_title)
+        isAllCaps = false
+        minHeight = (48 * resources.displayMetrics.density).toInt()
+        setOnClickListener { startActivity(Intent(this@SettingsActivity, AndroidAppUpdatesActivity::class.java)) }
     }
 
     private fun bindAppearance() = with(binding) {
@@ -399,7 +443,10 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun confirmDisconnect() {
-        if (repository.connection.value == null || disconnecting) return
+        val laneRepository = if (hasServerLane) destination.repository else return
+        val actor = laneRepository.readContext(serverSettingsScope) ?: return
+        if (!laneRepository.isCurrent(actor) || laneRepository.connection.value !== actor.connection || disconnecting) return
+        disconnectActor = actor
         val sheet = CollieBottomSheetDialog(this, getString(R.string.settings_disconnect_confirm_title))
         val content = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
@@ -407,6 +454,13 @@ class SettingsActivity : AppCompatActivity() {
                 setText(R.string.settings_disconnect_confirm_message)
                 textSize = 14f
                 setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.collie_muted))
+            })
+            val ownerLabel = destination.ownerDisplayName ?: "${actor.connection.label} · ${actor.connection.origin.value}"
+            addView(android.widget.TextView(this@SettingsActivity).apply {
+                text = ownerLabel
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.collie_foreground))
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             })
             addView(com.google.android.material.button.MaterialButton(this@SettingsActivity).apply {
                 setText(R.string.settings_disconnect)
@@ -416,8 +470,9 @@ class SettingsActivity : AppCompatActivity() {
                 setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.collie_on_destructive))
                 isAllCaps = false
                 setOnClickListener {
+                    val captured = disconnectActor
                     sheet.dismiss()
-                    disconnectLocally()
+                    if (captured != null) disconnectLocally(captured)
                 }
             }, android.widget.LinearLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -425,7 +480,12 @@ class SettingsActivity : AppCompatActivity() {
             ).apply { topMargin = resources.getDimensionPixelSize(R.dimen.collie_card_gap) })
         }
         sheet.setSheetContent(content)
-        sheet.setOnDismissListener { if (disconnectSheet === sheet) disconnectSheet = null }
+        sheet.setOnDismissListener {
+            if (disconnectSheet === sheet) {
+                disconnectSheet = null
+                if (!disconnecting) disconnectActor = null
+            }
+        }
         disconnectSheet = sheet
         sheet.show()
     }
@@ -494,40 +554,35 @@ class SettingsActivity : AppCompatActivity() {
         serverVersionValue.text = value.serverBuild ?: getString(R.string.settings_parity_unknown)
     }
 
-    private fun disconnectLocally() {
+    private fun disconnectLocally(actor: ScopedReadContext) {
         if (disconnecting) return
+        val laneRepository = if (hasServerLane) destination.repository else return
+        if (!laneRepository.isCurrent(actor)) return
         disconnecting = true
         binding.disconnectButton.isEnabled = false
         binding.settingsError.visibility = View.GONE
         lifecycleScope.launch {
             try {
-                repository.disconnect()
+                if (!laneRepository.disconnect(actor)) throw IllegalStateException("The original server destination is no longer current")
                 startActivity(
-                    Intent(this@SettingsActivity, MainActivity::class.java).addFlags(
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP,
-                    ),
+                    Intent(this@SettingsActivity, DashboardActivity::class.java).putExtra(DashboardActivity.EXTRA_LOCAL_HOME, true),
                 )
                 finish()
             } catch (_: IllegalStateException) {
                 disconnecting = false
+                disconnectActor = null
                 binding.settingsError.setText(R.string.settings_disconnect_failed)
                 binding.settingsError.visibility = View.VISIBLE
-                renderConnection(repository.connection.value)
+                renderConnection(laneRepository.connection.value)
             }
         }
     }
 
     companion object {
-        const val EXTRA_PAIR_CODE = "com.lateapex.collie.extra.SETTINGS_PAIR_CODE"
         const val EXTRA_FOCUS_DEVICES = "com.lateapex.collie.extra.SETTINGS_FOCUS_DEVICES"
-
-        fun intent(
-            context: Context,
-            pairCode: String? = null,
-            focusDevices: Boolean = false,
-        ): Intent = Intent(context, SettingsActivity::class.java).apply {
-            pairCode?.trim()?.takeIf(String::isNotEmpty)?.let { putExtra(EXTRA_PAIR_CODE, it.uppercase(Locale.ENGLISH)) }
-            if (focusDevices || pairCode != null) putExtra(EXTRA_FOCUS_DEVICES, true)
-        }
+        fun intent(context: Context, focusDevices: Boolean = false): Intent =
+            Intent(context, SettingsActivity::class.java).apply {
+                if (focusDevices) putExtra(EXTRA_FOCUS_DEVICES, true)
+            }
     }
 }

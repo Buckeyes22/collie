@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.CollieApplication
+import com.lateapex.collie.AppContainer
 import com.lateapex.collie.R
 import com.lateapex.collie.data.*
 import com.lateapex.collie.domain.*
@@ -36,11 +37,23 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
+class OfflineRetentionFixtureApplication : CollieApplication() {
+    internal val serverCertificate: HeldCertificate by lazy {
+        HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
+    }
+    private val cleanHttpsClient: okhttp3.OkHttpClient by lazy {
+        val trusted = HandshakeCertificates.Builder().addTrustedCertificate(serverCertificate.certificate).build()
+        okhttp3.OkHttpClient.Builder().sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build()
+    }
+    override fun createContainer(): AppContainer = AppContainer(this, AgentFixtureCipher(), cleanHttpsClient)
+}
+
 /** Actual TLS/API/repository and public ViewModel/Activity consumers. Crypto is real AES/GCM
  * with an ephemeral fixture key; the separate instrumentation case owns Android Keystore proof. */
 @OptIn(ExperimentalCoroutinesApi::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @RunWith(RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = OfflineRetentionFixtureApplication::class)
 class OfflineRetentionConsumerTest {
     private val dispatcher = StandardTestDispatcher()
     private val models = ViewModelStore()
@@ -97,15 +110,11 @@ class OfflineRetentionConsumerTest {
 
     @Test fun stoppedActualPaneCopiesAreSynchronouslyWipedByOffMainOriginalOwnerDisconnect() {
         Fixture().use { f ->
-            val scope = f.seedPane()
-            val repo = f.repository()
-            val container = f.app.container
-            val field = container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-            val originalRepository = field.get(container)
-            field.set(container, repo)
-            val controller = Robolectric.buildActivity(PaneActivity::class.java, Intent(f.app, PaneActivity::class.java)
-                .putExtra(PaneActivity.EXTRA_PANE_ID, "pane-1").putExtra(PaneActivity.EXTRA_AGENT, "shell"))
-                .create().start().resume()
+            val scope = f.seedPaneRuntime()
+            val owner = requireNotNull(f.savedOwner)
+            val controller = Robolectric.buildActivity(PaneActivity::class.java, f.paneIntent()).create()
+            val repo = f.activityRepository(controller.get())
+            controller.start().resume()
             try {
                 val activity = controller.get()
                 await("real Activity draws encrypted retained terminal") { activity.findViewById<TextView>(R.id.terminal_text).text.toString().contains(MIRROR) }
@@ -116,13 +125,13 @@ class OfflineRetentionConsumerTest {
                 editor.setText("volatile current draft")
                 controller.pause().stop()
                 val failures = CopyOnWriteArrayList<Throwable>()
-                val retired = Thread { try { runBlocking { repo.disconnect() } } catch (failure: Throwable) { failures += failure } }
+                val retired = Thread { try { owner.remove() } catch (failure: Throwable) { failures += failure } }
                 retired.start()
                 await("off-main disconnect returns after the stopped screen ACK") { !retired.isAlive }
                 assertTrue(failures.toString(), failures.isEmpty())
                 assertEquals("", terminal.text.toString()); assertEquals("", editor.text.toString())
-                assertNull(f.store.pane(scope)); assertEquals(0, f.effects())
-            } finally { controller.destroy(); field.set(container, originalRepository) }
+                assertNull(f.runtimeStore.pane(scope)); assertEquals(0, f.effects())
+            } finally { controller.destroy() }
         }
     }
 
@@ -272,18 +281,15 @@ class OfflineRetentionConsumerTest {
 
     @Test fun actualStoppedPaneAckClearsCopiedRamAfterAcceptedHeadlessPasswordWithRetentionOff() {
         Fixture().use { f ->
-            assertTrue(f.store.chooseRetention(OfflineContentStore.Retention.OFF))
-            assertFalse(f.store.draftsEnabled)
-            val preferences = NativePreferences(f.app, f.store) // The actual facade retains its preference consumer.
-            val repo = f.repository()
-            val container = f.app.container
-            val field = container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-            val previous = field.get(container)
-            field.set(container, repo)
+            val preferences = f.app.container.nativePreferences
+            assertTrue(f.runtimeStore.chooseRetention(OfflineContentStore.Retention.OFF))
+            assertFalse(f.runtimeStore.draftsEnabled)
+            val paneIntent = f.paneIntent()
+            val owner = requireNotNull(f.savedOwner)
             f.online = true
-            val controller = Robolectric.buildActivity(PaneActivity::class.java, Intent(f.app, PaneActivity::class.java)
-                .putExtra(PaneActivity.EXTRA_PANE_ID, f.address.paneId).putExtra(PaneActivity.EXTRA_AGENT, "shell"))
-                .create().start().resume()
+            val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent).create()
+            val repo = f.activityRepository(controller.get())
+            controller.start().resume()
             try {
                 val activity = controller.get()
                 await("the actual Activity accepts its current HTTPS mirror") {
@@ -309,13 +315,13 @@ class OfflineRetentionConsumerTest {
                 await("headless password retirement returns only after the stopped Activity ACK") { !retired.isAlive }
                 assertTrue(failures.toString(), failures.isEmpty())
                 assertEquals("", editor.text.toString())
-                assertEquals("", NativePreferences(f.app, f.store).paneDraft(local.key, local.owner, local.scope))
+                assertEquals("", preferences.paneDraft(local.key, local.owner, local.scope))
                 preferences.savePaneDraft(local.key, "password future copy", local.owner, local.scope, local.localIdentity) { repo.isLocalDraftCurrent(local) }
                 assertEquals("", preferences.paneDraft(local.key, local.owner, local.scope))
-                assertFalse(f.store.draftsEnabled)
-                assertEquals(OfflineContentStore.Retention.OFF, f.store.retention)
+                assertFalse(f.runtimeStore.draftsEnabled)
+                assertEquals(OfflineContentStore.Retention.OFF, f.runtimeStore.retention)
                 assertEquals(0, f.effects())
-            } finally { controller.destroy(); field.set(container, previous) }
+            } finally { controller.destroy(); runCatching { owner.remove() } }
         }
     }
 
@@ -503,20 +509,16 @@ class OfflineRetentionConsumerTest {
     @Test fun actualSupporting503AcknowledgementsKeepSavedViewsWhileRealOwnerRetirementStillWipesThem() {
         val fingerprint = android.os.Build.FINGERPRINT
         try { Fixture().use { f ->
-            val scope = f.seedPane()
+            val scope = f.seedPaneRuntime()
             // Application initialization keeps its original JVM watchdog behavior. Only this
             // owned Activity render takes the actual asynchronous text-preparation branch.
             org.robolectric.shadows.ShadowBuild.setFingerprint("collie-owned-async-render")
-            val repo = f.repository()
-            val container = f.app.container
-            val field = container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-            val previous = field.get(container)
-            field.set(container, repo)
+            val owner = requireNotNull(f.savedOwner)
             val config = HeldPane(); val snapshot = HeldPane()
             f.heldConfig = config; f.heldSnapshot = snapshot
-            val controller = Robolectric.buildActivity(PaneActivity::class.java, Intent(f.app, PaneActivity::class.java)
-                .putExtra(PaneActivity.EXTRA_PANE_ID, f.address.paneId).putExtra(PaneActivity.EXTRA_AGENT, "shell"))
-                .create().start().resume()
+            val controller = Robolectric.buildActivity(PaneActivity::class.java, f.paneIntent()).create()
+            val repo = f.activityRepository(controller.get())
+            controller.start().resume()
             var notification: AutoCloseable? = null
             try {
                 val activity = controller.get()
@@ -540,7 +542,7 @@ class OfflineRetentionConsumerTest {
                 }
                 assertTrue("Temporary read-only admission freeze cannot erase the opted mirror", terminal.text.toString().contains(MIRROR))
                 assertEquals("ordinary current draft", editor.text.toString())
-                assertNotNull(f.store.pane(scope)); assertFalse(repo.writesAllowed())
+                assertNotNull(f.runtimeStore.pane(scope)); assertFalse(repo.writesAllowed())
                 snapshot.release.countDown()
                 await("actual snapshot503 callback completes after the Activity ACK") { acknowledgedFreezes.get() == 2 }
                 assertTrue(terminal.text.toString().contains(MIRROR))
@@ -550,15 +552,15 @@ class OfflineRetentionConsumerTest {
                 assertEquals(0, f.effects())
                 controller.pause().stop()
                 val failures = CopyOnWriteArrayList<Throwable>()
-                val retired = Thread { try { runBlocking { repo.disconnect() } } catch (failure: Throwable) { failures += failure } }
+                val retired = Thread { try { owner.remove() } catch (failure: Throwable) { failures += failure } }
                 retired.start()
                 await("actual original-owner disconnect still waits for stopped copied-view wipe") { !retired.isAlive }
                 assertTrue(failures.toString(), failures.isEmpty())
                 assertEquals("", terminal.text.toString()); assertEquals("", editor.text.toString())
-                assertNull(f.store.pane(scope)); assertEquals(0, f.effects())
+                assertNull(f.runtimeStore.pane(scope)); assertEquals(0, f.effects())
             } finally {
                 notification?.close(); config.release.countDown(); snapshot.release.countDown()
-                controller.destroy(); field.set(container, previous)
+                controller.destroy(); runCatching { owner.remove() }
             }
         } } finally { org.robolectric.shadows.ShadowBuild.setFingerprint(fingerprint) }
     }
@@ -566,22 +568,17 @@ class OfflineRetentionConsumerTest {
     @Test fun actualHeldAsyncTextPreparationCannotDrawAfterStoppedOriginalOwnerRetirement() {
         val fingerprint = android.os.Build.FINGERPRINT
         try { Fixture().use { f ->
-            val scope = f.seedPane()
+            val scope = f.seedPaneRuntime()
             // Application initialization keeps its original JVM watchdog behavior. Only this
             // owned Activity render takes the actual asynchronous text-preparation branch.
             org.robolectric.shadows.ShadowBuild.setFingerprint("collie-owned-held-async-render")
-            val repo = f.repository()
-            val container = f.app.container
-            val field = container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-            val previous = field.get(container)
-            field.set(container, repo)
+            val owner = requireNotNull(f.savedOwner)
             val config = HeldPane(); val snapshot = HeldPane()
             f.heldConfig = config; f.heldSnapshot = snapshot
             val prepared = java.util.concurrent.CountDownLatch(1)
             val release = java.util.concurrent.CountDownLatch(1)
             val finished = java.util.concurrent.CountDownLatch(1)
-            val controller = Robolectric.buildActivity(PaneActivity::class.java, Intent(f.app, PaneActivity::class.java)
-                .putExtra(PaneActivity.EXTRA_PANE_ID, f.address.paneId).putExtra(PaneActivity.EXTRA_AGENT, "shell"))
+            val controller = Robolectric.buildActivity(PaneActivity::class.java, f.paneIntent())
             val activity = controller.get()
             activity.precomputeTerminalText = { text, metrics ->
                 try {
@@ -590,7 +587,9 @@ class OfflineRetentionConsumerTest {
                     androidx.core.text.PrecomputedTextCompat.create(text, metrics) // Actual default factory, no replacement result.
                 } finally { finished.countDown() }
             }
-            controller.create().start().resume()
+            controller.create()
+            val repo = f.activityRepository(activity)
+            controller.start().resume()
             try {
                 await("actual original copied draw reaches held async Android text preparation") {
                     prepared.count == 0L && activity.findViewById<TextView>(R.id.pane_status).text.toString().contains("Saved copy")
@@ -601,12 +600,12 @@ class OfflineRetentionConsumerTest {
                 editor.setText("old owner private draft")
                 controller.pause().stop()
                 val failures = CopyOnWriteArrayList<Throwable>()
-                val retired = Thread { try { runBlocking { repo.disconnect() } } catch (failure: Throwable) { failures += failure } }
+                val retired = Thread { try { owner.remove() } catch (failure: Throwable) { failures += failure } }
                 retired.start()
                 await("actual retirement returns after stopped copied content and pending draw are retired") { !retired.isAlive }
                 assertTrue(failures.toString(), failures.isEmpty())
                 assertEquals("", terminal.text.toString()); assertEquals("", editor.text.toString())
-                assertNull(f.store.pane(scope))
+                assertNull(f.runtimeStore.pane(scope))
                 release.countDown()
                 await("the held actual Android text factory finishes only after original retirement") { finished.count == 0L }
                 dispatcher.scheduler.runCurrent(); shadowOf(Looper.getMainLooper()).idle()
@@ -614,7 +613,7 @@ class OfflineRetentionConsumerTest {
                 assertEquals("", editor.text.toString()); assertEquals(0, f.effects())
             } finally {
                 release.countDown(); config.release.countDown(); snapshot.release.countDown()
-                controller.destroy(); field.set(container, previous)
+                controller.destroy(); runCatching { owner.remove() }
             }
         } } finally { org.robolectric.shadows.ShadowBuild.setFingerprint(fingerprint) }
     }
@@ -660,7 +659,7 @@ class OfflineRetentionConsumerTest {
         private val clock: () -> Long = System::currentTimeMillis,
         retainedCipher: SecretCipher? = null,
     ) : AutoCloseable {
-        val app: CollieApplication = ApplicationProvider.getApplicationContext()
+        val app: OfflineRetentionFixtureApplication = ApplicationProvider.getApplicationContext()
         private val directory = File(app.noBackupFilesDir, "offline-consumer-${java.util.UUID.randomUUID()}")
         private val cipher = retainedCipher ?: FixtureCipher()
         private val connectionCipher = if (retainedCipher == null) cipher else FixtureCipher()
@@ -681,10 +680,14 @@ class OfflineRetentionConsumerTest {
         @Volatile var code: String? = null
         private val server = MockWebServer()
         private val actual: CollieApiClient
+        private var runtimeSavedOwner: SavedFixtureOwner? = null
+        val savedOwner: SavedFixtureOwner? get() = runtimeSavedOwner
+        private var seedLaneController: org.robolectric.android.controller.ActivityController<PaneActivity>? = null
+        private var seedLaneRepository: CollieRepository? = null
+        val runtimeStore: OfflineContentStore get() = app.container.nativePreferences.offlineContentStore
         init {
-            val certificate = HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
-            val host = HandshakeCertificates.Builder().heldCertificate(certificate).build()
-            val trust = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+            val host = HandshakeCertificates.Builder().heldCertificate(app.serverCertificate).build()
+            val trust = HandshakeCertificates.Builder().addTrustedCertificate(app.serverCertificate.certificate).build()
             server.useHttps(host.sslSocketFactory())
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
@@ -724,9 +727,29 @@ class OfflineRetentionConsumerTest {
                 .sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build(), Json { ignoreUnknownKeys = true })
             connections.save(Connection(CollieOrigin(server.url("/mount/").toString()), "fixture-phone", "fixture-bearer"))
             check(store.chooseRetention(OfflineContentStore.Retention.SEVEN_DAYS))
+            check(runtimeStore.chooseRetention(OfflineContentStore.Retention.SEVEN_DAYS))
         }
         fun coldRetention() = OfflineContentStore(RetainedReadDatabase(app, cipher, clock, directory), clock)
         fun repository() = CollieRepository(actual, connections, OriginValidator(), offlineContentStore = store)
+        private fun ensureRuntimeOwner(): SavedFixtureOwner = runtimeSavedOwner ?: LegacyFixtureDependencies.captureOwner(
+                app.container,
+                Connection(CollieOrigin(server.url("/mount/").toString()), "fixture-phone", "fixture-bearer"),
+            ).also { runtimeSavedOwner = it }
+
+        fun activityRepository(activity: PaneActivity): CollieRepository {
+            val owner = requireNotNull(runtimeSavedOwner)
+            val destination = ActivityServerDestination.retain(activity, app.container)
+            check(destination.serverId == owner.serverId && destination.credentialIncarnation == owner.credentialIncarnation) {
+                "PaneActivity did not retain the exact offline fixture saved owner"
+            }
+            return destination.repository
+        }
+        fun paneIntent(): Intent {
+            val owner = ensureRuntimeOwner()
+            return owner.envelope(NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId))
+                .putOn(Intent(app, PaneActivity::class.java).putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
+                    .putExtra(PaneActivity.EXTRA_AGENT, "shell"))
+        }
         fun effects(): Int = requests.count { it.method != "GET" && it.url?.encodedPath != "/mount/api/refresh" }
         fun seedPane(): RetainedReadScope = runBlocking {
             val repo = repository(); repo.selectSubject(address.scope, address.paneId)
@@ -744,7 +767,28 @@ class OfflineRetentionConsumerTest {
             val result = repo.snapshot(expectedContext = actor) as ApiResult.Success
             repo.retainSnapshot(actor, result.value); online = false
         }
-        override fun close() { heldPane?.release?.countDown(); heldConfig?.release?.countDown(); heldSnapshot?.release?.countDown(); server.close(); preferences.edit().clear().commit(); directory.deleteRecursively() }
+        fun seedPaneRuntime(): RetainedReadScope = runBlocking {
+            val scope = address.scope
+            val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent()).create()
+            seedLaneController = controller
+            val repo = activityRepository(controller.get())
+            seedLaneRepository = repo
+            val actor = requireNotNull(repo.readContext(scope, address.paneId))
+            online = true
+            val result = repo.readPane(address, conditional = false, expectedContext = actor) as ApiResult.Success
+            repo.retainPane(actor, result.value.pane,
+                listOf(TranscriptEntry("saved-turn", "2026-10-12", "assistant", listOf(TranscriptPart("text", CHAT)))))
+            online = false
+            requireNotNull(repo.retentionScope(actor))
+        }
+        override fun close() {
+            heldPane?.release?.countDown(); heldConfig?.release?.countDown(); heldSnapshot?.release?.countDown()
+            runtimeSavedOwner?.let { runCatching { it.remove() } }
+            seedLaneController?.destroy()
+            seedLaneController = null
+            seedLaneRepository = null
+            server.close(); preferences.edit().clear().commit(); directory.deleteRecursively()
+        }
     }
     companion object {
         private const val MIRROR = "masked retained output"

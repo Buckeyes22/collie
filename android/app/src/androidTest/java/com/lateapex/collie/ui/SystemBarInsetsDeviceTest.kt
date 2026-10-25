@@ -19,7 +19,7 @@ import org.junit.runner.RunWith
 class SystemBarInsetsDeviceTest {
     @Test
     fun launcherContentIsPaddedInsidePhysicalSystemBars() {
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        ActivityScenario.launch(DashboardActivity::class.java).use { scenario ->
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             scenario.onActivity { activity ->
                 val content = activity.findViewById<ViewGroup>(android.R.id.content)

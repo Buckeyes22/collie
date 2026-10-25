@@ -13,8 +13,8 @@ import com.lateapex.collie.diagnostics.DiagnosticsExport
 import com.lateapex.collie.ui.NativePreferences
 import com.lateapex.collie.ui.DocumentAttachment
 
-class CollieApplication : Application() {
-    lateinit var container: AppContainer
+open class CollieApplication : Application() {
+    @Volatile lateinit var container: AppContainer
         private set
 
     @VisibleForTesting
@@ -27,9 +27,9 @@ class CollieApplication : Application() {
         super.onCreate()
         DocumentAttachment.cleanupPreviousProcessSpools(cacheDir)
         NativePreferences(this).applyTheme()
-        container = AppContainer(this)
-        container.nativePush.resume()
-        container.operatorTypefaceRestorer.start()
+        container = createContainer()
+        initializeServerStartup(container)
+        container.resumeServerServices()
         // Backstop for a process that died with the share sheet open: never leave a plaintext export behind.
         DiagnosticsExport.exportDir(cacheDir).deleteRecursively()
         installUncaughtExceptionHandler()
@@ -37,6 +37,34 @@ class CollieApplication : Application() {
         lifecycleCallbacksRegisteredForTest = true
         startAnrWatchdog()
         recordHistoricalExitReasons()
+    }
+
+    override fun onTerminate() {
+        if (::container.isInitialized && container.serverOwnedEntryPointsEnabled) container.operatorTypefaceRestorer.close()
+        super.onTerminate()
+    }
+
+    /** Test Applications may install real cipher/dependency fixtures before any startup write. */
+    protected open fun createContainer(): AppContainer = AppContainer(this)
+    /** Explicit legacy test Applications can retain dormant setup; production uses all steps. */
+    protected open fun initializeServerStartup(container: AppContainer) { container.initializeStartupMigration() }
+
+    /** Retry constructs fresh journals/custody stores; poisoned old instances stay permanently gated. */
+    @Synchronized internal fun retryServerStartup(): com.lateapex.collie.data.StartupMigrationState {
+        if (container.startupState !is com.lateapex.collie.data.StartupMigrationState.RecoveryRequired) return container.startupState
+        return try {
+            container.supersedeFailedStartup()
+            val candidate = createContainer()
+            initializeServerStartup(candidate)
+            check(candidate.startupState != com.lateapex.collie.data.StartupMigrationState.Dormant) {
+                "Recovery cannot return to legacy compatibility"
+            }
+            container = candidate
+            candidate.resumeServerServices()
+            candidate.startupState
+        } catch (_: Exception) {
+            com.lateapex.collie.data.StartupMigrationState.RecoveryRequired("startup-reconstruction")
+        }
     }
 
     private fun installUncaughtExceptionHandler() {

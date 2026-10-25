@@ -42,8 +42,9 @@ import kotlinx.coroutines.launch
 
 /** Native Crew formation plus the official, user-confirmed same-origin standby recovery. */
 class PackActivity : AppCompatActivity() {
-    @androidx.annotation.VisibleForTesting internal var repositoryForTests: com.lateapex.collie.data.CollieRepository? = null
-    private val repository get() = repositoryForTests ?: (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
+    private val returnScope get() = destination.target?.scope ?: Scope()
     private val nativePreferences by lazy { NativePreferences(this) }
     private lateinit var summary: TextView
     private lateinit var formation: PackFormationView
@@ -72,6 +73,11 @@ class PackActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind != NavigationTargetKind.CREW) {
+            destination.showUnavailable(this); return
+        }
         window.prepareEdgeToEdgeContent()
 
         val root = FrameLayout(this).apply { setBackgroundColor(color(R.color.collie_background)) }
@@ -122,9 +128,11 @@ class PackActivity : AppCompatActivity() {
             if (event.affects(standbyActor)) clearRetiredCrew {
                 standbyActor = null; standby = null; knownCrew = null; liveCrew = null; status = null
                 loadGeneration++; screenGeneration++
-                takeoverDialog?.dismiss(); takeoverDialog = null
-                memberDialog?.dismiss()
+                clearTakeoverDialog()
+                clearMemberDialog()
                 formation.isVisible = false
+                formation.submit(emptyList(), null, emptyMap(), emptyMap()) { }
+                summary.text = ""
                 takeoverButton.isEnabled = false
                 reviewButton.isEnabled = false
                 standbyText.setText(R.string.pack_takeover_changed)
@@ -134,6 +142,7 @@ class PackActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (!::summary.isInitialized) return
         if (pollJob != null) return
         pollJob = lifecycleScope.launch {
             while (isActive) {
@@ -144,7 +153,17 @@ class PackActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        takeoverDialog?.dismiss(); takeoverDialog = null
+        if (!::summary.isInitialized || !::formation.isInitialized) { super.onStop(); return }
+        clearTakeoverDialog()
+        clearMemberDialog()
+        status = null
+        liveCrew = null
+        knownCrew = null
+        standby = null
+        formation.submit(emptyList(), null, emptyMap(), emptyMap()) { }
+        formation.isVisible = false
+        summary.text = ""
+        standbyText.setText(R.string.pack_takeover_changed)
         if (::takeoverButton.isInitialized) takeoverButton.isEnabled = false
         if (::reviewButton.isInitialized) reviewButton.isEnabled = false
         loadGeneration++; screenGeneration++
@@ -236,9 +255,10 @@ class PackActivity : AppCompatActivity() {
         val attempt = takeoverGuard.currentAttempt(actor.connection) ?: return
         val screen = screenGeneration
         if (takeoverBusy || standby?.state != "leading" || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-        takeoverDialog?.dismiss()
+        clearTakeoverDialog()
         takeoverDialog = AlertDialog.Builder(this).setTitle(R.string.pack_takeover_review)
-            .setMessage(getString(R.string.pack_takeover_review_detail) + "\n\n" + crew.self.name + " (" + crew.self.id + ")")
+            .setMessage(listOfNotNull(destination.ownerDisplayName,
+                getString(R.string.pack_takeover_review_detail) + "\n\n" + crew.self.name + " (" + crew.self.id + ")").joinToString("\n"))
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.pack_takeover_review) { _, _ ->
                 if (!currentScreen(actor, screen)) return@setPositiveButton
@@ -260,10 +280,10 @@ class PackActivity : AppCompatActivity() {
             !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         val screen = screenGeneration
         var consumed = false
-        takeoverDialog?.dismiss()
+        clearTakeoverDialog()
         takeoverDialog = AlertDialog.Builder(this)
             .setTitle(R.string.pack_takeover_confirm)
-            .setMessage(R.string.pack_takeover_confirm_detail)
+            .setMessage(listOfNotNull(destination.ownerDisplayName, getString(R.string.pack_takeover_confirm_detail)).joinToString("\n"))
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.pack_takeover_confirm) { _, _ ->
                 if (consumed || !currentScreen(actor, screen)) return@setPositiveButton
@@ -336,12 +356,17 @@ class PackActivity : AppCompatActivity() {
 
     private fun renderEmpty(solo: Boolean) {
         status = null
+        liveCrew = null
+        knownCrew = null
         formation.isVisible = false
+        formation.submit(emptyList(), null, emptyMap(), emptyMap()) { }
         summary.isVisible = false
+        summary.text = ""
         emptyCard.isVisible = true
         emptyTitle.setText(if (solo) R.string.pack_solo_title else R.string.pack_error_title)
         emptyDescription.setText(if (solo) R.string.pack_solo_description else R.string.pack_error_description)
-        memberDialog?.dismiss()
+        clearTakeoverDialog()
+        clearMemberDialog()
     }
 
     private fun header(): View = LinearLayout(this).apply {
@@ -355,14 +380,14 @@ class PackActivity : AppCompatActivity() {
             setBackgroundColor(android.graphics.Color.TRANSPARENT)
             contentDescription = getString(R.string.pack_back)
             setOnClickListener {
-                startActivity(Intent(this@PackActivity, MainActivity::class.java).addFlags(
+                startActivity(destination.putOn(Intent(this@PackActivity, DashboardActivity::class.java).addFlags(
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP,
-                ))
+                ), NavigationTarget(NavigationTargetKind.SERVER_HOME, returnScope)))
                 finish()
             }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
         addView(CollieHeadingTextView(this@PackActivity).apply {
-            setText(R.string.pack_title)
+            text = listOfNotNull(destination.ownerDisplayName, getString(R.string.pack_title)).joinToString(" · ")
             textSize = 18f
             setTextColor(color(R.color.collie_foreground))
             setPadding(dp(8), 0, 0, 0)
@@ -371,7 +396,8 @@ class PackActivity : AppCompatActivity() {
             setText(R.string.machines_title)
             contentDescription = getString(R.string.machines_open_pack_accessibility)
             minHeight = dp(48)
-            setOnClickListener { startActivity(Intent(this@PackActivity, MachinesActivity::class.java)) }
+            setOnClickListener { startActivity(destination.putOn(Intent(this@PackActivity, MachinesActivity::class.java),
+                NavigationTarget(NavigationTargetKind.MACHINES, returnScope))) }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
     }
 
@@ -410,6 +436,8 @@ class PackActivity : AppCompatActivity() {
             memberDialogBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             sheet.setSheetContent(memberDialogBody!!)
             sheet.setOnDismissListener {
+                memberDialogBody?.let(::wipePluginViews)
+                sheet.findViewById<TextView>(R.id.collie_sheet_title)?.text = ""
                 selectedMemberId = null
                 memberDialog = null
                 memberDialogBody = null
@@ -424,7 +452,7 @@ class PackActivity : AppCompatActivity() {
     private fun refreshMemberSheet(member: CrewMember) {
         val currentStatus = status ?: return
         memberDialogBody?.apply {
-            removeAllViews()
+            wipePluginViews(this)
             val isDeputy = currentStatus.deputy?.id == member.id
             if (member.isLead || isDeputy) {
                 addView(TextView(this@PackActivity).apply {
@@ -493,6 +521,39 @@ class PackActivity : AppCompatActivity() {
         }
     }
 
+    private fun clearMemberDialog() {
+        val dialog = memberDialog
+        val body = memberDialogBody
+        memberDialog = null
+        memberDialogBody = null
+        selectedMemberId = null
+        body?.let(::wipePluginViews)
+        dialog?.findViewById<TextView>(R.id.collie_sheet_title)?.text = ""
+        dialog?.setOnShowListener(null)
+        dialog?.setOnCancelListener(null)
+        dialog?.setOnDismissListener(null)
+        dialog?.setOnKeyListener(null)
+        dialog?.dismiss()
+    }
+
+    private fun clearTakeoverDialog() {
+        val dialog = takeoverDialog
+        takeoverDialog = null
+        if (dialog != null) {
+            dialog.window?.decorView?.let(::wipePluginViews)
+            dialog.setOnShowListener(null)
+            dialog.setOnCancelListener(null)
+            dialog.setOnDismissListener(null)
+            dialog.setOnKeyListener(null)
+            dialog.setTitle("")
+            dialog.setMessage(null)
+            listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL).forEach { which ->
+                dialog.setButton(which, "", null as android.content.DialogInterface.OnClickListener?)
+            }
+            dialog.dismiss()
+        }
+    }
+
     private fun factRow(label: String, value: String, valueColor: Int = color(R.color.collie_foreground), mono: Boolean = false): View =
         LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -512,9 +573,12 @@ class PackActivity : AppCompatActivity() {
         }
 
     private fun goTo(member: CrewMember) {
-        repository.selectScope(Scope(host = if (member.isLead) null else member.id))
+        val actor = standbyActor ?: return
+        if (!repository.isCurrent(actor) || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val scope = Scope(host = if (member.isLead) null else member.id)
         memberDialog?.dismiss()
-        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+        startActivity(destination.putOn(Intent(this, DashboardActivity::class.java),
+            NavigationTarget(NavigationTargetKind.SERVER_HOME, scope)))
         finish()
     }
 

@@ -5,7 +5,47 @@ Android app releases use `android-vX.Y.Z` tags. The inherited server/PWA history
 
 ## Unreleased
 
+- Keep saved-server Repair actions styled and spaced consistently, and exclude one-time pairing fields from autofill.
+
+- Restore uploaded attachment details across recreation only for the original saved server, credentials and pane.
+
+- Keep external launcher payloads in explicit link review or local management, and restore server screens through captured saved-server destinations.
+
+- Add explicit local server removal with owner-specific cleanup, visible retry for unfinished cleanup and separate treatment of remote device pairing.
+
+- Add native saved-server pairing, switching and management, with isolated candidate requests, explicit local-save recovery and separate names, order and monitoring preferences.
+
+- Migrate the existing connection and proven dependent content into encrypted saved-server storage before startup, with durable interruption recovery and a local recovery screen for unavailable storage.
+
+- Keep plain-space forms and recovery confirmations with their original screen actor, and preserve uncertain metadata/view writes in encrypted owner-bound receipt custody across stop and restart.
+
+- Route native notifications and taps by enrolled server, with distinct slots and exact credential and proxy-binding retirement cleanup.
+
+- Keep proxy sign-in callbacks with their original one-shot transaction across Activity stop and recreation.
+
+- Bind server settings, control screens, New and media callbacks to their captured server destination, with safe refusal for unavailable owners.
+
+- Retain explicit server destinations in independent screen lanes across rotation, keeping delayed work and child navigation bound to the original credentials.
+
+- Compose saved-server runtimes with fixed captured credentials, independent lanes and owner-scoped cleanup, while sharing phone image limits and preserving the existing one-server startup path.
+
+- Partition retained content, drafts and operation recovery by exact saved-server owner, and bind transport cancellation and final dispatch to admitted lanes while sharing phone storage and HTTP limits.
+
+- Resolve saved-server destinations through fresh admitted lanes, with exact credential checks and retained cleanup for unavailable or replaced owners.
+
+- Partition saved-server proxy identity and native push storage by original owner, preserving lane leases, exact retirement recovery, and registration-specific replay watermarks.
+
+- Coordinate saved-server admission across independent lanes, preserving exact retirement cleanup and refusing sibling dispatch before credential persistence.
+
+- Add server-bound connection projections with atomic credential replacement, stable metadata witnesses, and committed reads independent of delayed notifications.
+
+- Add encrypted saved-server registry and crash-safe legacy import machinery, preserving exact credentials and refusing failed or corrupt persistence as authority. The startup coordinator reconciles dependent stores before activating imported credentials.
+
+- Establish saved-server identity, committed-registry, navigation and overview contracts for multi-server foundations; keep production connection behavior unchanged while adding lane isolation and repository disposal.
+
 - Keep a stable Claude Reply composer usable while output polling advances. Deliver completed Android keyboard composition before direct-mode Enter so its final text is not omitted.
+
+- Keep setup screens read-inert across rotation and reject delayed health or pairing results when the original empty connection state has changed.
 
 ## 1.6.1 - 2026-10-15
 

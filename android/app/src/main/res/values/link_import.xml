@@ -15,6 +15,11 @@
     <string name="link_import_refused">This link is unavailable or belongs to another server. Configure and pair with the intended server first.</string>
     <string name="link_import_ready_navigation">Open on %1$s after checking the current pairing.</string>
     <string name="link_import_ready_pairing">Pairing code ready for %1$s. Continue to the pairing form; nothing is submitted automatically.</string>
+    <string name="link_import_unknown_navigation">No saved server matches %1$s. Continue to the isolated Add server form; nothing will be submitted until you choose Pair.</string>
+    <string name="link_import_unknown_pairing">No saved server matches %1$s. Continue to the isolated Add server form; review the URL and code, then choose Pair.</string>
+    <string name="link_import_unavailable_owner">The saved server %1$s at %2$s has no routable credential. Review it in Manage servers before opening this link.</string>
+    <string name="link_import_saved_server_fallback">Saved server</string>
     <string name="link_import_expired">This import expired or its owner changed. Review the link again.</string>
     <string name="link_import_loading_qr">Reading QR image…</string>
+    <string name="link_import_opening_pairing">Opening the reviewed server pairing form…</string>
 </resources>

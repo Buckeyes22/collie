@@ -52,6 +52,8 @@ import org.junit.runner.RunWith
 /** Real Settings and composer controls on the explicitly owned completion shell only. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalLocalPreferencesAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private data class Live(
         val app: CollieApplication,
         val connection: Connection,
@@ -59,7 +61,9 @@ class PhysicalLocalPreferencesAcceptanceTest {
         val committed: CommittedConnectionSnapshot,
         val address: PaneAddress,
         val root: String,
-    )
+    ) {
+        val backendActor: ScopedReadContext = actor
+    }
 
     @Test
     fun nativeSettingsSizesSurviveActivityRecreationAndReopenedSettings() {
@@ -100,7 +104,7 @@ class PhysicalLocalPreferencesAcceptanceTest {
     @Test
     fun nativeQuickReplyAndSingleKeyPresetStayOnTheOwnedShellAndKeepComposerLocal() {
         val live = live()
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.actorRepository(live.app, live.actor)
         val marker = "COLLIE_CC13_QUICK_REPLY_OK"
         val reply = "printf 'COLLIE_CC13_QUICK_REPLY_OK\\n'"
         val keyLabel = "CC13 cursor left"
@@ -110,9 +114,9 @@ class PhysicalLocalPreferencesAcceptanceTest {
             var baselineRevision = 0L
             var baselineMarkerCount = 0
             pane.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 assertCurrent(live)
-                assertTrue("The exact controlled shell must be write-admitted for deliberate physical controls", state.canWrite && repository.writesAllowed(live.address.scope, live.address.paneId))
+                assertTrue("The exact controlled shell must be write-admitted for deliberate physical controls", state.canWrite && PhysicalFixturePaths.actorRepository(live.app, live.actor).writesAllowed(live.address.scope, live.address.paneId))
                 oldDraft = activity.findViewById<EditText>(R.id.reply_input).text.toString()
                 assertTrue("This disposable shell starts with an empty composer", oldDraft.isEmpty())
                 val paneBefore = requireNotNull(state.pane)
@@ -144,7 +148,7 @@ class PhysicalLocalPreferencesAcceptanceTest {
                 assertTrue("The exact configured key preset is visible in the native More sheet", view.isShown)
             }
             pane.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val matches = state.keyPresets.filter { it.label == keyLabel }
                 assertTrue("The loaded operator preset has one exact matching label", matches.size == 1)
                 assertTrue("The preset sends only Left and is not marked dangerous",
@@ -162,7 +166,7 @@ class PhysicalLocalPreferencesAcceptanceTest {
             // exact returned terminal marker after the key action. No new draft is entered here.
             pane.onActivity { activity ->
                 assertCurrent(live)
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 assertTrue("The controlled pane remains the live original shell", state.pane?.paneId == live.address.paneId && state.savedCopy == null)
                 assertTrue("The quick reply output remains visibly rendered", activity.findViewById<TextView>(R.id.terminal_text).text.toString().contains(marker))
                 assertTrue("The composer remains the original empty local draft",
@@ -213,7 +217,7 @@ class PhysicalLocalPreferencesAcceptanceTest {
     @Test
     fun zenIsAnExplicitTransientPaneActionAndComposerDrawerCanCloseWithoutSending() {
         val live = live()
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.actorRepository(live.app, live.actor)
         ActivityScenario.launch<PaneActivity>(paneIntent(live)).use { pane ->
             awaitOwnedComposer(pane, live)
             assertCurrent(live)
@@ -221,9 +225,9 @@ class PhysicalLocalPreferencesAcceptanceTest {
             pane.onActivity { activity ->
                 assertTrue("Quick replies open as a local composer drawer", activity.findViewById<View>(R.id.quick_actions_container).isVisible)
                 assertTrue("The native Send button is not activated while inspecting quick replies", activity.findViewById<View>(R.id.send_button).isEnabled)
-                assertTrue("The exact selected pane read actor remains current", repository.isCurrent(activity.findViewById<View>(R.id.reply_input).let {
-                    androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value.paneReadContext
-                }!!))
+                assertTrue("The exact selected pane read actor remains current",
+                    PhysicalFixturePaths.isCurrentActivityActor(activity,
+                        requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)))
             }
             assertCurrent(live)
             onView(withId(R.id.quick_mode_button)).perform(click())
@@ -241,15 +245,15 @@ class PhysicalLocalPreferencesAcceptanceTest {
                     assertTrue("Geometry inspection cannot activate Zen",
                         activity.findViewById<View>(R.id.composer_chrome).isVisible)
                     assertTrue("Geometry inspection cannot submit a reply",
-                        !androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value.sending)
+                        !PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.sending)
                 }
                 return@use
             }
             expandVisibleOwnedSheet(org.hamcrest.Matchers.allOf(withId(R.id.collie_sheet_title), withText(R.string.pane_actions))) {
                 assertCurrent(live)
-                val current = requireNotNull(repository.readContext(live.address.scope, live.address.paneId))
-                assertTrue("The sheet keeps the original displayed pane actor",
-                    repository.isCurrent(current) && sameActorWitness(live.actor, current))
+                val uiRepository = PhysicalFixturePaths.actorRepository(live.app, live.actor)
+                val current = requireNotNull(uiRepository.readContext(live.address.scope, live.address.paneId))
+                assertTrue("The sheet keeps the original accepted UI read witness unchanged", uiRepository.isCurrent(current) && sameActorWitness(live.actor, current))
             }
             onView(zenAction).perform(requestRectangleOnScreen())
             awaitZenActionVisible(zenAction)
@@ -284,7 +288,7 @@ class PhysicalLocalPreferencesAcceptanceTest {
         assertTrue("The exact dated disposable Git root is required", root?.matches(PhysicalFixturePaths.datedRootPattern) == true)
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Physical local preference acceptance requires the isolated completion app", BuildConfig.APPLICATION_ID.endsWith(".completiontest"))
-        val connection = app.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("The existing completion pair must remain installed", connection?.isPaired == true)
         val paired = requireNotNull(connection)
         assertEquals("The existing pair must match the exact task-owned mount", expectedOrigin, paired.origin)
@@ -293,11 +297,11 @@ class PhysicalLocalPreferencesAcceptanceTest {
             session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
         )
         val address = PaneAddress(scope, CONTROLLED_PANE_ID)
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val actor = repository.readContext(scope, address.paneId)
         assertNotNull("The exact controlled pane must have an admitted read actor", actor)
         val captured = requireNotNull(actor)
-        val committed = requireNotNull(app.container.connectionStore.captureCommitted())
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(app).captureCommitted())
         assertTrue("The original pair is the same committed profile owner as its first admitted actor",
             committed.connection === paired && committed.incarnationId != null)
         val result = runBlocking { repository.snapshot(scope, captured) }
@@ -309,7 +313,7 @@ class PhysicalLocalPreferencesAcceptanceTest {
         }
         assertNotNull("The fixture must be the exact existing stock shell", shell)
         assertEquals("The fixture shell must already be rooted in the explicitly owned dated repository", root, shell?.cwd)
-        assertTrue("The existing app pair remains the original connection", app.container.connectionStore.connection.value === paired)
+        assertTrue("The existing app pair remains the original connection", PhysicalFixturePaths.connectionStore(app).connection.value === paired)
         return Live(app, paired, captured, committed, address, requireNotNull(root))
     }
 
@@ -350,12 +354,12 @@ class PhysicalLocalPreferencesAcceptanceTest {
     private fun awaitOwnedComposer(scenario: ActivityScenario<PaneActivity>, live: Live) {
         var admitted: ScopedReadContext? = null
         await(scenario, "actual owned pane composer admission") { activity ->
-            val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+            val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
             val read = state.paneReadContext
             val exactRead = read != null && read.key.origin == live.connection.origin.value &&
                 read.key.pairedDeviceIdentity == live.actor.key.pairedDeviceIdentity &&
                 read.key.host == live.address.scope.host && read.key.session == live.address.scope.session &&
-                read.key.subjectIdentity == live.address.paneId && live.app.container.repository.isCurrent(read)
+                read.key.subjectIdentity == live.address.paneId && PhysicalFixturePaths.isCurrentActivityActor(activity, read)
             val exactShell = state.panes.singleOrNull { it.paneId == live.address.paneId }?.let { it.cwd == live.root } == true
             if (exactRead && exactShell && activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID) == live.address.paneId &&
                 activity.intent.getStringExtra(PaneActivity.EXTRA_CWD) == live.root &&
@@ -365,6 +369,10 @@ class PhysicalLocalPreferencesAcceptanceTest {
                 true
             } else false
         }
+        scenario.onActivity { activity -> PhysicalFixturePaths.assertActivityOwner(activity,
+            PhysicalFixturePaths.lane(live.app).owner,
+            NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId),
+            requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)) }
         // PaneActivity's normal constructor selects its pane and advances navigation generation.
         // Adopt that screen's actor once after proving it still belongs to the original committed
         // pair, exact host/session/pane and root; all UI actions below use this accepted actor.
@@ -398,12 +406,11 @@ class PhysicalLocalPreferencesAcceptanceTest {
         while (SystemClock.uptimeMillis() < deadline) {
             var visible = false
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val displayedActor = state.paneReadContext
                 val actorCurrent = displayedActor != null &&
                     sameActorWitness(live.actor, displayedActor) &&
-                    live.app.container.repository.isCurrent(live.actor) &&
-                    live.app.container.repository.isCurrent(displayedActor)
+                    PhysicalFixturePaths.isCurrentActivityActor(activity, displayedActor)
                 val pane = state.pane
                 val exactPane = pane?.paneId == live.address.paneId && state.savedCopy == null &&
                     state.panes.singleOrNull {
@@ -450,8 +457,8 @@ class PhysicalLocalPreferencesAcceptanceTest {
         while (SystemClock.uptimeMillis() < deadline) {
             var sent = false
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
-                sent = state.pane?.paneId == live.address.paneId && state.paneReadContext?.let(live.app.container.repository::isCurrent) == true &&
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
+                sent = state.pane?.paneId == live.address.paneId && state.paneReadContext?.let { PhysicalFixturePaths.isCurrentActivityActor(activity, it) } == true &&
                     !state.sending && state.status?.contains("Left", ignoreCase = true) == true
             }
             if (sent) return
@@ -460,7 +467,10 @@ class PhysicalLocalPreferencesAcceptanceTest {
         error("The exact native Left key preset did not report completion under the original pane actor")
     }
 
-    private fun paneIntent(live: Live) = Intent(live.app, PaneActivity::class.java)
+    private fun paneIntent(live: Live) = PhysicalFixturePaths.ownedIntent(
+        Intent(live.app, PaneActivity::class.java), PhysicalFixturePaths.lane(live.app).owner,
+        NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId),
+    )
         .putExtra(PaneActivity.EXTRA_PANE_ID, live.address.paneId)
         .putExtra(PaneActivity.EXTRA_HOST, live.address.scope.host)
         .putExtra(PaneActivity.EXTRA_SESSION, live.address.scope.session)
@@ -468,15 +478,18 @@ class PhysicalLocalPreferencesAcceptanceTest {
         .putExtra(PaneActivity.EXTRA_CWD, live.root)
 
     private fun assertCurrent(live: Live) {
-        assertTrue("The exact accepted pane actor must remain current before every UI control", live.app.container.repository.isCurrent(live.actor))
+        assertTrue("The exact accepted pane actor must remain current before every UI control", PhysicalFixturePaths.actorRepository(live.app, live.actor).isCurrent(live.actor))
         assertTrue("No connection replacement is allowed during physical local preference acceptance",
-            live.app.container.connectionStore.connection.value === live.connection)
+            PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
         assertTrue("The committed profile incarnation remains exactly the original owner",
-            live.committed == live.app.container.connectionStore.captureCommitted())
+            live.committed == PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
     }
 
     private fun assertSamePair(live: Live) {
-        assertCurrent(live)
+        assertTrue("The original backend census actor remains independently current", PhysicalFixturePaths.repository(live.app).isCurrent(live.backendActor))
+        assertTrue("The exact original credential survives the completed UI scenario", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.connection)
+        assertEquals("The exact original incarnation survives the completed UI scenario", live.committed, PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
+        if (live.actor !== live.backendActor) assertTrue("Closing the actual Pane scenario retires its own captured UI actor", !PhysicalFixturePaths.actorRepository(live.app, live.actor).isCurrent(live.actor))
     }
 
     private fun await(scenario: ActivityScenario<PaneActivity>, label: String, condition: (PaneActivity) -> Boolean) {
@@ -549,9 +562,9 @@ class PhysicalLocalPreferencesAcceptanceTest {
             override fun getConstraints(): org.hamcrest.Matcher<View> = isAssignableFrom(View::class.java)
             override fun perform(uiController: UiController, view: View) {
                 assertCurrent(live)
-                val current = requireNotNull(live.app.container.repository.readContext(live.address.scope, live.address.paneId))
+                val current = requireNotNull(PhysicalFixturePaths.actorRepository(live.app, live.actor).readContext(live.address.scope, live.address.paneId))
                 assertTrue("Geometry must retain the original displayed pane actor",
-                    live.app.container.repository.isCurrent(current) && sameActorWitness(live.actor, current))
+                    PhysicalFixturePaths.actorRepository(live.app, live.actor).isCurrent(current) && sameActorWitness(live.actor, current))
                 uiController.loopMainThreadUntilIdle()
                 var node: View? = view
                 repeat(6) { depth ->

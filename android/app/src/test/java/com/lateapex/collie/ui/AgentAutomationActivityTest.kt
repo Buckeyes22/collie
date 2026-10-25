@@ -8,7 +8,6 @@ import android.widget.EditText
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
-import com.lateapex.collie.data.AgentAutomationCustody
 import com.lateapex.collie.data.AgentFixtureCipher
 import com.lateapex.collie.data.CollieRepository
 import com.lateapex.collie.data.EncryptedConnectionStore
@@ -32,6 +31,11 @@ import kotlinx.serialization.json.Json
 
 @RunWith(RobolectricTestRunner::class)
 class AgentAutomationActivityTest {
+    private lateinit var activityDestinations: LegacyActivityFixture
+    @org.junit.Before fun installActivityDestinations() {
+        activityDestinations = LegacyActivityFixture(ApplicationProvider.getApplicationContext())
+    }
+    @org.junit.After fun closeActivityDestinations() { activityDestinations.close() }
     private val app: CollieApplication = ApplicationProvider.getApplicationContext()
     private val address = PaneAddress(Scope(), "w1:p1")
     private fun info(label: String) = AgentAutomationInfo("w1:p1", "terminal-$label", "w1", "w1:t1", "runtime", "codex", "a".repeat(64), "b".repeat(64), "named", "idle", true, true, false, "0", "0")
@@ -40,83 +44,99 @@ class AgentAutomationActivityTest {
         while (!predicate() && System.nanoTime() < end) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
         assertTrue(label, predicate())
     }
+    private fun installResponseApi(api: CollieApi, store: com.lateapex.collie.data.ConnectionStore): SavedFixtureOwner {
+        val responseRepository = CollieRepository(api, store, app.container.originValidator)
+        val owner = activityDestinations.installRepository(responseRepository)
+        responseRepository.dispose()
+        return owner
+    }
+    private fun addressed(owner: SavedFixtureOwner, intent: android.content.Intent) =
+        owner.envelope(NavigationTarget(NavigationTargetKind.AGENT, address.scope, subjectId = address.paneId)).putOn(intent)
+
     @Test fun actualNativePromptKeepsUnknownAcrossRecreationWithoutReplayAndStoppedPrivateCopiesAreWiped() {
-        val oldRepository = app.container.repository; val oldCustody = app.container.agentAutomationCustody
         val store = EncryptedConnectionStore(app, AgentFixtureCipher(), Json, app.container.originValidator, app.getSharedPreferences("agent-ui-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE))
-        val custody = AgentAutomationCustody(app, AgentFixtureCipher(), preferencesOverride = app.getSharedPreferences("agent-ui-actions-${UUID.randomUUID()}", Context.MODE_PRIVATE))
-        val posts = AtomicInteger(); val latestPublished = AtomicReference<String?>(); val initialTail = store.observeCommitted { latestPublished.set(it.incarnationId) }
+        val posts = AtomicInteger()
         val original = Connection(CollieOrigin("https://agent.fixture/"), "A", "fixture-token"); store.save(original)
-        drainUntil("initial publication before Activity registration") { latestPublished.get() == store.captureCommitted().incarnationId }; initialTail.close()
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentAutomation" to true, "agentWaits" to true)), control = ControlCapabilityResponse(mapOf("controlOperations" to true))), 200)
             override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(SnapshotResponse("fixture", device = DeviceAuthorization(true, "fixture", true), agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1), 200)
             override suspend fun namedAgentControl(connection: Connection, address: PaneAddress) = ApiResult.Success(AgentAutomationResponse(true, 1, info(connection.label), "c".repeat(64)), 200)
             override suspend fun namedAgentRead(connection: Connection, address: PaneAddress, source: String, lines: Int) = ApiResult.Success(NamedAgentReadResponse(true, 1, address.paneId, "terminal-${connection.label}", "> ready", false), 200)
             override suspend fun namedAgentAction(connection: Connection, address: PaneAddress, id: String, witness: String, action: NamedAgentAction, expectedText: String?): ApiResult<AgentActionResponse> { assertEquals("> ready", expectedText); assertTrue(action is NamedAgentAction.Prompt); posts.incrementAndGet(); return ApiResult.Failure(ApiFailure.Network("owned lost response")) }
         }
-        val repository = CollieRepository(api, store, app.container.originValidator); val retirement = repository.onReadContextRetired(custody::retire)
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository)
-        app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, custody)
-        var controller = Robolectric.buildActivity(AgentControlActivity::class.java, AgentControlActivity.intent(app, address)).setup()
-        val tail = store.observeCommitted { latestPublished.set(it.incarnationId) }
+        val owner = installResponseApi(api, store)
+        val activityIntent = addressed(owner, AgentControlActivity.intent(app, address))
+        var controller = Robolectric.buildActivity(AgentControlActivity::class.java, activityIntent).setup()
         try {
             drainUntil("actual native prompt enabled") { controller.get().findViewById<Button>(R.id.agent_control_prompt)?.isEnabled == true }
             val draft = controller.get().findViewById<EditText>(R.id.agent_control_prompt_text); draft.setText("private original draft"); assertFalse(draft.isSaveEnabled)
             controller.get().findViewById<Button>(R.id.agent_control_prompt).performClick()
             drainUntil("single delivered unknown shown") { controller.get().findViewById<Button>(R.id.agent_control_reconcile) != null }
             assertEquals(1, posts.get()); val saved = Bundle(); controller.saveInstanceState(saved).pause().stop(); assertNull(controller.get().findViewById<EditText>(R.id.agent_control_prompt_text)); assertFalse(saved.toString().contains("private original draft")); controller.destroy()
-            controller = Robolectric.buildActivity(AgentControlActivity::class.java, AgentControlActivity.intent(app, address)).create(saved).start().resume().visible()
+            controller = Robolectric.buildActivity(AgentControlActivity::class.java, activityIntent).create(saved).start().resume().visible()
             drainUntil("retained opaque unknown after actual recreation") { controller.get().findViewById<Button>(R.id.agent_control_reconcile) != null }
             assertEquals(1, posts.get()); assertNull(controller.get().findViewById<EditText>(R.id.agent_control_prompt_text))
             assertEquals(1, posts.get())
         } finally {
-            // Drain the actual committed publication before removing its Activity ACK listeners.
-            drainUntil("committed publication finished") { latestPublished.get() == store.captureCommitted().incarnationId }
-            controller.pause().stop().destroy(); retirement.close(); tail.close()
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, oldRepository)
-            app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, oldCustody)
+            controller.pause().stop().destroy()
         }
     }
     @Test fun retainedOldNativeReadCannotPublishAfterIdleCommittedReplacementAndFreshRefreshRemainsPositive() {
-        val oldRepository = app.container.repository; val oldCustody = app.container.agentAutomationCustody
-        val store = EncryptedConnectionStore(app, AgentFixtureCipher(), Json, app.container.originValidator, app.getSharedPreferences("agent-ui-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE)); val custody = AgentAutomationCustody(app, AgentFixtureCipher(), preferencesOverride = app.getSharedPreferences("agent-ui-actions-${UUID.randomUUID()}", Context.MODE_PRIVATE))
-        val latestPublished = AtomicReference<String?>(); val initialTail = store.observeCommitted { latestPublished.set(it.incarnationId) }; store.save(Connection(CollieOrigin("https://agent.fixture/"), "A", "same-fixture-token"))
-        drainUntil("initial publication before any Activity ACK") { latestPublished.get() == store.captureCommitted().incarnationId }; initialTail.close()
+        val store = EncryptedConnectionStore(app, AgentFixtureCipher(), Json, app.container.originValidator, app.getSharedPreferences("agent-ui-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE));
+        store.save(Connection(CollieOrigin("https://agent.fixture/"), "A", "same-fixture-token"))
         val old = CompletableDeferred<ApiResult<AgentAutomationResponse>>(); val entered = AtomicInteger(); val currentReads = AtomicInteger()
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentAutomation" to true))), 200)
             override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(SnapshotResponse("fixture", device = DeviceAuthorization(true, "fixture", false), agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1), 200)
             override suspend fun namedAgentControl(connection: Connection, address: PaneAddress): ApiResult<AgentAutomationResponse> = if (connection.label == "A") { entered.incrementAndGet(); old.await() } else { currentReads.incrementAndGet(); ApiResult.Success(AgentAutomationResponse(true, 1, info("B"), "d".repeat(64)), 200) }
             override suspend fun namedAgentRead(connection: Connection, address: PaneAddress, source: String, lines: Int) = ApiResult.Success(NamedAgentReadResponse(true, 1, address.paneId, "terminal-B", "fresh current only", false), 200)
         }
-        val repository = CollieRepository(api, store, app.container.originValidator); val retirement = repository.onReadContextRetired(custody::retire)
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository); app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, custody)
-        val controller = Robolectric.buildActivity(AgentControlActivity::class.java, AgentControlActivity.intent(app, address)).setup()
+        val owner = installResponseApi(api, store)
+        val activityIntent = addressed(owner, AgentControlActivity.intent(app, address))
+        val controller = Robolectric.buildActivity(AgentControlActivity::class.java, activityIntent).setup()
         // Last listener is registered before clear/save can snapshot the observer iterator.
-        val tail = store.observeCommitted { latestPublished.set(it.incarnationId) }
         try {
             drainUntil("held original actual read") { entered.get() == 1 }
-            store.clear(); store.save(Connection(CollieOrigin("https://agent.fixture/"), "B", "same-fixture-token"))
-            drainUntil("committed observer finished without another repository read") { latestPublished.get() == store.captureCommitted().incarnationId }
+            val replacement = Connection(CollieOrigin("https://agent.fixture/"), "B", "same-fixture-token")
+            val replacementResult = AtomicReference<com.lateapex.collie.data.SavedCredentialReplacementResult?>()
+            val replacementFinished = java.util.concurrent.CountDownLatch(1)
+            Thread {
+                try { replacementResult.set(owner.replaceCredential(replacement)) }
+                finally { replacementFinished.countDown() }
+            }.start()
+            drainUntil("real committed credential replacement and old-view ACK") { replacementFinished.count == 0L }
+            val successorResult = requireNotNull(replacementResult.get())
+            val successor = LegacyFixtureDependencies.captureCommittedSuccessor(app.container, owner, successorResult, replacement, api)
             old.complete(ApiResult.Success(AgentAutomationResponse(true, 1, info("A"), "c".repeat(64)), 200)); shadowOf(Looper.getMainLooper()).idle()
             assertNull(controller.get().findViewById<EditText>(R.id.agent_control_prompt_text)); assertEquals(0, currentReads.get())
-            // Retirement clears private copies. A deliberate refresh is the only fresh admission.
+            // The original fixed destination remains refused even on a deliberate refresh.
             drainUntil("actual deliberate refresh visible") { controller.get().findViewById<Button>(R.id.agent_control_refresh) != null }
             controller.get().findViewById<Button>(R.id.agent_control_refresh).performClick()
-            drainUntil("fresh current read positive") { currentReads.get() == 1 && controller.get().findViewById<Button>(R.id.agent_control_explain) != null }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(0, currentReads.get())
             assertNull(controller.get().findViewById<EditText>(R.id.agent_control_prompt_text)) // independent write factor remains false
+            // A deliberate new destination may capture B and exercise its positive read path.
+            val successorIntent = addressed(successor, AgentControlActivity.intent(app, address))
+            val fresh = Robolectric.buildActivity(AgentControlActivity::class.java, successorIntent)
+                .create().start().resume()
+            try {
+                val freshDestination = ActivityServerDestination.retain(fresh.get(), app.container)
+                assertTrue("successor Activity resolves its explicit committed destination", freshDestination.available)
+                assertEquals(successor.credentialIncarnation, freshDestination.credentialIncarnation)
+                drainUntil("fresh current read positive") { currentReads.get() == 1 && fresh.get().findViewById<Button>(R.id.agent_control_explain) != null }
+                assertNull(fresh.get().findViewById<EditText>(R.id.agent_control_prompt_text))
+            } finally { fresh.pause().stop().destroy() }
         } finally {
-            old.cancel(); drainUntil("committed tail completed") { latestPublished.get() == store.captureCommitted().incarnationId }; controller.pause().stop().destroy(); retirement.close(); tail.close()
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, oldRepository); app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, oldCustody)
+            old.cancel(); controller.pause().stop().destroy()
+
         }
     }
     @Test fun actualWaitsRotationPollsOnlyTheOriginalOpaqueIdAndCancelDoesNotDeliverOrRestartWork() {
-        val oldRepository = app.container.repository; val oldCustody = app.container.agentAutomationCustody
-        val store = EncryptedConnectionStore(app, AgentFixtureCipher(), Json, app.container.originValidator, app.getSharedPreferences("agent-waits-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE)); val custody = AgentAutomationCustody(app, AgentFixtureCipher(), preferencesOverride = app.getSharedPreferences("agent-waits-actions-${UUID.randomUUID()}", Context.MODE_PRIVATE))
-        val initialDone = AtomicReference<String?>(); val initialTail = store.observeCommitted { initialDone.set(it.incarnationId) }; store.save(Connection(CollieOrigin("https://agent.fixture/"), "A", "fixture-token")); drainUntil("initial committed wait connection") { initialDone.get() == store.captureCommitted().incarnationId }; initialTail.close()
+        val store = EncryptedConnectionStore(app, AgentFixtureCipher(), Json, app.container.originValidator, app.getSharedPreferences("agent-waits-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE));
+        store.save(Connection(CollieOrigin("https://agent.fixture/"), "A", "fixture-token"))
         val starts = AtomicInteger(); val polls = AtomicInteger(); val cancellations = AtomicInteger(); var originalId: String? = null
         val held = CompletableDeferred<ApiResult<AgentWaitResponse>>()
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentAutomation" to true, "agentWaits" to true))), 200)
             override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(SnapshotResponse("fixture", device = DeviceAuthorization(true, "fixture", false), agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1), 200)
             override suspend fun namedAgentControl(connection: Connection, address: PaneAddress) = ApiResult.Success(AgentAutomationResponse(true, 1, info("A"), "c".repeat(64)), 200)
@@ -132,32 +152,29 @@ class AgentAutomationActivityTest {
             }
             override suspend fun namedAgentAction(connection: Connection, address: PaneAddress, id: String, witness: String, action: NamedAgentAction, expectedText: String?): ApiResult<AgentActionResponse> = throw AssertionError("observation never dispatches delivered agent work")
         }
-        val repository = CollieRepository(api, store, app.container.originValidator); val retirement = repository.onReadContextRetired(custody::retire)
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository); app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, custody)
-        var controller = Robolectric.buildActivity(WaitsActivity::class.java, WaitsActivity.intent(app, address)).setup()
+        val owner = installResponseApi(api, store)
+        val activityIntent = addressed(owner, WaitsActivity.intent(app, address))
+        var controller = Robolectric.buildActivity(WaitsActivity::class.java, activityIntent).setup()
         try {
             drainUntil("actual native waits form") { controller.get().findViewById<Button>(R.id.agent_waits_start) != null }
             controller.get().findViewById<Button>(R.id.agent_waits_start).performClick(); drainUntil("original wait GET entered") { polls.get() == 1 }; assertEquals(1, starts.get())
             val saved = Bundle(); controller.saveInstanceState(saved).pause().stop().destroy(); assertFalse(saved.toString().contains("owned text")); assertNotNull(saved.getString("agent.wait.id"))
-            controller = Robolectric.buildActivity(WaitsActivity::class.java, WaitsActivity.intent(app, address)).create(saved).start().resume().visible()
+            controller = Robolectric.buildActivity(WaitsActivity::class.java, activityIntent).create(saved).start().resume().visible()
             drainUntil("same saved observer polled without restart") { polls.get() == 2 && controller.get().findViewById<Button>(R.id.agent_waits_cancel) != null }; assertEquals(1, starts.get())
             controller.get().findViewById<Button>(R.id.agent_waits_cancel).performClick(); drainUntil("actual observer cancellation") { cancellations.get() == 1 }; assertEquals(1, starts.get())
         } finally {
-            held.cancel(); controller.pause().stop().destroy(); retirement.close()
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, oldRepository); app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, oldCustody)
+            held.cancel(); controller.pause().stop().destroy()
+
         }
     }
 
     @Test fun actualMovedWaitSurvivesOriginalSlotLossAndRotationWithoutDestinationActionsOrFreshWait() {
-        val oldRepository = app.container.repository; val oldCustody = app.container.agentAutomationCustody
         val store = EncryptedConnectionStore(app, AgentFixtureCipher(), Json, app.container.originValidator, app.getSharedPreferences("agent-move-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE))
-        val custody = AgentAutomationCustody(app, AgentFixtureCipher(), preferencesOverride = app.getSharedPreferences("agent-move-custody-${UUID.randomUUID()}", Context.MODE_PRIVATE))
-        val publication = AtomicReference<String?>(); val initialTail = store.observeCommitted { publication.set(it.incarnationId) }
-        store.save(Connection(CollieOrigin("https://agent.fixture/"), "A", "fixture-token")); drainUntil("original publication") { publication.get() == store.captureCommitted().incarnationId }; initialTail.close()
+        store.save(Connection(CollieOrigin("https://agent.fixture/"), "A", "fixture-token"))
         val starts = AtomicInteger(); val polls = AtomicInteger(); val effects = AtomicInteger(); var moved = false; var originalId: String? = null
         val held = CompletableDeferred<ApiResult<AgentWaitResponse>>()
         val original = info("A"); val destination = original.copy(paneId = "w1:p2", tabId = "w1:t2")
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentAutomation" to true, "agentWaits" to true))), 200)
             override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(SnapshotResponse("fixture", device = DeviceAuthorization(true, "fixture", false), agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1), 200)
             override suspend fun namedAgentControl(connection: Connection, address: PaneAddress): ApiResult<AgentAutomationResponse> {
@@ -174,10 +191,9 @@ class AgentAutomationActivityTest {
             }
             override suspend fun namedAgentAction(connection: Connection, address: PaneAddress, id: String, witness: String, action: NamedAgentAction, expectedText: String?): ApiResult<AgentActionResponse> { effects.incrementAndGet(); throw AssertionError("moved metadata cannot grant an action") }
         }
-        val repository = CollieRepository(api, store, app.container.originValidator); val retirement = repository.onReadContextRetired(custody::retire)
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository); app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, custody)
-        var controller = Robolectric.buildActivity(WaitsActivity::class.java, WaitsActivity.intent(app, address)).setup()
-        val tail = store.observeCommitted { publication.set(it.incarnationId) }
+        val owner = installResponseApi(api, store)
+        val activityIntent = addressed(owner, WaitsActivity.intent(app, address))
+        var controller = Robolectric.buildActivity(WaitsActivity::class.java, activityIntent).setup()
         try {
             drainUntil("actual original observer form") { controller.get().findViewById<Button>(R.id.agent_waits_start) != null }
             controller.get().findViewById<android.widget.Spinner>(R.id.agent_waits_mode).setSelection(2)
@@ -186,7 +202,7 @@ class AgentAutomationActivityTest {
             drainUntil("original opaque poll entered") { polls.get() == 1 }; assertEquals(1, starts.get())
             moved = true; val saved = Bundle(); controller.saveInstanceState(saved).pause().stop().destroy()
             assertEquals(originalId, saved.getString("agent.wait.id")); assertFalse(saved.toString().contains("owned original text")); assertFalse(saved.toString().contains("fixture-token"))
-            controller = Robolectric.buildActivity(WaitsActivity::class.java, WaitsActivity.intent(app, address)).create(saved).start().resume().visible()
+            controller = Robolectric.buildActivity(WaitsActivity::class.java, activityIntent).create(saved).start().resume().visible()
             drainUntil("same original opaque ID after old slot loss") { polls.get() == 2 }; assertEquals(1, starts.get())
             held.complete(ApiResult.Success(AgentWaitResponse(true, AgentWaitRecord(1, originalId!!, address.paneId, "matched", null, System.currentTimeMillis() + 1000,
                 AgentWaitResult(kind = "event", event = "pane-moved", targetId = "w1:p2", status = null, move = AgentObservedMove("w1:p1", "w1", "w1:t1", destination, "c".repeat(64))))), 200))
@@ -199,22 +215,27 @@ class AgentAutomationActivityTest {
             retainedStart.performClick(); shadowOf(Looper.getMainLooper()).idle(); assertEquals(1, starts.get()); assertEquals(0, effects.get())
             assertNull(org.robolectric.Shadows.shadowOf(controller.get()).nextStartedActivity)
         } finally {
-            held.cancel(); drainUntil("actual publication tail finished") { publication.get() == store.captureCommitted().incarnationId }; controller.pause().stop().destroy(); retirement.close(); tail.close()
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, oldRepository); app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, oldCustody)
+            held.cancel(); controller.pause().stop().destroy()
+
         }
     }
     @Test fun actualClosedAndDetectedWaitsKeepOriginalOpaqueIdAcrossRotationWithoutGrantingNewActions() {
+        var firstEvent = true
         for (event in listOf("pane-closed", "pane-exited", "tab-closed", "workspace-closed", "agent-detected")) {
+        if (!firstEvent) {
+            // Each event gets its own committed saved owner. The fixture deliberately refuses to
+            // retarget a captured owner when the next iteration creates a different Connection.
+            activityDestinations.close()
+            activityDestinations = LegacyActivityFixture(app)
+        }
+        firstEvent = false
         val target = if (event.startsWith("workspace-")) "w1" else if (event.startsWith("tab-")) "w1:t1" else "w1:p1"
-        val oldRepository = app.container.repository; val oldCustody = app.container.agentAutomationCustody
         val store = EncryptedConnectionStore(app, AgentFixtureCipher(), Json, app.container.originValidator, app.getSharedPreferences("agent-move-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE))
-        val custody = AgentAutomationCustody(app, AgentFixtureCipher(), preferencesOverride = app.getSharedPreferences("agent-move-custody-${UUID.randomUUID()}", Context.MODE_PRIVATE))
-        val publication = AtomicReference<String?>(); val initialTail = store.observeCommitted { publication.set(it.incarnationId) }
-        store.save(Connection(CollieOrigin("https://agent.fixture/"), "A", "fixture-token")); drainUntil("original publication") { publication.get() == store.captureCommitted().incarnationId }; initialTail.close()
+        store.save(Connection(CollieOrigin("https://agent.fixture/"), "A", "fixture-token"))
         val starts = AtomicInteger(); val polls = AtomicInteger(); val effects = AtomicInteger(); var moved = false; var originalId: String? = null
         val held = CompletableDeferred<ApiResult<AgentWaitResponse>>()
         val original = info("A"); val destination = original.copy(agent = "claude", sessionIdentity = "d".repeat(64))
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentAutomation" to true, "agentWaits" to true))), 200)
             override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(SnapshotResponse("fixture", device = DeviceAuthorization(true, "fixture", false), agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1), 200)
             override suspend fun namedAgentControl(connection: Connection, address: PaneAddress): ApiResult<AgentAutomationResponse> {
@@ -231,10 +252,9 @@ class AgentAutomationActivityTest {
             }
             override suspend fun namedAgentAction(connection: Connection, address: PaneAddress, id: String, witness: String, action: NamedAgentAction, expectedText: String?): ApiResult<AgentActionResponse> { effects.incrementAndGet(); throw AssertionError("moved metadata cannot grant an action") }
         }
-        val repository = CollieRepository(api, store, app.container.originValidator); val retirement = repository.onReadContextRetired(custody::retire)
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository); app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, custody)
-        var controller = Robolectric.buildActivity(WaitsActivity::class.java, WaitsActivity.intent(app, address)).setup()
-        val tail = store.observeCommitted { publication.set(it.incarnationId) }
+        val owner = installResponseApi(api, store)
+        val activityIntent = addressed(owner, WaitsActivity.intent(app, address))
+        var controller = Robolectric.buildActivity(WaitsActivity::class.java, activityIntent).setup()
         try {
             drainUntil("actual original observer form") { controller.get().findViewById<Button>(R.id.agent_waits_start) != null }
             controller.get().findViewById<android.widget.Spinner>(R.id.agent_waits_mode).setSelection(2)
@@ -243,7 +263,7 @@ class AgentAutomationActivityTest {
             drainUntil("original opaque poll entered") { polls.get() == 1 }; assertEquals(1, starts.get())
             moved = true; val saved = Bundle(); controller.saveInstanceState(saved).pause().stop().destroy()
             assertEquals(originalId, saved.getString("agent.wait.id")); assertFalse(saved.toString().contains("owned original text")); assertFalse(saved.toString().contains("fixture-token"))
-            controller = Robolectric.buildActivity(WaitsActivity::class.java, WaitsActivity.intent(app, address)).create(saved).start().resume().visible()
+            controller = Robolectric.buildActivity(WaitsActivity::class.java, activityIntent).create(saved).start().resume().visible()
             drainUntil("same original opaque ID after old slot loss") { polls.get() == 2 }; assertEquals(1, starts.get())
             held.complete(ApiResult.Success(AgentWaitResponse(true, AgentWaitRecord(1, originalId!!, address.paneId, "matched", null, System.currentTimeMillis() + 1000,
                 AgentWaitResult(kind = "event", event = event, targetId = target, status = null, transition = AgentObservedTransition(event, "w1:p1", "w1", "w1:t1", original.terminalId, if (event == "agent-detected") destination else null, "c".repeat(64))))), 200))
@@ -256,8 +276,8 @@ class AgentAutomationActivityTest {
             retainedStart.performClick(); shadowOf(Looper.getMainLooper()).idle(); assertEquals(1, starts.get()); assertEquals(0, effects.get())
             assertNull(org.robolectric.Shadows.shadowOf(controller.get()).nextStartedActivity)
         } finally {
-            held.cancel(); drainUntil("actual publication tail finished") { publication.get() == store.captureCommitted().incarnationId }; controller.pause().stop().destroy(); retirement.close(); tail.close()
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, oldRepository); app.container.javaClass.getDeclaredField("agentAutomationCustody").apply { isAccessible = true }.set(app.container, oldCustody)
+            held.cancel(); controller.pause().stop().destroy()
+
         }
         }
     }

@@ -21,11 +21,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
-import okhttp3.Protocol
 import mockwebserver3.MockResponse
-import mockwebserver3.MockWebServer
-import okhttp3.tls.HandshakeCertificates
-import okhttp3.tls.HeldCertificate
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -60,7 +56,7 @@ class ChangesSourceNavigationTest {
                 val files = fixture.openFiles(intent)
                 awaitUi { text(files.get().window.decorView, "current native source") != null }
                 assertEquals(listOf(expected), fixture.fileReads.map { it.path })
-                assertSame(fixture.owner, fixture.fileReads.single().connection)
+                assertSame(fixture.owner.connection, fixture.fileReads.single().connection)
                 assertEquals(Scope("peer", "work"), fixture.fileReads.single().scope)
                 assertEquals(if (target is ChangesTarget.Pane) FilesTarget.Pane(target.id) else FilesTarget.Workspace(target.id), fixture.fileReads.single().target)
                 assertEquals(1, fixture.diffReads)
@@ -113,7 +109,7 @@ class ChangesSourceNavigationTest {
 
     @Test fun retainedSourceButtonsCannotBorrowReplacementScopeSubjectSavedCopyOrRefreshedDetail() {
         for (retire in listOf<(Fixture) -> Unit>(
-            { it.store.save(Connection(it.owner.origin, it.owner.label, "replacement-private-token")) },
+            { it.replaceCredential() },
             { it.repository.selectScope(Scope("other-peer", "other-session")) },
             { it.repository.selectSubject(Scope("peer", "work"), "other-subject") },
             { it.repository.showSavedCopy(1) },
@@ -133,7 +129,7 @@ class ChangesSourceNavigationTest {
 
     @Test fun delayedIntentRetirementAndWrongInstanceTargetPathScopeMissingTokenAndExpiryMakeZeroFilesReads() {
         for (invalidate in listOf<(Fixture, Intent) -> Unit>(
-            { f, _ -> f.store.save(Connection(f.owner.origin, f.owner.label, "replacement-private-token")) },
+            { f, _ -> f.replaceCredential() },
             { f, _ -> f.repository.showSavedCopy(1) },
             { _, i -> i.putExtra("files_target_id", "other") },
             { _, i -> i.putExtra("files_path", "other.kt") },
@@ -148,13 +144,14 @@ class ChangesSourceNavigationTest {
             val files = fixture.openFiles(intent)
             idle()
             assertTrue(fixture.fileReads.isEmpty())
-            assertTrue(files.get().findViewById<TextView>(R.id.files_status).text.isNotEmpty())
+            val status = files.get().findViewById<TextView>(R.id.files_status)
+            assertTrue(status?.text?.isNotEmpty() == true || text(files.get().window.decorView,
+                files.get().getString(R.string.server_destination_unavailable)) != null)
         }
         Fixture().use { fixture ->
             fixture.openDiff(); fixture.sourceButton().performClick()
             val intent = requireNotNull(shadowOf(fixture.activity).nextStartedActivity)
-            val replacement = CollieRepository(fixture.api, fixture.store, app.container.originValidator)
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, replacement)
+            fixture.replaceCredential()
             fixture.openFiles(intent)
             idle()
             assertTrue(fixture.fileReads.isEmpty())
@@ -213,20 +210,20 @@ class ChangesSourceNavigationTest {
             fixture.diffGate = release
             fixture.openDiff()
             assertEquals(1, fixture.diffReads)
-            fixture.store.save(Connection(fixture.owner.origin, fixture.owner.label, "replacement-private-token"))
+            fixture.replaceCredential()
             release.complete(Unit)
             idle()
             assertNull(text(fixture.activity.window.decorView, app.getString(R.string.changes_open_current_source)))
             assertTrue(fixture.fileReads.isEmpty())
             fixture.diffGate = null
-            fixture.activity.findViewById<View>(R.id.changes_refresh).performClick()
-            idle()
-            fixture.openDiff()
-            fixture.sourceButton().performClick()
-            fixture.openFiles(requireNotNull(shadowOf(fixture.activity).nextStartedActivity))
+            val successor = requireNotNull(fixture.latestSuccessor)
+            val fresh = fixture.openChanges(successor)
+            fixture.openDiff(fresh)
+            fixture.sourceButton(fresh).performClick()
+            fixture.openFiles(requireNotNull(shadowOf(fresh).nextStartedActivity))
             idle()
             assertEquals(1, fixture.fileReads.size)
-            assertSame(fixture.store.connection.value, fixture.fileReads.single().connection)
+            assertSame(successor.connection, fixture.fileReads.single().connection)
         }
     }
 
@@ -257,21 +254,20 @@ class ChangesSourceNavigationTest {
         }
     }
 
-    @Test fun actualMountedHttpsChangesDiffAndFilesCarryExactTargetScopeAndOriginalPairing() {
-        val certificate = HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
-        val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
-        val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
-        val server = MockWebServer().apply { useHttps(serverTls.sslSocketFactory()); start() }
-        val original = app.container.repository
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val store = Store(Connection(CollieOrigin(server.url("/mount/").toString()), "phone", "mounted-private-token"))
-        val http = CollieApiClient.defaultHttpClient().newBuilder().sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager).protocols(listOf(Protocol.HTTP_1_1)).build()
-        val repository = CollieRepository(CollieApiClient(http, Json { ignoreUnknownKeys = true }), store, app.container.originValidator)
-        field.set(app.container, repository)
-        server.enqueue(MockResponse.Builder().setHeader("Content-Type", "application/json").body("""{"paneId":"pane","available":true,"root":"/server-only/root","repos":[{"relPath":".","name":"repo","files":[{"path":"src/file.kt","status":"M","added":1,"removed":0,"binary":false}]}],"truncated":false,"depthLimited":false,"clean":[]}""").build())
-        server.enqueue(MockResponse.Builder().setHeader("Content-Type", "application/json").body("""{"paneId":"pane","available":true,"repo":".","path":"src/file.kt","status":"M","binary":false,"directory":false,"truncated":false,"diff":"+HTTPS diff"}""").build())
-        server.enqueue(MockResponse.Builder().setHeader("Content-Type", "application/json").body("""{"paneId":"pane","available":true,"root":"/server-only/root","path":"src/file.kt","size":12,"mtimeMs":1,"binary":false,"truncated":false,"text":"HTTPS source"}""").build())
-        val changes = Robolectric.buildActivity(ChangesActivity::class.java, ChangesActivity.intentForPane(app, "pane", Scope("peer", "work"), "Pane")).create().start().resume().visible()
+    @Test
+    @org.robolectric.annotation.Config(application = com.lateapex.collie.ui.ControlledHttpsFixtureApplication::class)
+    fun actualMountedHttpsChangesDiffAndFilesCarryExactTargetScopeAndOriginalPairing() {
+        val fixtureApp = app as ControlledHttpsFixtureApplication
+        val endpoint = fixtureApp.https.endpoints.first()
+        val identity = endpoint.identity
+        val connection = Connection(CollieOrigin(endpoint.baseUrl), "phone", identity.token)
+        val owner = LegacyFixtureDependencies.captureOwner(app.container, connection)
+        endpoint.success("""{"paneId":"pane","available":true,"root":"/server-only/root","repos":[{"relPath":".","name":"repo","files":[{"path":"src/file.kt","status":"M","added":1,"removed":0,"binary":false}]}],"truncated":false,"depthLimited":false,"clean":[]}""")
+        endpoint.success("""{"paneId":"pane","available":true,"repo":".","path":"src/file.kt","status":"M","binary":false,"directory":false,"truncated":false,"diff":"+HTTPS diff"}""")
+        endpoint.success("""{"paneId":"pane","available":true,"root":"/server-only/root","path":"src/file.kt","size":12,"mtimeMs":1,"binary":false,"truncated":false,"text":"HTTPS source"}""")
+        val changesIntent = ChangesActivity.intentForPane(app, "pane", Scope("peer", "work"), "Pane")
+        owner.envelope(NavigationTarget(NavigationTargetKind.CHANGES, Scope("peer", "work"), subjectId = "pane")).putOn(changesIntent)
+        val changes = Robolectric.buildActivity(ChangesActivity::class.java, changesIntent).create().start().resume().visible()
         var files: ActivityController<FilesActivity>? = null
         try {
             awaitUi { text(changes.get().window.decorView, "M  src/file.kt") != null }
@@ -282,10 +278,10 @@ class ChangesSourceNavigationTest {
             val filesController = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
             files = filesController
             awaitUi { text(filesController.get().window.decorView, "HTTPS source") != null }
-            val requests = (0 until 3).map { requireNotNull(server.takeRequest(1, TimeUnit.SECONDS)) }
-            assertEquals(listOf("/mount/api/pane/pane/changes", "/mount/api/pane/pane/changes", "/mount/api/pane/pane/files"), requests.map { it.url!!.encodedPath })
+            val requests = (0 until 3).map { requireNotNull(endpoint.takeRequest(1, TimeUnit.SECONDS)) }
+            assertEquals(listOf("${identity.mount}api/pane/pane/changes", "${identity.mount}api/pane/pane/changes", "${identity.mount}api/pane/pane/files"), requests.map { it.url!!.encodedPath })
             for (request in requests) {
-                assertEquals("Bearer mounted-private-token", request.headers["Authorization"])
+                assertEquals("Bearer ${identity.token}", request.headers["Authorization"])
                 assertEquals("peer", request.url!!.queryParameter("host"))
                 assertEquals("work", request.url!!.queryParameter("session"))
             }
@@ -293,31 +289,23 @@ class ChangesSourceNavigationTest {
             assertEquals("src/file.kt", requests[1].url!!.queryParameter("path"))
             assertEquals("src/file.kt", requests.last().url!!.queryParameter("path"))
             assertNull(requests.last().url!!.queryParameter("root"))
-            assertEquals(3, server.requestCount)
+            assertEquals(3, endpoint.server.requestCount)
         } finally {
             files?.pause()?.stop()?.destroy()
             changes.pause().stop().destroy()
-            field.set(app.container, original)
-            http.dispatcher.executorService.shutdownNow()
-            http.connectionPool.evictAll()
-            server.close()
+            runCatching { owner.remove() }
+            fixtureApp.https.close()
         }
     }
 
     private data class Read(val connection: Connection, val target: FilesTarget, val scope: Scope, val path: String?)
-    private class Store(owner: Connection) : ConnectionStore {
-        override val connection = MutableStateFlow<Connection?>(owner)
-        override fun save(connection: Connection) { this.connection.value = connection }
-        override fun clear() { connection.value = null }
-    }
     private inner class Fixture(
         val target: ChangesTarget = ChangesTarget.Workspace("workspace"),
         val repo: String = ".",
         val path: String = "src/file.kt",
         val status: ChangeStatus = ChangeStatus.MODIFIED,
     ) : AutoCloseable {
-        val owner = Connection(CollieOrigin("https://changes.fixture/"), "phone", "original-private-token")
-        val store = Store(owner)
+        val originalConnection = Connection(CollieOrigin("https://changes.fixture/"), "phone", "original-private-token")
         val fileReads = mutableListOf<Read>()
         var diffReads = 0
         var commitDiffReads = 0
@@ -328,7 +316,7 @@ class ChangesSourceNavigationTest {
         var fileFailure: ApiFailure? = null
         var diffGate: CompletableDeferred<Unit>? = null
         private val listed = ChangedFile(path, null, status, 1, 0, false)
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: Connection, scope: Scope): ApiResult<BridgeConfigResponse> =
                 ApiResult.Failure(ApiFailure.Http(403, "fixture access frozen", "device.not_authorised", source = FailureSource.COLLIE, factor = FailureFactor.DEVICE))
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) = ApiResult.Success(
@@ -347,26 +335,61 @@ class ChangesSourceNavigationTest {
                 return fileFailure?.let { ApiResult.Failure(it) } ?: ApiResult.Success(FilesAnswer.Source("/server-only/root", path!!.value, 21, 1.0, false, false, "current native source"), 200)
             }
         }
-        val repository = CollieRepository(api, store, app.container.originValidator)
-        private val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        private val original = app.container.repository
+        private val responseFixture = CollieRepository(api, object : ConnectionStore {
+            override val connection = MutableStateFlow<Connection?>(originalConnection)
+            override fun save(connection: Connection) { this.connection.value = connection }
+            override fun clear() { connection.value = null }
+        }, app.container.originValidator)
+        private val destinationFixture = LegacyActivityFixture(app)
+        val owner: SavedFixtureOwner
+        val repository: CollieRepository
+        private val successors = mutableListOf<SavedFixtureOwner>()
+        val latestSuccessor: SavedFixtureOwner? get() = successors.lastOrNull()
         private val files = mutableListOf<ActivityController<FilesActivity>>()
+        private val additionalChanges = mutableListOf<ActivityController<ChangesActivity>>()
         private val controller: ActivityController<ChangesActivity>
         val activity get() = controller.get()
         init {
-            field.set(app.container, repository)
-            val intent = if (target is ChangesTarget.Pane) ChangesActivity.intentForPane(app, target.id, Scope("peer", "work"), "Project") else ChangesActivity.intentForWorkspace(app, target.id, Scope("peer", "work"), "Project")
+            owner = destinationFixture.installRepository(responseFixture)
+            val intent = changesIntent(owner)
             controller = Robolectric.buildActivity(ChangesActivity::class.java, intent).create().start().resume().visible()
+            repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
             idle()
         }
-        fun openDiff() { text(activity.window.decorView, status.wire + "  " + path)!!.performClick(); idle() }
-        fun sourceButton() = requireNotNull(text(activity.window.decorView, app.getString(R.string.changes_open_current_source)))
+        private fun changesIntent(owner: SavedFixtureOwner): Intent {
+            val raw = if (target is ChangesTarget.Pane) ChangesActivity.intentForPane(app, target.id, Scope("peer", "work"), "Project")
+                else ChangesActivity.intentForWorkspace(app, target.id, Scope("peer", "work"), "Project")
+            val navigationTarget = if (target is ChangesTarget.Pane)
+                NavigationTarget(NavigationTargetKind.CHANGES, Scope("peer", "work"), subjectId = target.id)
+            else NavigationTarget(NavigationTargetKind.CHANGES, Scope("peer", "work"), workspaceId = (target as ChangesTarget.Workspace).id)
+            return owner.envelope(navigationTarget).putOn(raw)
+        }
+        fun openChanges(owner: SavedFixtureOwner): ChangesActivity {
+            val fresh = Robolectric.buildActivity(ChangesActivity::class.java, changesIntent(owner))
+                .create().start().resume().visible()
+            val screen = fresh.get()
+            // Resolve the repository from this exact Activity destination. In particular, a
+            // same-ID credential successor must use its own published incarnation lane.
+            LegacyFixtureDependencies.activityBoundRepository(app.container, owner, screen)
+            additionalChanges += fresh
+            return screen
+        }
+        fun openDiff(screen: ChangesActivity = activity) { text(screen.window.decorView, status.wire + "  " + path)!!.performClick(); idle() }
+        fun sourceButton(screen: ChangesActivity = activity) = requireNotNull(text(screen.window.decorView, app.getString(R.string.changes_open_current_source)))
         fun openFiles(intent: Intent, saved: Bundle? = null) = Robolectric.buildActivity(FilesActivity::class.java, intent).create(saved).start().resume().visible().also { files += it }
+        fun replaceCredential(): SavedFixtureOwner {
+            val replacement = Connection(originalConnection.origin, originalConnection.label, "replacement-private-token")
+            val result = owner.replaceCredential(replacement)
+            val successor = LegacyFixtureDependencies.captureCommittedSuccessor(app.container, owner, result, replacement, api)
+            successors += successor
+            return successor
+        }
         override fun close() {
             files.reversed().forEach { it.pause().stop().destroy() }
+            additionalChanges.reversed().forEach { it.pause().stop().destroy() }
             controller.pause().stop().destroy()
-            repository.selectScope(Scope("fixture-disposed"))
-            field.set(app.container, original)
+            destinationFixture.close()
+            successors.forEach { runCatching { it.remove() } }
         }
     }
     private fun text(view: View, prefix: String): TextView? {

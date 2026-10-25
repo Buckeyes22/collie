@@ -14,11 +14,11 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.SavedStateViewModelFactory
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.domain.PaneAddress
 import com.lateapex.collie.domain.Scope
@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Read-only cache/model/git facts and the lead-owned alert preference for one exact pane address. */
 class CacheWatchActivity : AppCompatActivity() {
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
     private lateinit var viewModel: CacheWatchViewModel
     private lateinit var content: LinearLayout
     private lateinit var timing: TextView
@@ -62,25 +63,26 @@ class CacheWatchActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind != NavigationTargetKind.PANE) { destination.showUnavailable(this); return }
         window.prepareEdgeToEdgeContent()
-        val paneId = intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty) ?: run {
+        val paneId = (if (addressed != null) addressed.subjectId else intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty)) ?: run {
             finish()
             return
         }
         val address = PaneAddress(
-            Scope(
+            addressed?.scope ?: Scope(
                 host = intent.getStringExtra(PaneActivity.EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
                 session = intent.getStringExtra(PaneActivity.EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty),
             ),
             paneId,
         )
-        intent.putExtra(CacheWatchViewModel.KEY_PANE_ID, paneId)
-        intent.putExtra(CacheWatchViewModel.KEY_HOST, address.scope.host)
-        intent.putExtra(CacheWatchViewModel.KEY_SESSION, address.scope.session)
-        viewModel = ViewModelProvider(
-            this,
-            SavedStateViewModelFactory(application, this, intent.extras),
-        )[CacheWatchViewModel::class.java]
+        viewModel = ViewModelProvider(this, object : ViewModelProvider.Factory {
+            override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
+                return modelClass.cast(CacheWatchViewModel(application, address, destination.repository))
+            }
+        })[CacheWatchViewModel::class.java]
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(24))
@@ -93,7 +95,7 @@ class CacheWatchActivity : AppCompatActivity() {
         header.addView(actionText(getString(R.string.cache_back)) { finish() },
             LinearLayout.LayoutParams(dp(72), dp(48)))
         header.addView(TextView(this).apply {
-            text = getString(R.string.cache_title)
+            text = destination.ownerDisplayName?.let { "${getString(R.string.cache_title)} · $it" } ?: getString(R.string.cache_title)
             textSize = 18f
             setTextColor(getColor(R.color.collie_foreground))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -162,12 +164,16 @@ class CacheWatchActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        // An unavailable destination returns before composing the cache panel, but Android still
+        // dispatches the normal Activity lifecycle callbacks.
+        if (!::content.isInitialized) return
         if (stopped) { stopped = false; viewModel.refresh() }
         content.post(ticker)
         content.postDelayed(refreshPoll, 30_000L)
     }
 
     override fun onStop() {
+        if (!::content.isInitialized) { super.onStop(); return }
         stopped = true
         viewModel.stop()
         content.removeCallbacks(ticker)

@@ -101,7 +101,7 @@ class HistoryActivity : AppCompatActivity() {
                 expandedTools,
                 ::toggleTool,
                 historyTextTargets::put,
-                (application as CollieApplication).container.imageLoader,
+                destination.imageLoader,
                 readContext,
                 readContextForEntry = { uuid -> readContext?.takeIf { uuid in admittedEntryUuids } },
             )
@@ -118,26 +118,36 @@ class HistoryActivity : AppCompatActivity() {
     private var restoringFindState = false
     private var pendingRestoreAnchor: HistoryReadAnchor? = null
     private var pendingRestoredRenderCount: Int? = null
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) {
+            destination.showUnavailable(this)
+            return
+        }
         window.prepareEdgeToEdgeContent()
         binding = ActivityHistoryBinding.inflate(layoutInflater)
         setContentView(binding.root)
         window.applySafeContentInsets(binding.root)
 
-        val paneId = intent.getStringExtra(EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty) ?: run {
+        val addressed = destination.target
+        val paneId = (addressed?.subjectId ?: intent.getStringExtra(EXTRA_PANE_ID))?.trim()?.takeIf(String::isNotEmpty) ?: run {
             finish()
             return
         }
-        address = PaneAddress(
-            Scope(
-                host = intent.getStringExtra(EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
-                session = intent.getStringExtra(EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty),
-            ),
-            paneId,
+        val legacyScope = Scope(
+            host = intent.getStringExtra(EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
+            session = intent.getStringExtra(EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty),
         )
+        if (addressed != null && (addressed.kind != NavigationTargetKind.HISTORY || addressed.subjectId != paneId ||
+                intent.getStringExtra(EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty)?.let { it != addressed.scope.host } == true ||
+                intent.getStringExtra(EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty)?.let { it != addressed.scope.session } == true)) {
+            destination.showUnavailable(this)
+            return
+        }
+        address = PaneAddress(addressed?.scope ?: legacyScope, paneId)
         retainedReader = ViewModelProvider(this)[HistoryReaderViewModel::class.java]
         val connectionAtOpen = repository.connection.value
         if (retainedReader.state != null && (retainedReader.context == null || repository.isActorRetired(retainedReader.context!!))) {
@@ -178,8 +188,7 @@ class HistoryActivity : AppCompatActivity() {
                     retainedReader.context = null
                     findHits = emptyList()
                     findStops = emptyList()
-                    turnViews.clear()
-                    historyTextTargets.clear()
+                    clearRenderedEntries()
                     expandedTools.clear()
                     pendingRestoreAnchor = null
                     loading = false
@@ -187,7 +196,6 @@ class HistoryActivity : AppCompatActivity() {
                         renderer = null
                         rendererActor = null
                         binding.historyFindQuery.text?.clear()
-                        binding.historyEntries.removeAllViews()
                         finish()
                     }
                 } else {
@@ -202,7 +210,9 @@ class HistoryActivity : AppCompatActivity() {
         retainedReader.connection = connectionAtOpen
         custodyActor = retainedReader.context
         restoreReaderState(savedInstanceState)
-        binding.historySubtitle.text = intent.getStringExtra(EXTRA_TITLE)?.trim()?.takeIf(String::isNotEmpty) ?: paneId
+        val historyTitle = intent.getStringExtra(EXTRA_TITLE)?.trim()?.takeIf(String::isNotEmpty) ?: paneId
+        binding.historySubtitle.text = listOfNotNull(destination.ownerDisplayName, historyTitle).joinToString(" · ")
+        binding.historySubtitle.contentDescription = listOfNotNull(destination.ownerDisplayName, historyTitle).joinToString(". ")
         binding.historyBackButton.setOnClickListener { finish() }
         binding.historyClose.setOnClickListener { finish() }
         binding.historyFindOpen.setOnClickListener(::openFind)
@@ -271,10 +281,12 @@ class HistoryActivity : AppCompatActivity() {
         authorityRegistration?.close()
         authorityRegistration = null
         savedClear?.close(); savedClear = null
+        clearRenderedEntries()
         super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        if (!::retainedReader.isInitialized) { super.onSaveInstanceState(outState); return }
         if (retired) { super.onSaveInstanceState(outState); return }
         val anchor = captureReadAnchor()
         retainedReader.context = custodyActor
@@ -379,14 +391,20 @@ class HistoryActivity : AppCompatActivity() {
             .hideSoftInputFromWindow(binding.historyRoot.windowToken, 0)
     }
 
+    private fun clearRenderedEntries() {
+        if (::binding.isInitialized) wipePluginViews(binding.historyEntries)
+        turnViews.clear()
+        historyTextTargets.clear()
+    }
+
     private fun eraseSavedHistory() {
         savedExpiry?.cancel(); savedExpiry = null; savedCopy = null; savedVersion = null
         entries = emptyList(); admittedEntryUuids.clear(); admittedRenderContext = null
         retainedReader.state = null; retainedReader.findQuery = ""
         historyTextTargets.values.forEach { it.view.text = "" }
-        historyTextTargets.clear(); turnViews.clear(); expandedTools.clear(); findHits = emptyList(); findStops = emptyList()
+        clearRenderedEntries(); expandedTools.clear(); findHits = emptyList(); findStops = emptyList()
         renderer = null; rendererActor = null
-        binding.historyEntries.removeAllViews(); binding.historyFindQuery.text?.clear()
+        binding.historyFindQuery.text?.clear()
         hasMore = false; loading = false
     }
 
@@ -428,7 +446,7 @@ class HistoryActivity : AppCompatActivity() {
         val context = repository.readContext(address.scope, address.paneId) ?: return
         if (custodyActor != null && (custodyActor?.connection !== context.connection || custodyActor?.connectionIncarnation != context.connectionIncarnation)) {
             entries = emptyList(); retainedReader.state = null; retainedReader.findQuery = ""
-            findHits = emptyList(); findStops = emptyList(); expandedTools.clear(); turnViews.clear(); historyTextTargets.clear()
+            findHits = emptyList(); findStops = emptyList(); expandedTools.clear(); clearRenderedEntries()
             renderer = null; rendererActor = null; admittedEntryUuids.clear(); renderEntries()
         }
         custodyActor = context
@@ -520,7 +538,7 @@ class HistoryActivity : AppCompatActivity() {
         }
         if (custodyActor != null && (custodyActor?.connection !== context.connection || custodyActor?.connectionIncarnation != context.connectionIncarnation)) {
             entries = emptyList(); retainedReader.state = null; retainedReader.findQuery = ""
-            findHits = emptyList(); findStops = emptyList(); expandedTools.clear(); turnViews.clear(); historyTextTargets.clear()
+            findHits = emptyList(); findStops = emptyList(); expandedTools.clear(); clearRenderedEntries()
             renderer = null; rendererActor = null; admittedEntryUuids.clear(); renderEntries()
             custodyActor = context
             loadPage(older = false)
@@ -649,9 +667,7 @@ class HistoryActivity : AppCompatActivity() {
     private fun renderEntries() = renderEntries(anchor = null, scrollBottom = false)
 
     private fun renderEntries(anchor: ScrollAnchor?, scrollBottom: Boolean = false) = with(binding) {
-        historyEntries.removeAllViews()
-        turnViews.clear()
-        historyTextTargets.clear()
+        clearRenderedEntries()
         val start = (entries.size - renderCount).coerceAtLeast(0)
         val shown = entries.subList(start, entries.size)
         historyCount.text = if (total > 0) getString(R.string.history_shown_count, shown.size, total) else ""

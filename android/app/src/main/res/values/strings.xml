@@ -1035,4 +1035,65 @@ Read-only. Retry live to update.</string>
     <string name="agent_control_clear_history">Clear settled action tracking</string>
     <string name="agent_control_problem_code">Result: %1$s</string>
     <string name="offline_saved_copy_status">Saved copy · read-only</string>
+    <string name="server_destination_unavailable">This server destination is unavailable. Return and open a saved server again.</string>
+    <string name="pairing_original_form_required">Open the original server pairing form again</string>
+    <string name="pairing_original_address_required">Pairing must keep the original server address</string>
+    <string name="server_setup_unavailable">Server setup is unavailable</string>
+    <string name="server_setup_pending">%1$s\n\nAdd server and re-pair review are not available yet. No connection has been changed.</string>
+    <string name="ms029_servers_title">Servers</string>
+    <string name="ms029_current_server_a11y">Current server: %1$s. Open server picker.</string>
+    <string name="ms029_picker_description">Choose the server for this dashboard. Your choice stays selected when a server is offline.</string>
+    <string name="ms029_all_servers">All servers</string>
+    <string name="ms029_overview_unavailable">Overview unavailable · choose a server to continue</string>
+    <string name="ms029_all_servers_a11y">All servers. %1$s.</string>
+    <string name="ms029_selection_read_failed">The current server choice could not be read. The saved rows remain available for an explicit choice.</string>
+    <string name="ms029_paired_status_unchecked">Paired · status not checked</string>
+    <string name="ms029_add_unavailable">Add server is not available right now.</string>
+    <string name="ms029_pairing_needed">Pairing needed</string>
+    <string name="ms029_server_row_a11y">%1$s. %2$s. Color: %3$s. Server: %4$s.</string>
+    <string name="ms029_selected">Selected</string>
+    <string name="ms029_not_selected">Not selected</string>
+    <string name="ms029_no_color">No color</string>
+    <string name="ms029_custom_color">Custom color</string>
+    <string name="ms029_no_saved_servers">No saved servers yet.</string>
+    <string name="ms029_add_server">Add server</string>
+    <string name="ms029_manage_servers">Manage servers</string>
+    <string name="ms029_manage_title">Manage servers</string>
+    <string name="ms029_manage_description">Names, colors, order, and monitoring are stored on this phone. These changes do not replace a pairing credential.</string>
+    <string name="ms029_device_label">Paired device: %1$s</string>
+    <string name="ms029_management_card_a11y">%1$s. %2$s. Color: %3$s. Server: %4$s.</string>
+    <string name="ms029_action_context">%1$s at %2$s</string>
+    <string name="ms029_control_a11y">%1$s for %2$s</string>
+    <string name="ms029_rename">Rename</string>
+    <string name="ms029_color">Change color</string>
+    <string name="ms029_repair">Re-pair</string>
+    <string name="ms029_pause_monitoring">Pause monitoring</string>
+    <string name="ms029_resume_monitoring">Resume monitoring</string>
+    <string name="ms029_move_up">Move up</string>
+    <string name="ms029_move_down">Move down</string>
+    <string name="ms029_monitoring_note">Pausing affects automatic monitoring only. Opening this server can still make a user-requested read.</string>
+    <string name="ms029_rename_title">Rename server</string>
+    <string name="ms029_dialog_context">%1$s · %2$s</string>
+    <string name="ms029_name_hint">Server name</string>
+    <string name="ms029_name_label">Friendly server name</string>
+    <string name="ms029_name_invalid">Enter a name with 1 to 80 characters.</string>
+    <string name="ms029_color_title">Color for %1$s · %2$s</string>
+    <string name="ms029_cancel">Cancel</string>
+    <string name="ms029_save">Save</string>
+    <string name="ms029_saved">Server details saved</string>
+    <string name="ms029_update_conflict">Server details changed elsewhere. Your edit was not applied. Review the current details and try again.</string>
+    <string name="ms029_metadata_conflict">Server details could not be applied. Review the current details and try again.</string>
+    <string name="ms029_record_unavailable">This saved server is no longer available.</string>
+    <string name="ms029_storage_failure">The save could not be confirmed. Reopen the screen to check the current server details.</string>
+    <string name="ms029_selection_failed">The server choice could not be saved. The previous selection remains active.</string>
+    <string name="ms029_scope_save_failed">This dashboard scope could not be saved for its server.</string>
+    <string name="ms029_registry_unavailable">Saved server details could not be read. Retry or use the app’s recovery path.</string>
+    <string name="ms029_retry">Retry</string>
+    <string name="ms029_endpoint_unknown">Server endpoint</string>
+    <string-array name="ms029_color_labels">
+        <item>No color</item><item>Blue</item><item>Green</item><item>Orange</item><item>Purple</item><item>Red</item>
+    </string-array>
+    <string-array name="ms029_color_keys">
+        <item></item><item>blue</item><item>green</item><item>orange</item><item>purple</item><item>red</item>
+    </string-array>
 </resources>

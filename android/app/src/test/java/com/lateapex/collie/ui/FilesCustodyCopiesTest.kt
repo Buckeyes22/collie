@@ -38,6 +38,12 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilesCustodyCopiesTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(androidx.test.core.app.ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test fun detachedAndPooledListingCopiesClearOnOffMainEncryptedStoreRetirementWithoutReads() {
         for (replace in listOf(false, true)) Fixture().use { f ->
             val controller = f.activity()
@@ -54,7 +60,7 @@ class FilesCustodyCopiesTest {
                 await { field(a, "currentSource") != null }
                 controller.pause().stop()
                 val count = f.reads.get()
-                Thread { if (replace) f.store.save(f.second) else f.store.clear() }.start()
+                Thread { f.authority.rawReplace(if (replace) f.second else null) }.start()
                 await { (detached.itemView as TextView).text.isEmpty() && (pooled.itemView as TextView).text.isEmpty() }
                 for (holder in listOf(detached, pooled)) {
                     assertNull(holder.itemView.contentDescription)
@@ -69,34 +75,41 @@ class FilesCustodyCopiesTest {
     @Test fun rebindingTheSameListingHolderToBProtectsItsTextAndClickFromQueuedAStorePublication() {
         Fixture().use { f ->
             val controller = f.activity()
+            var freshController: org.robolectric.android.controller.ActivityController<FilesActivity>? = null
             val release = CountDownLatch(1)
+            val originalProjection = f.store
             try {
                 val a = controller.get()
                 val list = a.findViewById<RecyclerView>(R.id.files_list)
                 await { list.adapter!!.itemCount == 1 }
                 val reused = bindRow(list)
+                val oldVm = field(a, "viewModel") as FilesViewModel
+                val count = f.reads.get()
                 val entered = CountDownLatch(1)
-                f.store.beforePublicationForTesting = { entered.countDown(); assertTrue(release.await(2, TimeUnit.SECONDS)) }
-                f.store.save(f.second)
+                originalProjection.beforePublicationForTesting = { entered.countDown(); assertTrue(release.await(2, TimeUnit.SECONDS)) }
+                val result = f.authority.rawReplace(f.second)
                 assertTrue(entered.await(2, TimeUnit.SECONDS))
-                (field(a, "viewModel") as FilesViewModel).refresh()
-                await { (list.adapter!!.itemCount == 1) && (field(a, "acceptedPageContext") as? ScopedReadContext)?.connection === f.second }
-                bindExisting(list, reused)
+                // An explicit A refresh may only release A. It cannot read B through the old task.
+                oldVm.refresh(); await { field(a, "acceptedPageContext") == null }
+                assertEquals(count, f.reads.get())
+                val successor = f.authority.captureSuccessor(result, f.second)
+                val fresh = f.activity(owner = successor).also { freshController = it }
+                val b = fresh.get()
+                val bList = b.findViewById<RecyclerView>(R.id.files_list)
+                await { bList.adapter!!.itemCount == 1 }
+                bindExisting(bList, reused)
                 val row = reused.itemView as TextView
                 assertTrue(row.text.contains("Private B"))
                 val reads = f.reads.get()
-                f.store.beforePublicationForTesting = {}
-                release.countDown()
-                val published = CountDownLatch(1)
-                f.store.beforePublicationForTesting = { published.countDown() }
-                f.store.save(f.second)
-                await { published.count == 0L }
+                originalProjection.beforePublicationForTesting = {}; release.countDown()
+                f.authority.joinFrontier()
                 assertTrue(row.text.contains("Private B"))
                 assertTrue(row.contentDescription?.toString()?.contains("Private B") == true)
                 assertEquals(reads, f.reads.get())
                 assertTrue(row.performClick())
-                await { (field(a, "currentSource") as? FilesAnswer.Source)?.text?.contains("Private B") == true }
-            } finally { release.countDown(); f.store.beforePublicationForTesting = {}; controller.pause().stop().destroy() }
+                await { (field(b, "currentSource") as? FilesAnswer.Source)?.text?.contains("Private B") == true }
+                assertNull(field(a, "acceptedPageContext"))
+            } finally { release.countDown(); originalProjection.beforePublicationForTesting = {}; freshController?.pause()?.stop()?.destroy(); controller.pause().stop().destroy() }
         }
     }
 
@@ -115,23 +128,28 @@ class FilesCustodyCopiesTest {
                 assertNotNull(field(old, "drawing"))
                 controller.pause().stop()
                 val reads = f.reads.get()
-                Thread { if (replace) f.store.save(f.second) else f.store.clear() }.start()
-                await { field(old, "drawing") == null }
+                val mutation = AtomicReference<SavedCredentialReplacementResult?>()
+                val changed = AtomicBoolean(false)
+                Thread { mutation.set(f.authority.rawReplace(if (replace) f.second else null)); changed.set(true) }.start()
+                await { changed.get() && field(old, "drawing") == null }
                 assertEquals(0, pixel(old))
                 val motion = MotionEvent.obtain(0, 0, MotionEvent.ACTION_MOVE, 4f, 4f, 0)
                 try { assertFalse(old.onTouchEvent(motion)) } finally { motion.recycle() }
                 assertNull(old.contentDescription)
                 assertEquals(reads, f.reads.get())
                 if (replace) {
-                    controller.start().resume().visible()
-                    (field(a, "viewModel") as FilesViewModel).refresh()
-                    await { (field(a, "acceptedPageContext") as? ScopedReadContext)?.connection === f.second }
-                    a.findViewById<View>(R.id.files_preview).performClick()
-                    val fresh = content.children().first { it is RetirableFilePreview }
-                    assertEquals(0xff00ff00.toInt(), pixel(fresh))
-                    val touch = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 4f, 4f, 0)
-                    try { assertTrue(fresh.onTouchEvent(touch)) } finally { touch.recycle() }
-                    assertNull(field(old, "drawing"))
+                    val owner = f.authority.captureSuccessor(requireNotNull(mutation.get()), f.second)
+                    val freshController = f.activity("private.svg", owner)
+                    try {
+                        val b = freshController.get()
+                        await { (field(b, "acceptedPageContext") as? ScopedReadContext)?.connection === f.second }
+                        b.findViewById<View>(R.id.files_preview).performClick()
+                        val fresh = b.findViewById<ViewGroup>(R.id.files_source_content).children().first { it is RetirableFilePreview }
+                        assertEquals(0xff00ff00.toInt(), pixel(fresh))
+                        val touch = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 4f, 4f, 0)
+                        try { assertTrue(fresh.onTouchEvent(touch)) } finally { touch.recycle() }
+                        assertNull(field(old, "drawing")); assertNull(field(a, "acceptedPageContext"))
+                    } finally { freshController.pause().stop().destroy() }
                 }
             } finally { controller.pause().stop().destroy() }
         }
@@ -145,10 +163,10 @@ class FilesCustodyCopiesTest {
             old.close()
             assertTrue(f.images.committedBitmapBytesForTest() > 0)
             val reads = f.imageReads.get()
-            Thread { if (replace) f.store.save(f.second) else f.store.clear() }.start()
+            Thread { f.authority.rawReplace(if (replace) f.second else null) }.start()
             await { bitmapA.isRecycled && f.images.residentBytesForTest() == 0L }
             assertEquals(reads, f.imageReads.get())
-            f.store.save(f.second)
+            f.authority.replaceAndEnter(f.second)
             val actorB = f.actor()
             val fresh = f.load(actorB)
             try {
@@ -158,7 +176,7 @@ class FilesCustodyCopiesTest {
                 assertEquals(0xff00ff00.toInt(), fresh.bitmap.getPixel(2, 2))
                 val publication = CountDownLatch(1)
                 f.store.beforePublicationForTesting = { publication.countDown() }
-                f.store.save(f.second)
+                f.authority.recommitMetadata()
                 await { publication.count == 0L }
                 assertEquals(bBytes, f.images.committedBitmapBytesForTest())
                 assertFalse(fresh.bitmap.isRecycled)
@@ -193,7 +211,7 @@ class FilesCustodyCopiesTest {
                 try {
                     controller.pause().stop()
                     val reads = f.imageReads.get()
-                    Thread { f.store.clear() }.start()
+                    Thread { f.authority.rawReplace(null) }.start()
                     await { callback.get() }
                     assertNull(field(old, "readContext"))
                     assertNull(old.contentDescription)
@@ -217,7 +235,7 @@ class FilesCustodyCopiesTest {
             val callbacks = AtomicInteger(0)
             f.images.loadFile(actorA, FilesTarget.Pane("pane"), f.imagePath, f.png(f.first).size.toLong(), 1.25, 32, 32, { callbacks.incrementAndGet() })
             await { entered.get() }
-            f.store.save(f.second)
+            f.authority.replaceAndEnter(f.second)
             val actorB = f.actor()
             val b = f.load(actorB)
             try {
@@ -236,7 +254,7 @@ class FilesCustodyCopiesTest {
             f.images.loadFile(actor, FilesTarget.Pane("pane"), f.imagePath, f.png(f.first).size.toLong(), 1.25, 32, 32, { callbacks.incrementAndGet() })
             awaitWithoutMain { f.images.pendingDeliveriesForTest() > 0 }
             assertTrue(f.images.committedBitmapBytesForTest() > 0)
-            f.store.clear()
+            f.authority.rawReplace(null)
             awaitWithoutMain { f.images.committedBitmapBytesForTest() == 0L || (field(f.images, "entries") as Map<*, *>).values.all { field(it!!, "retired") == true } }
             shadowOf(Looper.getMainLooper()).idle()
             await { f.images.pendingDeliveriesForTest() == 0 && f.images.residentBytesForTest() == 0L }
@@ -246,53 +264,42 @@ class FilesCustodyCopiesTest {
 
     @Test fun queuedAStorePublicationPreservesFreshBSvgAndRasterViewerWithoutFreshReads() {
         for (path in listOf("private.svg", "private.png")) Fixture().use { f ->
-            val controller = f.activity(path)
-            val release = CountDownLatch(1)
+            val original = f.activity(path)
+            var freshController: org.robolectric.android.controller.ActivityController<FilesActivity>? = null
             try {
-                val a = controller.get()
-                val content = a.findViewById<ViewGroup>(R.id.files_source_content)
+                val a = original.get()
+                val oldContent = a.findViewById<ViewGroup>(R.id.files_source_content)
                 await { field(a, "currentSource") != null }
                 if (path.endsWith(".svg")) a.findViewById<View>(R.id.files_preview).performClick()
-                await { content.children().any { it is RetirableFilePreview && (it !is AuthenticatedImageView || field(it, "bitmapLease") != null) } }
-                val old = content.children().first { it is RetirableFilePreview }
-                val entered = CountDownLatch(1)
-                f.store.beforePublicationForTesting = { entered.countDown(); assertTrue(release.await(2, TimeUnit.SECONDS)) }
-                f.store.clear()
-                assertTrue(entered.await(2, TimeUnit.SECONDS))
-                f.store.save(f.second)
-                (field(a, "viewModel") as FilesViewModel).refresh()
-                await { (field(a, "acceptedPageContext") as? ScopedReadContext)?.connection === f.second }
+                await { oldContent.children().any { it is RetirableFilePreview && (it !is AuthenticatedImageView || field(it, "bitmapLease") != null) } }
+                val old = oldContent.children().first { it is RetirableFilePreview }
+                val result = f.authority.managedReplace(f.second, interruptBeforeAdmission = true)
+                val owner = f.authority.captureSuccessor(result, f.second)
+                val freshActivity = f.activity(path, owner).also { freshController = it }.get()
+                val content = freshActivity.findViewById<ViewGroup>(R.id.files_source_content)
+                await { field(freshActivity, "currentSource") != null }
+                if (path.endsWith(".svg")) freshActivity.findViewById<View>(R.id.files_preview).performClick()
                 await { content.children().any { it is RetirableFilePreview && (it !is AuthenticatedImageView || field(it, "bitmapLease") != null) } }
                 val fresh = content.children().first { it is RetirableFilePreview }
                 assertNotSame(old, fresh)
                 val bLease = (fresh as? AuthenticatedImageView)?.let { field(it, "bitmapLease") as ScopedImageLease }
                 val dialog = bLease?.let { assertTrue(fresh.performClick()); org.robolectric.shadows.ShadowDialog.getLatestDialog() }
-                val fileReads = f.reads.get()
-                val imageReads = f.imageReads.get()
-                val bytes = f.images.committedBitmapBytesForTest()
-                f.store.beforePublicationForTesting = {}
-                release.countDown()
+                val fileReads = f.reads.get(); val imageReads = f.imageReads.get(); val bytes = f.images.committedBitmapBytesForTest()
+                f.authority.retryManagement(result)
                 val published = CountDownLatch(1)
                 f.store.beforePublicationForTesting = { published.countDown() }
-                f.store.save(f.second)
-                await { published.count == 0L }
-                assertEquals(fileReads, f.reads.get())
-                assertEquals(imageReads, f.imageReads.get())
+                f.authority.recommitMetadata(); await { published.count == 0L }
+                assertEquals(fileReads, f.reads.get()); assertEquals(imageReads, f.imageReads.get())
                 if (bLease == null) {
-                    assertNull(field(old, "drawing"))
-                    assertNotNull(field(fresh, "drawing"))
-                    assertEquals(0xff00ff00.toInt(), pixel(fresh))
+                    assertNull(field(old, "drawing")); assertNotNull(field(fresh, "drawing")); assertEquals(0xff00ff00.toInt(), pixel(fresh))
                     val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 2f, 2f, 0)
                     try { assertTrue(fresh.onTouchEvent(down)) } finally { down.recycle() }
                 } else {
-                    assertNull(field(old, "bitmapLease"))
-                    assertFalse(bLease.bitmap.isRecycled)
-                    assertEquals(0xff00ff00.toInt(), bLease.bitmap.getPixel(2, 2))
-                    assertTrue(dialog!!.isShowing)
-                    assertEquals(bytes, f.images.committedBitmapBytesForTest())
-                    assertNotNull(bLease.retain()?.also { it.close() })
+                    assertNull(field(old, "bitmapLease")); assertFalse(bLease.bitmap.isRecycled)
+                    assertEquals(0xff00ff00.toInt(), bLease.bitmap.getPixel(2, 2)); assertTrue(dialog!!.isShowing)
+                    assertEquals(bytes, f.images.committedBitmapBytesForTest()); assertNotNull(bLease.retain()?.also { it.close() })
                 }
-            } finally { release.countDown(); f.store.beforePublicationForTesting = {}; controller.pause().stop().destroy() }
+            } finally { freshController?.pause()?.stop()?.destroy(); original.pause().stop().destroy() }
         }
     }
 
@@ -318,7 +325,7 @@ class FilesCustodyCopiesTest {
                     Thread { try { runBlocking { f.repository.config() } } finally { finished.set(true) } }.start()
                     assertTrue(entered.await(2, TimeUnit.SECONDS))
                     assertFalse(f.repository.isCurrent(actor))
-                    assertFalse(f.repository.isActorRetired(actor))
+                    assertFalse(f.repositoryFor(actor).isActorRetired(actor))
                     assertNotNull(field(svg, "drawing"))
                     assertEquals(0xffff0000.toInt(), pixel(svg))
                     assertFalse(raster.bitmap.isRecycled)
@@ -346,17 +353,11 @@ class FilesCustodyCopiesTest {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         val first = Connection(CollieOrigin("https://files.copies.fixture/"), "A", "fixture-a")
         val second = Connection(first.origin, "B", "fixture-b")
-        private val preferences = app.getSharedPreferences("files-copies-${System.nanoTime()}", Context.MODE_PRIVATE)
-        private val cipher = object : SecretCipher {
-            override fun encrypt(plaintext: ByteArray) = CipherEnvelope(byteArrayOf(9), plaintext.map { (it.toInt() xor 0x5a).toByte() }.toByteArray())
-            override fun decrypt(envelope: CipherEnvelope) = envelope.ciphertext.map { (it.toInt() xor 0x5a).toByte() }.toByteArray()
-        }
-        val store = EncryptedConnectionStore(app, cipher, Json, app.container.originValidator, preferences)
         val reads = AtomicInteger(0)
         val imageReads = AtomicInteger(0)
         val imagePath = RelativeFilePath.parse("private.png")!!
         var imageAnswer: suspend (Connection) -> ApiResult<FilesImageBlob> = { raster(it) }
-        private val api = object : CollieApi by app.container.api {
+        private val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun files(connection: Connection, target: FilesTarget, scope: Scope, path: RelativeFilePath?, dir: RelativeFilePath?, ignored: Boolean): ApiResult<FilesAnswer> {
                 reads.incrementAndGet()
                 val name = path?.value
@@ -370,17 +371,19 @@ class FilesCustodyCopiesTest {
             override suspend fun fileImage(connection: Connection, target: FilesTarget, scope: Scope, path: RelativeFilePath): ApiResult<FilesImageBlob> { imageReads.incrementAndGet(); return imageAnswer(connection) }
             override suspend fun config(connection: Connection, scope: Scope): ApiResult<BridgeConfigResponse> = ApiResult.Failure(ApiFailure.Protocol("temporary fixture failure"))
         }
-        val repository = CollieRepository(api, store, app.container.originValidator)
-        val images = ScopedImageLoader(repository)
-        private val oldRepository = app.container.repository
-        private val oldImages = app.container.imageLoader
-        init {
-            store.save(first)
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository)
-            app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }.set(app.container, images)
-        }
+        val authority = SavedFilesAuthorityFixture(app, first, api)
+        val repository get() = authority.repository
+        val images get() = authority.images
+        val store get() = authority.store
+        fun repositoryFor(actor: ScopedReadContext) = authority.repositoryFor(actor)
         fun actor(): ScopedReadContext { repository.selectSubject(Scope(), "pane"); return repository.readContext(Scope(), "pane")!! }
-        fun activity(path: String? = null) = Robolectric.buildActivity(FilesActivity::class.java, FilesActivity.intent(app, FilesTarget.Pane("pane"), Scope(), path = path)).create().start().resume().visible()
+        fun activity(path: String? = null, owner: SavedFixtureOwner = authority.owner): org.robolectric.android.controller.ActivityController<FilesActivity> {
+            val intent = owner.envelope(NavigationTarget(NavigationTargetKind.FILES, Scope(), subjectId = "pane"))
+                .putOn(FilesActivity.intent(app, FilesTarget.Pane("pane"), Scope(), path = path))
+            val controller = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
+            authority.captureActivity(controller.get(), owner)
+            return controller
+        }
         fun png(owner: Connection): ByteArray {
             val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
             bitmap.eraseColor(if (owner === first) 0xffff0000.toInt() else 0xff00ff00.toInt())
@@ -394,15 +397,11 @@ class FilesCustodyCopiesTest {
             return (result.get() as ScopedImageResult.Ready).lease
         }
         fun assertNoOwnerLocks(vm: FilesViewModel) {
-            for ((owner, name) in listOf(store to "persistenceLock", repository to "readAdmissionLock", images to "lock", vm to "custodyLock"))
+            authority.assertPublicationLocksReleased()
+            for ((owner, name) in listOf(store to "stateLock", repository to "readAdmissionLock", images to "lock", vm to "custodyLock"))
                 assertFalse(Thread.holdsLock(field(owner, name)))
         }
-        override fun close() {
-            store.beforePublicationForTesting = {}; images.close()
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, oldRepository)
-            app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }.set(app.container, oldImages)
-            preferences.edit().clear().commit()
-        }
+        override fun close() = authority.close()
     }
     companion object {
         private fun field(owner: Any, name: String): Any? = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)

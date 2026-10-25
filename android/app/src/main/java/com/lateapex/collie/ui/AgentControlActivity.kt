@@ -26,6 +26,10 @@ import com.lateapex.collie.domain.PaneAddress
 import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.NAMED_AGENT_KINDS
 import com.lateapex.collie.network.NamedAgentAction
+import com.lateapex.collie.data.SavedServerCustodyRoute
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.launch
 
 class AgentControlActivity : AgentAutomationActivity() {
@@ -36,27 +40,45 @@ class AgentControlActivity : AgentAutomationActivity() {
 /** Programmatic native forms; private text never receives saved hierarchy or link authority. */
 abstract class AgentAutomationActivity : AppCompatActivity() {
     protected abstract val waitsOnly: Boolean
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
     private lateinit var address: PaneAddress
     private lateinit var content: LinearLayout
     private lateinit var model: AgentAutomationViewModel
     private var copiedActor: ScopedReadContext? = null
     private var registration: AutoCloseable? = null
     private var dialog: AlertDialog? = null
+    private var presentationGeneration = 0L
     private var restored: SavedAgentWait? = null
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState); window.prepareEdgeToEdgeContent()
-        val pane = intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)?.takeIf { it.matches(Regex("[A-Za-z0-9_.:-]{1,128}")) } ?: run { finish(); return }
-        address = PaneAddress(Scope(intent.getStringExtra(PaneActivity.EXTRA_HOST), intent.getStringExtra(PaneActivity.EXTRA_SESSION)), pane)
+        super.onCreate(savedInstanceState)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        val acceptedKinds = if (waitsOnly) setOf(NavigationTargetKind.AGENT, NavigationTargetKind.WAIT) else setOf(NavigationTargetKind.AGENT)
+        if (addressed != null && addressed.kind !in acceptedKinds) { destination.showUnavailable(this); return }
+        val pane = (if (addressed != null) addressed.subjectId else intent.getStringExtra(PaneActivity.EXTRA_PANE_ID))
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9_.:-]{1,128}")) } ?: run { destination.showUnavailable(this); return }
+        val scope = addressed?.scope ?: Scope(intent.getStringExtra(PaneActivity.EXTRA_HOST), intent.getStringExtra(PaneActivity.EXTRA_SESSION))
+        address = PaneAddress(scope, pane)
+        val initialActor = repository.readContext(scope, pane)
+        if (initialActor == null || !repository.isCurrent(initialActor)) { destination.showUnavailable(this); return }
+        window.prepareEdgeToEdgeContent()
         restored = savedInstanceState?.let { state ->
             val id = state.getString("agent.wait.id") ?: return@let null; val owner = state.getString("agent.wait.owner") ?: return@let null
             val incarnation = state.getString("agent.wait.incarnation") ?: return@let null; val witness = state.getString("agent.wait.witness") ?: return@let null
-            if (!id.matches(Regex("[A-Za-z0-9_-]{1,128}")) || !owner.matches(Regex("[a-f0-9]{64}")) || !witness.matches(Regex("[a-f0-9]{64}")) || incarnation.length !in 1..128) null else SavedAgentWait(id, owner, incarnation, witness)
+            if (!id.matches(Regex("[A-Za-z0-9_-]{1,128}")) || !owner.matches(Regex("[a-f0-9]{64}")) || !witness.matches(Regex("[a-f0-9]{64}")) || incarnation.length !in 1..128) null else {
+                val route = if (state.containsKey("agent.wait.route")) {
+                    runCatching { Json.decodeFromString<SavedServerCustodyRoute>(state.getString("agent.wait.route") ?: error("Missing route")) }.getOrNull()
+                        ?: return@let null
+                } else null
+                SavedAgentWait(id, owner, incarnation, witness, route)
+            }
         }
-        model = ViewModelProvider(this, AgentAutomationViewModel.Factory(application, address)).get(AgentAutomationViewModel::class.java)
+        model = ViewModelProvider(this, AgentAutomationViewModel.Factory(application, address, repository, initialActor)).get(AgentAutomationViewModel::class.java)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(20), dp(20), dp(20)); isSaveFromParentEnabled = false }
         val scroller = ScrollView(this).apply { addView(content); isSaveEnabled = false }
         setContentView(scroller); window.applySafeContentInsets(scroller)
-        registration = (application as CollieApplication).container.repository.onReadContextRetired { event ->
+        registration = repository.onReadContextRetired { event ->
             if (event.reason == com.lateapex.collie.data.AuthorityInvalidation.ACCESS_FROZEN && !event.retiresReadActor) return@onReadContextRetired
             withRetirementOnMain(event, { copiedActor }) { clearCopies(); render(model.state.value) }
         }
@@ -66,14 +88,27 @@ abstract class AgentAutomationActivity : AppCompatActivity() {
     override fun onStop() { if (::model.isInitialized) model.stopped(); withMainCustodyAck { clearCopies() }; super.onStop() }
     override fun onDestroy() { registration?.close(); registration = null; dialog?.dismiss(); dialog = null; super.onDestroy() }
     override fun onSaveInstanceState(outState: Bundle) {
-        if (::model.isInitialized) model.savedWait()?.let { saved -> outState.putString("agent.wait.id", saved.id); outState.putString("agent.wait.owner", saved.owner); outState.putString("agent.wait.incarnation", saved.incarnation); outState.putString("agent.wait.witness", saved.witness) }
+        if (::model.isInitialized) model.savedWait()?.let { saved -> outState.putString("agent.wait.id", saved.id); outState.putString("agent.wait.owner", saved.owner); outState.putString("agent.wait.incarnation", saved.incarnation); outState.putString("agent.wait.witness", saved.witness); saved.savedServerRoute?.let { outState.putString("agent.wait.route", Json.encodeToString(it)) } }
         super.onSaveInstanceState(outState)
     }
-    private fun clearCopies() { dialog?.dismiss(); dialog = null; if (::content.isInitialized) content.removeAllViews(); copiedActor = null }
+    private fun clearCopies() {
+        presentationGeneration++
+        dialog?.let { copy ->
+            copy.window?.decorView?.let(::wipePluginViews)
+            copy.setTitle(""); copy.setMessage(null); copy.setView(null)
+            for (which in listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL))
+                copy.setButton(which, "", null as android.content.DialogInterface.OnClickListener?)
+            copy.setOnShowListener(null); copy.setOnCancelListener(null); copy.setOnDismissListener(null); copy.setOnKeyListener(null)
+            copy.dismiss()
+        }
+        dialog = null
+        if (::content.isInitialized) wipePluginViews(content)
+        copiedActor = null
+    }
     private fun render(state: AgentAutomationUiState) {
         if (!model.current(state)) return
         clearCopies(); copiedActor = model.originalActor(state)
-        text(getString(if (waitsOnly) R.string.agent_waits_title else R.string.agent_control_title), 22f, bold = true)
+        text(destination.ownerDisplayName?.let { "${getString(if (waitsOnly) R.string.agent_waits_title else R.string.agent_control_title)} · $it" } ?: getString(if (waitsOnly) R.string.agent_waits_title else R.string.agent_control_title), 22f, bold = true)
         text(getString(R.string.agent_control_scope, address.scope.host ?: getString(R.string.agent_control_this_host), address.scope.session ?: getString(R.string.agent_control_default_session), address.paneId))
         text(notice(state.notice)).accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         (state.problemCode ?: state.wait?.code)?.takeIf { it.matches(Regex("agent\\.[a-z_]{1,64}")) }?.let { text(getString(R.string.agent_control_problem_code, it)) }
@@ -94,14 +129,21 @@ abstract class AgentAutomationActivity : AppCompatActivity() {
                     button(R.string.agent_control_reconcile, R.id.agent_control_reconcile, !state.busy) { model.reconcile(state) }
                     button(R.string.agent_control_abandon, R.id.agent_control_abandon, !state.busy) {
                         if (!model.current(state)) return@button
-                        dialog = AlertDialog.Builder(this).setTitle(R.string.agent_control_abandon).setMessage(R.string.agent_control_abandon_warning)
-                            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.agent_control_abandon) { _, _ -> if (model.current(state)) model.abandon(state) }.create().also { it.show() }
+                        val warning = getString(R.string.agent_control_abandon_warning)
+                        val exactOwner = destination.ownerDisplayName
+                        val generation = presentationGeneration
+                        dialog = AlertDialog.Builder(this).setTitle(R.string.agent_control_abandon).setMessage(exactOwner?.let { "$warning\n\nServer: $it" } ?: warning)
+                            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.agent_control_abandon) { _, _ ->
+                                if (generation == presentationGeneration && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && model.current(state)) model.abandon(state)
+                            }.create().also { it.show() }
                     }
                 } else if (!state.busy && state.writable) {
                     if (control.info.agent == null) renderStart(state) else renderAgent(state)
                 }
                 button(R.string.agent_control_clear_history, R.id.agent_control_clear_history, !state.busy && state.pending == null) { model.clearHistory(state) }
-                button(R.string.agent_waits_title, R.id.agent_control_open_waits, !state.busy) { if (model.current(state)) startActivity(WaitsActivity.intent(this, address)) }
+                button(R.string.agent_waits_title, R.id.agent_control_open_waits, !state.busy) {
+                    if (model.current(state)) startActivity(destination.putOn(WaitsActivity.intent(this, address), NavigationTarget(NavigationTargetKind.WAIT, address.scope, subjectId = address.paneId)))
+                }
             }
         }
         if (waitsOnly) renderWaits(state, model, content, address)

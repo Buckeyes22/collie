@@ -15,8 +15,9 @@ class ProxySignInCoordinator(private val store: ProxyIdentityStore, private val 
     private val credentialClient: OkHttpClient = OkHttpClient.Builder().retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
         .callTimeout(12, java.util.concurrent.TimeUnit.SECONDS).build(), private val now: () -> Long = System::currentTimeMillis,
     private val actorCurrent: (ScopedReadContext) -> Boolean = { actor ->
-        val live = context(); live != null && current() === actor.connection && live.key == actor.key && live.navigationGeneration == actor.navigationGeneration
+        val live = context(); live != null && current() === actor.connection && live.key == actor.key && live.navigationGeneration == actor.navigationGeneration && live.laneId === actor.laneId
     }) {
+    private val ownerStore = OwnerIndexedProxyIdentityStore(store)
     val bindingLifecycle = ProxyBindingLifecycle(store)
     @androidx.annotation.VisibleForTesting internal var beforePublicationForTesting: () -> Unit = {}
     private class IssuerCustody(val actor: ScopedReadContext) { val retired = java.util.concurrent.atomic.AtomicBoolean() }
@@ -30,12 +31,25 @@ class ProxySignInCoordinator(private val store: ProxyIdentityStore, private val 
     fun retire(event: AuthorityRetirement, removeRecord: Boolean = false) {
         // Persistence closes publication first. Cancellation runs outside every store/custody lock.
         try {
-            if (store.retireOwned(event, removeRecord) && removeRecord) {
-                bindingLifecycle.pending().forEach(bindingLifecycle::publish)
+            if (store.retireLegacy(event, removeRecord) && removeRecord) {
+                bindingLifecycle.pendingLegacy().forEach(bindingLifecycle::publish)
             }
         } finally {
             credentialOwners.entries.filter { event.affects(it.value.actor) }.forEach { (call, owner) ->
                 owner.retired.set(true)
+                call.cancel()
+            }
+        }
+    }
+    /** Retirement route for runtimes that captured the original saved owner at transition time. */
+    internal fun retire(event: AuthorityRetirement, owner: LaneOwner, removeRecord: Boolean = false) {
+        try {
+            if (ownerStore.retire(event, owner, removeRecord) && removeRecord) {
+                bindingLifecycle.pending(owner).forEach(bindingLifecycle::publish)
+            }
+        } finally {
+            credentialOwners.entries.filter { event.affects(it.value.actor) }.forEach { (call, ownerCustody) ->
+                ownerCustody.retired.set(true)
                 call.cancel()
             }
         }
@@ -46,9 +60,10 @@ class ProxySignInCoordinator(private val store: ProxyIdentityStore, private val 
     private val processIdentity = UUID.randomUUID().toString()
     fun deviceKeyThumbprint(actor: ScopedReadContext): String { require(isCurrent(actor)); return key.thumbprint }
     fun configured(): Boolean = store.hasCustody()
+    internal fun configured(actor: ScopedReadContext): Boolean = ownerStore.hasCustody(actor)
     fun importProfile(raw: String, actor: ScopedReadContext) {
         require(isCurrent(actor))
-        val (lease, prior) = store.captureOwned(actor)
+        val (lease, prior) = ownerStore.capture(actor)
         val profile = ProxyProfile.parse(raw)
         require(current() === actor.connection && isCurrent(actor))
         require(actor.connection.origin.headerValue + "/" == profile.gatewayOrigin)
@@ -56,27 +71,27 @@ class ProxySignInCoordinator(private val store: ProxyIdentityStore, private val 
         val witness = prior?.let { it.binding ?: legacyWitness(it) }
         val imported = ProxyRecord(origin = actor.connection.origin.value, connectionIdentity = actor.key.pairedDeviceIdentity,
             profile = raw, binding = witness.takeIf { sameOwner }, custody = actor.custodyVersion)
-        val retired = witness?.takeUnless { sameOwner }?.let { ProxyBindingRetirement(it.bindingId, it.revision) }
+        val retired = witness?.takeUnless { sameOwner }?.let { ProxyBindingRetirement.forActor(it.bindingId, it.revision, actor) }
         require(isCurrent(actor)); beforePublicationForTesting()
         // The original empty/owned revision, never the replacement record, authorizes publication.
         // Import is a deliberate replacement of the exact captured record, including an older
         // unstamped envelope. It grants no token authority; old enrolled binding retires durably.
         require(isCurrent(actor))
-        check(store.commit(lease, imported, retired)) { "Identity actor retired" }
+        check(ownerStore.commit(lease, imported, retired)) { "Identity actor retired" }
         retired?.let(bindingLifecycle::publish)
     }
     fun begin(actor: ScopedReadContext, admitted: () -> Boolean = { true }): String {
         require(isCurrent(actor))
-        val (lease, captured) = store.captureOwned(actor)
+        val (lease, captured) = ownerStore.capture(actor)
         val r = captured?.takeIf { it.origin == actor.key.origin && it.connectionIdentity == actor.key.pairedDeviceIdentity } ?: error("Configure the operator profile first")
         require(admitted() && isCurrent(actor) && actor.key.pairedDeviceIdentity == r.connectionIdentity)
         val profile = ProxyProfile.parse(r.profile)
-        validateDiscovery(profile, actor) { admitted() && isCurrent(actor) && store.current(lease) }
+        validateDiscovery(profile, actor) { admitted() && isCurrent(actor) && ownerStore.current(lease) }
         require(admitted() && current() === actor.connection && isCurrent(actor))
         fun random() = ProxyJose.encode(ByteArray(32).also { SecureRandom().nextBytes(it) })
         val t = ProxyTransaction(random(), random(), random(), now() + 5 * 60_000, r.connectionIdentity, actor.key.connectionGeneration, processIdentity, actor.custodyVersion)
         beforePublicationForTesting()
-        check(admitted() && isCurrent(actor) && store.commit(lease, r.copyCustody(transaction = t)))
+        check(admitted() && isCurrent(actor) && ownerStore.commit(lease, r.copyCustody(transaction = t)))
         return profile.authorizationEndpoint.toHttpUrl().newBuilder().addQueryParameter("response_type", "code")
             .addQueryParameter("client_id", profile.clientId).addQueryParameter("redirect_uri", ProxyProfile.REDIRECT)
             .addQueryParameter("scope", profile.authorizationScope).addQueryParameter("audience", profile.audience)
@@ -94,35 +109,35 @@ class ProxySignInCoordinator(private val store: ProxyIdentityStore, private val 
         }
         val actor = originalActor ?: return false
         if (!admitted() || !isCurrent(actor)) return false
-        val (record, transaction) = store.consume(query["state"] ?: return false, actor.key.pairedDeviceIdentity, actor.key.connectionGeneration, processIdentity, now(), actor.custodyVersion) ?: return false
-        val (lease, consumed) = store.captureOwned(actor); if (consumed?.revision != record.revision) return false
+        val (record, transaction) = ownerStore.consume(query["state"] ?: return false, actor.key.pairedDeviceIdentity, actor.key.connectionGeneration, processIdentity, now(), actor.custodyVersion, actor) ?: return false
+        val (lease, consumed) = ownerStore.capture(actor); if (consumed?.revision != record.revision) return false
         val profile = ProxyProfile.parse(record.profile); require(query["iss"] == profile.issuer)
         if (query.containsKey("error")) { require(!query.containsKey("code")); return false }
         val code = query["code"] ?: return false
         val form = FormBody.Builder().add("grant_type", "authorization_code").add("client_id", profile.clientId).add("code", code).add("redirect_uri", ProxyProfile.REDIRECT).add("code_verifier", transaction.verifier).build()
-        if (!admitted() || !isCurrent(actor) || !store.current(lease)) return false
-        val tokens = exchange(profile, form, transaction.nonce, null, actor) { admitted() && isCurrent(actor) && store.current(lease) }
+        if (!admitted() || !isCurrent(actor) || !ownerStore.current(lease)) return false
+        val tokens = exchange(profile, form, transaction.nonce, null, actor) { admitted() && isCurrent(actor) && ownerStore.current(lease) }
         if (!admitted() || !isCurrent(actor)) return false
         beforePublicationForTesting()
-        return admitted() && isCurrent(actor) && store.commit(lease, record.copyCustody(tokens = tokens, transaction = null, binding = record.binding ?: legacyWitness(record)))
+        return admitted() && isCurrent(actor) && ownerStore.commit(lease, record.copyCustody(tokens = tokens, transaction = null, binding = record.binding ?: legacyWitness(record)))
     }
     fun credentials(connection: Connection, actor: ScopedReadContext? = context()): Pair<ProxyProfile, ProxyTokens>? {
         if (actor == null || actor.connection !== connection || !isCurrent(actor)) error("Identity actor retired")
         require(isCurrent(actor))
-        val (lease, captured) = store.captureOwned(actor)
+        val (lease, captured) = ownerStore.capture(actor)
         val record = captured?.takeIf { it.origin == actor.key.origin && it.connectionIdentity == actor.key.pairedDeviceIdentity } ?: return null
         val profile = ProxyProfile.parse(record.profile); val prior = record.tokens ?: error("Native identity sign-in required")
         if (prior.expiresAt > now() + 30_000) return profile to prior
         val refresh = prior.refreshToken ?: error("Native identity sign-in required")
         val form = FormBody.Builder().add("grant_type", "refresh_token").add("client_id", profile.clientId).add("refresh_token", refresh).build()
-        val next = exchange(profile, form, prior.nonce, prior.subject, actor) { isCurrent(actor) && store.current(lease) }.let { if (it.refreshToken == null) ProxyTokens(it.accessToken, refresh, it.subject, it.expiresAt, it.thumbprint, it.nonce) else it }
-        if (!isCurrent(actor) || !store.current(lease)) error("Identity actor retired")
+        val next = exchange(profile, form, prior.nonce, prior.subject, actor) { isCurrent(actor) && ownerStore.current(lease) }.let { if (it.refreshToken == null) ProxyTokens(it.accessToken, refresh, it.subject, it.expiresAt, it.thumbprint, it.nonce) else it }
+        if (!isCurrent(actor) || !ownerStore.current(lease)) error("Identity actor retired")
         beforePublicationForTesting()
-        check(isCurrent(actor) && store.commit(lease, record.copyCustody(tokens = next, binding = record.binding ?: legacyWitness(record)))); return profile to next
+        check(isCurrent(actor) && ownerStore.commit(lease, record.copyCustody(tokens = next, binding = record.binding ?: legacyWitness(record)))); return profile to next
     }
     fun credentialsCurrent(actor: ScopedReadContext, profile: ProxyProfile, accessToken: String): Boolean {
         if (!isCurrent(actor)) return false
-        val record = store.record() ?: return false
+        val record = ownerStore.record(actor) ?: return false
         return record.origin == actor.key.origin && record.connectionIdentity == actor.key.pairedDeviceIdentity &&
             ProxyProfile.parse(record.profile).identity == profile.identity && record.tokens?.accessToken == accessToken
     }
@@ -130,38 +145,38 @@ class ProxySignInCoordinator(private val store: ProxyIdentityStore, private val 
     fun acceptBinding(connection: Connection, accessToken: String, id: String, revision: Long, originalActor: ScopedReadContext? = context()) {
         val actor = originalActor ?: return
         if (actor.connection !== connection || !isCurrent(actor) || !id.matches(Regex("[A-Za-z0-9_-]{16,64}")) || revision < 1) return
-        val (lease, record) = store.captureOwned(actor); record ?: return
+        val (lease, record) = ownerStore.capture(actor); record ?: return
         val token = record.tokens ?: return
         if (record.origin != actor.key.origin || record.connectionIdentity != actor.key.pairedDeviceIdentity || token.accessToken != accessToken) return
         val witness = ProxyBindingWitness(ProxyProfile.parse(record.profile).issuer, token.subject, token.thumbprint, id, revision)
         val old = record.binding ?: legacyWitness(record)
-        val retired = old?.takeIf { it != witness }?.let { ProxyBindingRetirement(it.bindingId, it.revision) }
+        val retired = old?.takeIf { it != witness }?.let { ProxyBindingRetirement.forActor(it.bindingId, it.revision, actor) }
         if (!isCurrent(actor)) return
         beforePublicationForTesting()
-        if (!isCurrent(actor) || !store.commit(lease, record.copyCustody(binding = witness), retired)) return
+        if (!isCurrent(actor) || !ownerStore.commit(lease, record.copyCustody(binding = witness), retired)) return
         retired?.let(bindingLifecycle::publish)
     }
     fun bindingRetired(connection: Connection, accessToken: String, id: String, revision: Long, originalActor: ScopedReadContext? = context()) {
         val actor = originalActor ?: return
         if (actor.connection !== connection || !isCurrent(actor)) return
-        val (lease, record) = store.captureOwned(actor); record ?: return
+        val (lease, record) = ownerStore.capture(actor); record ?: return
         val token = record.tokens ?: return; val witness = record.binding ?: legacyWitness(record) ?: return
         if (record.origin != actor.key.origin || record.connectionIdentity != actor.key.pairedDeviceIdentity || token.accessToken != accessToken ||
             witness.issuer != ProxyProfile.parse(record.profile).issuer || witness.subject != token.subject || witness.thumbprint != token.thumbprint || witness.bindingId != id || witness.revision != revision) return
-        val event = ProxyBindingRetirement(id, revision)
+        val event = ProxyBindingRetirement.forActor(id, revision, actor)
         if (!isCurrent(actor)) return
         beforePublicationForTesting()
-        if (isCurrent(actor) && store.commit(lease, record.copyCustody(tokens = null, transaction = null, binding = null), event)) bindingLifecycle.publish(event)
+        if (isCurrent(actor) && ownerStore.commit(lease, record.copyCustody(tokens = null, transaction = null, binding = null), event)) bindingLifecycle.publish(event)
     }
     fun identityFailed(connection: Connection, accessToken: String, originalActor: ScopedReadContext? = context()) {
         val actor = originalActor ?: return
         if (actor.connection !== connection || !isCurrent(actor)) return
-        val (lease, record) = store.captureOwned(actor); record ?: return
+        val (lease, record) = ownerStore.capture(actor); record ?: return
         if (record.origin != actor.key.origin || record.connectionIdentity != actor.key.pairedDeviceIdentity || record.tokens?.accessToken != accessToken) return
         val witness = record.binding ?: legacyWitness(record)
         if (!isCurrent(actor)) return
         beforePublicationForTesting()
-        if (isCurrent(actor)) store.commit(lease, record.copyCustody(tokens = null, transaction = null, binding = witness))
+        if (isCurrent(actor)) ownerStore.commit(lease, record.copyCustody(tokens = null, transaction = null, binding = witness))
     }
     private fun legacyWitness(record: ProxyRecord): ProxyBindingWitness? {
         val token = record.tokens ?: return null

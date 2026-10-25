@@ -73,6 +73,7 @@ internal object NewLaunchModel {
 /** One scoped native New workflow; launch inputs stay declarative and folder strings come from the host. */
 class NewActivity : AppCompatActivity() {
     private lateinit var repository: CollieRepository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
     private var scope: Scope = Scope()
     private lateinit var root: LinearLayout
     private lateinit var status: TextView
@@ -105,12 +106,17 @@ class NewActivity : AppCompatActivity() {
     private var inventory: SnapshotResponse? = null
     private var scopedSnapshotReady = false
     private var uiOperation = 0L
+    private var presentationEpoch = 0L
+    private var presentationActive = false
+    private var hasStopped = false
+    private var scopePickerLease: WorktreeUiLease? = null
     private class WorktreeFormOwner(val context: ScopedReadContext, val operation: Long)
     private var worktreeFormOwner: WorktreeFormOwner? = null
     // Editable inputs outlive a modal review; one Activity subscription owns this separate copy.
     private var editableFormContext: ScopedReadContext? = null
     private var editableFormScope: Scope? = null
     private data class SavedEditableForm(val ownerHash: String, val incarnation: String,
+        val serverId: String?, val scope: Scope,
         val cwd: String, val branch: String, val base: String, val parent: String,
         val folderOverride: Boolean, val worktreeSelected: Boolean)
     private var pendingEditableForm: SavedEditableForm? = null
@@ -125,26 +131,50 @@ class NewActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.prepareEdgeToEdgeContent()
-        if (!::repository.isInitialized) repository = (application as CollieApplication).container.repository
-        scope = Scope(
-            host = (if (savedInstanceState?.containsKey(STATE_SCOPE_HOST) == true) savedInstanceState.getString(STATE_SCOPE_HOST) else intent.getStringExtra(EXTRA_HOST))?.takeIf(String::isNotBlank),
-            session = (if (savedInstanceState?.containsKey(STATE_SCOPE_SESSION) == true) savedInstanceState.getString(STATE_SCOPE_SESSION) else intent.getStringExtra(EXTRA_SESSION))?.takeIf(String::isNotBlank),
+        // This instance owns the restored copy even when destination admission refuses before
+        // editable views exist. Never leave private strings in a retained framework Bundle.
+        savedFormCopy = savedInstanceState
+        val addressed = destination.target
+        val explicitOwner = intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION)
+        val destinationAvailable = destination.available
+        if ((!destinationAvailable && (explicitOwner || !destination.hasLane)) || (explicitOwner &&
+                addressed?.kind != NavigationTargetKind.NEW_LAUNCH)) {
+            clearSavedFormCopy()
+            destination.showUnavailable(this)
+            return
+        }
+        if (!destinationAvailable) clearSavedFormCopy()
+        repository = destination.repository
+        val addressedScope = addressed?.scope ?: Scope(
+            intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank),
+            intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank),
         )
+        scope = if (savedInstanceState?.containsKey(STATE_SCOPE_HOST) == true || savedInstanceState?.containsKey(STATE_SCOPE_SESSION) == true) {
+            Scope(
+                host = savedInstanceState?.getString(STATE_SCOPE_HOST)?.takeIf(String::isNotBlank),
+                session = savedInstanceState?.getString(STATE_SCOPE_SESSION)?.takeIf(String::isNotBlank),
+            )
+        } else addressedScope
         requiresTargetChoice = savedInstanceState?.getBoolean(STATE_REQUIRES_TARGET_CHOICE) == true
         selectedKey = savedInstanceState?.getString(STATE_SELECTED_KEY).takeUnless { requiresTargetChoice }
         // Saved private strings are inert until their original durable owner matches an admitted
         // current connection. A bearer-bearing Connection never enters saved state.
         val savedOwner = savedInstanceState?.getString(STATE_FORM_OWNER)
         val savedIncarnation = savedInstanceState?.getString(STATE_FORM_INCARNATION)
+        val savedServerId = savedInstanceState?.getString(STATE_FORM_SERVER)
+        val formScope = savedInstanceState?.getBundle(STATE_FORM_SCOPE)?.let { saved ->
+            runCatching { Scope(saved.getString("host"), saved.getString("session"), saved.getBoolean("viewAll")) }.getOrNull()
+        }
         if (savedInstanceState != null && savedOwner?.matches(Regex("[0-9a-f]{64}")) == true &&
-            savedIncarnation?.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) == true) {
-            pendingEditableForm = SavedEditableForm(savedOwner, savedIncarnation,
+            savedIncarnation?.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) == true &&
+            savedServerId == destination.serverId?.value && formScope != null && formScope == scope) {
+            pendingEditableForm = SavedEditableForm(savedOwner, savedIncarnation, savedServerId, formScope,
                 savedInstanceState.getString(STATE_CWD).orEmpty().take(MAX_SAVED_CWD_CHARS),
                 savedInstanceState.getString(STATE_WORKTREE_BRANCH).orEmpty().take(MAX_SAVED_BRANCH_CHARS),
                 savedInstanceState.getString(STATE_WORKTREE_BASE).orEmpty().take(MAX_SAVED_BRANCH_CHARS),
                 savedInstanceState.getString(STATE_WORKTREE_PARENT).orEmpty().take(MAX_SAVED_CWD_CHARS),
                 savedInstanceState.getBoolean(STATE_FOLDER_SELECTED), savedInstanceState.getBoolean(STATE_WORKTREE_SELECTED))
-        }
+        } else clearSavedFormCopy()
         buildContent("")
         window.applySafeContentInsets(root)
         observeRepositoryAuthority()
@@ -169,7 +199,7 @@ class NewActivity : AppCompatActivity() {
                     scopedSnapshotReady = false
                     progress.isVisible = false
                     launchButton.isEnabled = false
-                    folderPicker.render(folders, cwd.text.toString().ifBlank { null }, allowStar = false)
+                    renderFolders(folders, cwd.text.toString().ifBlank { null }, allowStar = false)
                     status.setText(R.string.new_authority_unavailable)
                 }
             }
@@ -191,7 +221,7 @@ class NewActivity : AppCompatActivity() {
                 launchButton.isEnabled = false
                 if (current == null) {
                     status.setText(R.string.new_unavailable)
-                    folderPicker.render(folders, cwd.text.toString().ifBlank { null }, allowStar = false)
+                    renderFolders(folders, cwd.text.toString().ifBlank { null }, allowStar = false)
                 } else {
                     loadInventory()
                 }
@@ -199,7 +229,24 @@ class NewActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        presentationActive = true
+        super.onStart()
+        if (!::repository.isInitialized || !::launchButton.isInitialized) return
+        bindFormCallbacks()
+        if (hasStopped) { hasStopped = false; loadInventory() }
+    }
+
     override fun onStop() {
+        presentationActive = false
+        presentationEpoch++
+        uiOperation++
+        hasStopped = true
+        running = false
+        scopedSnapshotReady = false
+        scopePickerLease?.close(); scopePickerLease = null
+        if (::choicesView.isInitialized) wipePluginViews(choicesView)
+        if (::folderPicker.isInitialized) renderFolders(null, null, false)
         closeNamedAgentPanePicker()
         super.onStop()
     }
@@ -213,13 +260,13 @@ class NewActivity : AppCompatActivity() {
         // Android owns a permitted saved rotation copy after destruction; its witness still
         // prevents any replacement incarnation from restoring those strings.
         savedFormCopy = null
-        clearEditableForm()
+        if (::cwd.isInitialized) clearEditableForm()
         super.onDestroy()
     }
 
     private fun clearSavedFormCopy() {
         savedFormCopy?.let { copy ->
-            listOf(STATE_FORM_OWNER, STATE_FORM_INCARNATION, STATE_CWD, STATE_WORKTREE_BRANCH,
+            listOf(STATE_FORM_OWNER, STATE_FORM_INCARNATION, STATE_FORM_SERVER, STATE_FORM_SCOPE, STATE_CWD, STATE_WORKTREE_BRANCH,
                 STATE_WORKTREE_BASE, STATE_WORKTREE_PARENT).forEach { copy.remove(it) }
             copy.putBoolean(STATE_FOLDER_SELECTED, false); copy.putBoolean(STATE_WORKTREE_SELECTED, false)
         }
@@ -232,7 +279,7 @@ class NewActivity : AppCompatActivity() {
         folderOverrideSelected = false
         setFolderText("")
         worktreeBranch.setText(""); worktreeBaseRef.setText(""); worktreeParent.setText("")
-        recoverySlot.removeAllViews()
+        wipePluginViews(recoverySlot)
     }
 
     /** Called on Main before publishing a newly admitted actor or its catalog defaults. */
@@ -245,18 +292,21 @@ class NewActivity : AppCompatActivity() {
         pendingEditableForm?.let { saved ->
             pendingEditableForm = null
             val owner = com.lateapex.collie.data.ScopedCustodyOwner(captured.key.origin, captured.key.origin, captured.key.pairedDeviceIdentity)
-            if (captured.committedStore && captured.connectionIncarnation == saved.incarnation && owner.storageIdentity == saved.ownerHash) {
+            if (captured.committedStore && captured.connectionIncarnation == saved.incarnation && owner.storageIdentity == saved.ownerHash &&
+                captured.committedServerId?.value == saved.serverId && captured.requestScope == saved.scope && scope == saved.scope) {
                 folderOverrideSelected = saved.folderOverride
                 setFolderText(saved.cwd)
                 worktreeBranch.setText(saved.branch); worktreeBaseRef.setText(saved.base); worktreeParent.setText(saved.parent)
                 worktreeToggle.isChecked = saved.worktreeSelected
             } else {
+                clearSavedFormCopy()
                 selectedKey = null; requiresTargetChoice = true
             }
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        if (!::cwd.isInitialized) { super.onSaveInstanceState(outState); return }
         outState.putString(STATE_SCOPE_HOST, scope.host)
         outState.putString(STATE_SCOPE_SESSION, scope.session)
         outState.putBoolean(STATE_REQUIRES_TARGET_CHOICE, requiresTargetChoice)
@@ -269,6 +319,12 @@ class NewActivity : AppCompatActivity() {
             val owner = com.lateapex.collie.data.ScopedCustodyOwner(copied.key.origin, copied.key.origin, copied.key.pairedDeviceIdentity)
             outState.putString(STATE_FORM_OWNER, owner.storageIdentity)
             outState.putString(STATE_FORM_INCARNATION, copied.connectionIncarnation)
+            outState.putString(STATE_FORM_SERVER, copied.committedServerId?.value)
+            outState.putBundle(STATE_FORM_SCOPE, Bundle().apply {
+                putString("host", copied.requestScope.host)
+                putString("session", copied.requestScope.session)
+                putBoolean("viewAll", copied.requestScope.viewAll)
+            })
             savedFormCopy = outState
         }
         outState.putString(STATE_CWD, if (maySave) cwd.text.toString().take(MAX_SAVED_CWD_CHARS) else "")
@@ -294,7 +350,7 @@ class NewActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(this@NewActivity, R.color.collie_foreground))
         })
         scopeCaption = TextView(this).apply {
-            text = getString(R.string.new_machine_scope, scope.host ?: getString(R.string.new_this_machine), scope.session ?: getString(R.string.new_default_session))
+            text = destinationLabel()
             textSize = 13f
             setTextIsSelectable(true)
             setTextColor(ContextCompat.getColor(this@NewActivity, R.color.collie_muted))
@@ -382,24 +438,20 @@ class NewActivity : AppCompatActivity() {
         worktreeOptions.addView(worktreeParent, rowParams(4))
         root.addView(worktreeOptions, rowParams(2))
         pickerSlot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        folderPicker = FolderPickerView(this, onSelect = { selected ->
-            folderOverrideSelected = true
-            setFolderText(selected.orEmpty())
-            cwd.setSelection(cwd.text.length)
-        }, onStar = ::toggleStar)
+        folderPicker = FolderPickerView(this, onSelect = {}, onStar = { _, _ -> })
         pickerSlot.addView(folderPicker, rowParams())
         root.addView(pickerSlot, rowParams(4))
         runButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             text = getString(R.string.new_run_one_off)
             isAllCaps = false
             minHeight = dp(48)
-            setOnClickListener { startActivity(LaunchRecipeActivity.intent(this@NewActivity, scope, LaunchRecipeActivity.MODE_RUN)) }
+            setOnClickListener { startActivity(destination.putOn(LaunchRecipeActivity.intent(this@NewActivity, scope, LaunchRecipeActivity.MODE_RUN), NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope))) }
         }
         recipesButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             text = getString(R.string.new_manage_recipes)
             isAllCaps = false
             minHeight = dp(48)
-            setOnClickListener { startActivity(LaunchRecipeActivity.intent(this@NewActivity, scope, LaunchRecipeActivity.MODE_RECIPES)) }
+            setOnClickListener { startActivity(destination.putOn(LaunchRecipeActivity.intent(this@NewActivity, scope, LaunchRecipeActivity.MODE_RECIPES), NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope))) }
         }
         root.addView(runButton, rowParams(6))
         root.addView(recipesButton, rowParams(4))
@@ -438,6 +490,7 @@ class NewActivity : AppCompatActivity() {
         }
         adoptEditableForm(captured)
         contextKey = captured
+        bindFormCallbacks()
         lifecycleScope.launch {
             val scopedSnapshot = repository.snapshot(scope, captured)
             if (!repository.isCurrent(captured) || operation != uiOperation) {
@@ -454,7 +507,7 @@ class NewActivity : AppCompatActivity() {
                 }
                 catalog = emptyList()
                 renderChoices()
-                folderPicker.render(null, cwd.text.toString().ifBlank { null }, allowStar = false)
+                renderFolders(null, cwd.text.toString().ifBlank { null }, allowStar = false)
                 showUnresolvedIntent()
                 return@launch
             }
@@ -479,7 +532,7 @@ class NewActivity : AppCompatActivity() {
                 is ApiResult.Failure -> status.append("\n${getString(R.string.folder_list_unavailable)}")
                 is ApiResult.NotModified -> status.append("\n${getString(R.string.folder_list_unavailable)}")
             }
-            folderPicker.render(folders, cwd.text.toString().ifBlank { null }, repository.writesAllowed(scope))
+            renderFolders(folders, cwd.text.toString().ifBlank { null }, repository.writesAllowed(scope))
             worktreeToggle.isEnabled = isLeadLocalTarget()
             worktreeToggle.contentDescription = getString(if (isLeadLocalTarget()) R.string.new_worktree_toggle else R.string.new_worktree_local_only)
             launchButton.isEnabled = canStartSelected()
@@ -502,8 +555,10 @@ class NewActivity : AppCompatActivity() {
         if (contextKey != null && (contextKey?.connection !== inventoryContext.connection || contextKey?.connectionIncarnation != inventoryContext.connectionIncarnation)) {
             catalog = emptyList(); inventory = null; folders = null; selectedKey = null; requiresTargetChoice = true; renderChoices()
         }
-        adoptEditableForm(inventoryContext)
+        // Inventory spans all machines; it cannot restore a form owned by one exact scope.
+        // loadCatalog adopts the original form only after capturing that scope's actor.
         contextKey = inventoryContext
+        bindFormCallbacks()
         progress.isVisible = true
         lifecycleScope.launch {
             val result = repository.snapshot(Scope(viewAll = true), inventoryContext)
@@ -521,42 +576,108 @@ class NewActivity : AppCompatActivity() {
     private fun closeNamedAgentPanePicker() = withMainCustodyAck {
         namedAgentPaneDialog?.dismiss(); namedAgentPaneDialog = null; namedAgentPaneActor = null
     }
+
+    private fun formCallbackCurrent(epoch: Long, captured: ScopedReadContext, originalScope: Scope): Boolean =
+        presentationActive && presentationEpoch == epoch && contextKey === captured && scope == originalScope &&
+            lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) && repository.isCurrent(captured)
+
+    /** Rebinding replaces callbacks, not the separately witnessed editable form. A queued old
+     * listener keeps its opening epoch/actor and cannot borrow this new presentation. */
+    private fun bindFormCallbacks() {
+        if (!::launchButton.isInitialized) return
+        val captured = contextKey ?: return
+        val epoch = presentationEpoch
+        val originalScope = scope
+        machineButton.setOnClickListener { if (formCallbackCurrent(epoch, captured, originalScope)) chooseMachine() }
+        sessionButton.setOnClickListener { if (formCallbackCurrent(epoch, captured, originalScope)) chooseSession() }
+        launchButton.setOnClickListener { if (formCallbackCurrent(epoch, captured, originalScope)) startSelected() }
+        runButton.setOnClickListener {
+            if (formCallbackCurrent(epoch, captured, originalScope)) startActivity(destination.putOn(
+                LaunchRecipeActivity.intent(this, originalScope, LaunchRecipeActivity.MODE_RUN),
+                NavigationTarget(NavigationTargetKind.NEW_LAUNCH, originalScope)))
+        }
+        recipesButton.setOnClickListener {
+            if (formCallbackCurrent(epoch, captured, originalScope)) startActivity(destination.putOn(
+                LaunchRecipeActivity.intent(this, originalScope, LaunchRecipeActivity.MODE_RECIPES),
+                NavigationTarget(NavigationTargetKind.NEW_LAUNCH, originalScope)))
+        }
+        findViewById<View>(R.id.agent_new_existing_pane)?.setOnClickListener {
+            if (formCallbackCurrent(epoch, captured, originalScope)) chooseNamedAgentPane()
+        }
+    }
+
+    private fun renderFolders(response: FoldersResponse?, selectedFolder: String?, allowStar: Boolean = true) {
+        if (!::folderPicker.isInitialized) return
+        // Old picker rows and the picker object's private model must both be retired. Every
+        // new callback owns the render's actor/epoch, rather than sampling a later contextKey.
+        wipePluginViews(folderPicker)
+        folderPicker.render(null, null, false)
+        pickerSlot.removeAllViews()
+        val captured = contextKey
+        val epoch = presentationEpoch
+        val originalScope = scope
+        folderPicker = FolderPickerView(this, onSelect = { selected ->
+            if (captured != null && formCallbackCurrent(epoch, captured, originalScope)) {
+                folderOverrideSelected = true
+                setFolderText(selected.orEmpty())
+                cwd.setSelection(cwd.text.length)
+            }
+        }, onStar = { folder, starred ->
+            if (captured != null && formCallbackCurrent(epoch, captured, originalScope)) toggleStar(folder, starred)
+        })
+        pickerSlot.addView(folderPicker, rowParams())
+        folderPicker.render(response, selectedFolder, allowStar)
+    }
+
     private fun chooseNamedAgentPane() {
         val captured = contextKey ?: return
+        val epoch = presentationEpoch
         if (!repository.isCurrent(captured) || scopeSelectionInProgress || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
         val originalScope = Scope(scope.host, scope.session)
         namedAgentPaneRetirement?.close()
         namedAgentPaneRetirement = repository.onReadContextRetired { event -> withRetirementOnMain(event, { namedAgentPaneActor }) { closeNamedAgentPanePicker() } }
         lifecycleScope.launch {
             val config = repository.config(originalScope, captured)
-            if (!repository.isCurrent(captured) || contextKey !== captured || scope != originalScope || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@launch
+            if (!formCallbackCurrent(epoch, captured, originalScope) || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@launch
             if (config !is ApiResult.Success || config.value.mux?.supportsNew("agentAutomation") != true) { status.setText(R.string.agent_control_unavailable); return@launch }
             val snapshot = repository.snapshot(originalScope, captured)
-            if (snapshot !is ApiResult.Success || !repository.isCurrent(captured) || contextKey !== captured || scope != originalScope || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@launch
+            if (snapshot !is ApiResult.Success || !formCallbackCurrent(epoch, captured, originalScope) || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@launch
             val panes = snapshot.value.shellPanes.take(200)
             if (panes.isEmpty()) { status.setText(R.string.agent_control_no_shell_panes); return@launch }
             closeNamedAgentPanePicker()
+            val lease = WorktreeUiLease(this@NewActivity, repository, captured)
             val originalDialog = AlertDialog.Builder(this@NewActivity).setTitle(R.string.agent_control_existing_pane)
                 .setItems(panes.map { it.paneId }.toTypedArray()) { _, selected ->
-                    if (repository.isCurrent(captured) && contextKey === captured && scope == originalScope && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-                        startActivity(AgentControlActivity.intent(this@NewActivity, com.lateapex.collie.domain.PaneAddress(originalScope, panes[selected].paneId)))
+                    if (lease.current() && formCallbackCurrent(epoch, captured, originalScope) && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                        val paneId = panes[selected].paneId
+                        startActivity(destination.putOn(
+                            AgentControlActivity.intent(this@NewActivity, com.lateapex.collie.domain.PaneAddress(originalScope, paneId)),
+                            NavigationTarget(NavigationTargetKind.AGENT, originalScope, subjectId = paneId),
+                        ))
                     }
                 }.setNegativeButton(android.R.string.cancel, null).create()
             namedAgentPaneActor = captured; namedAgentPaneDialog = originalDialog
-            originalDialog.setOnDismissListener { if (namedAgentPaneDialog === originalDialog) { namedAgentPaneDialog = null; namedAgentPaneActor = null } }
-            if (repository.isCurrent(captured)) originalDialog.show() else closeNamedAgentPanePicker()
+            if (lease.bind(originalDialog, dismissed = { if (namedAgentPaneDialog === originalDialog) { namedAgentPaneDialog = null; namedAgentPaneActor = null } })) originalDialog.show()
+            else closeNamedAgentPanePicker()
         }
     }
 
     private fun chooseMachine() {
+        val captured = contextKey ?: return
+        val epoch = presentationEpoch
+        val originalScope = scope
+        if (!formCallbackCurrent(epoch, captured, originalScope)) return
         val snapshot = inventory ?: return
         val options = snapshot.servers.orEmpty().map { server ->
             (if (server.isLead) null else server.id) to (server.name.ifBlank { server.id })
         }.ifEmpty { listOf(scope.host to (scope.host ?: getString(R.string.new_this_machine))) }
         val labels = options.map { (_, label) -> label }.toTypedArray()
-        AlertDialog.Builder(this).setTitle(R.string.new_machine_select_title).setItems(labels) { _, which ->
+        val lease = WorktreeUiLease(this, repository, captured).also { scopePickerLease = it }
+        val dialog = AlertDialog.Builder(this).setTitle(R.string.new_machine_select_title).setItems(labels) { _, which ->
+            if (!lease.current() || !formCallbackCurrent(epoch, captured, originalScope)) return@setItems
             val selectedHost = options[which].first
-            if (selectedHost != scope.host) {
+            if (selectedHost != originalScope.host) {
+                presentationEpoch++
                 selectedKey = null
                 requiresTargetChoice = true
                 scope = Scope(host = selectedHost)
@@ -574,29 +695,37 @@ class NewActivity : AppCompatActivity() {
                 scopedSnapshotReady = false
                 launchButton.isEnabled = false
                 status.setText(R.string.new_loading)
-                recoverySlot.removeAllViews()
-                folderPicker.render(null, null, repository.writesAllowed(scope))
+                wipePluginViews(recoverySlot)
+                renderFolders(null, null, repository.writesAllowed(scope))
                 renderChoices()
                 loadCatalog()
             }
-        }.setNegativeButton(android.R.string.cancel, null).show()
+        }.setNegativeButton(android.R.string.cancel, null).create()
+        if (lease.bind(dialog)) dialog.show()
     }
 
     private fun chooseSession() {
+        val captured = contextKey ?: return
+        val epoch = presentationEpoch
+        val originalScope = scope
+        if (!formCallbackCurrent(epoch, captured, originalScope)) return
         val snapshot = inventory ?: return
         val leadId = snapshot.servers?.firstOrNull { it.isLead }?.id
         val sessions = snapshot.sessions.filter { session ->
-            if (scope.host == null) session.host == null || session.host == leadId
-            else session.host == scope.host
+            if (originalScope.host == null) session.host == null || session.host == leadId
+            else session.host == originalScope.host
         }
         val options = listOf<String?>(null) + sessions.map { it.name }
         val labels = (listOf(getString(R.string.new_all_sessions)) + sessions.map { it.name }).toTypedArray()
-        AlertDialog.Builder(this).setTitle(R.string.new_session_select_title).setItems(labels) { _, which ->
+        val lease = WorktreeUiLease(this, repository, captured).also { scopePickerLease = it }
+        val dialog = AlertDialog.Builder(this).setTitle(R.string.new_session_select_title).setItems(labels) { _, which ->
+            if (!lease.current() || !formCallbackCurrent(epoch, captured, originalScope)) return@setItems
             val selectedSession = options[which]
-            if (selectedSession != scope.session) {
+            if (selectedSession != originalScope.session) {
+                presentationEpoch++
                 selectedKey = null
                 requiresTargetChoice = true
-                scope = Scope(host = scope.host, session = selectedSession)
+                scope = Scope(host = originalScope.host, session = selectedSession)
                 scopeSelectionInProgress = true
                 repository.selectSubject(scope, null)
                 scopeSelectionInProgress = false
@@ -610,16 +739,20 @@ class NewActivity : AppCompatActivity() {
                 scopedSnapshotReady = false
                 launchButton.isEnabled = false
                 status.setText(R.string.new_loading)
-                recoverySlot.removeAllViews()
-                folderPicker.render(null, null, repository.writesAllowed(scope))
+                wipePluginViews(recoverySlot)
+                renderFolders(null, null, repository.writesAllowed(scope))
                 renderChoices()
                 loadCatalog()
             }
-        }.setNegativeButton(android.R.string.cancel, null).show()
+        }.setNegativeButton(android.R.string.cancel, null).create()
+        if (lease.bind(dialog)) dialog.show()
     }
 
     private fun renderChoices() {
-        choicesView.removeAllViews()
+        wipePluginViews(choicesView)
+        val captured = contextKey
+        val epoch = presentationEpoch
+        val originalScope = scope
         catalog.forEach { option ->
             val radio = RadioButton(this).apply {
                 id = View.generateViewId()
@@ -629,6 +762,7 @@ class NewActivity : AppCompatActivity() {
                 if (isChecked) selectedKey = option.key
                 contentDescription = getString(R.string.new_choice_accessibility, option.label)
                 setOnClickListener {
+                    if (captured == null || !formCallbackCurrent(epoch, captured, originalScope)) return@setOnClickListener
                     selectedKey = option.key
                     requiresTargetChoice = false
                     applySelectedFolderPolicy(option)
@@ -668,7 +802,7 @@ class NewActivity : AppCompatActivity() {
         } else {
             if (!folderOverrideSelected) setFolderText(option.cwd.orEmpty())
             folderPickerSlotVisible(true)
-            folderPicker.render(folders, cwd.text.toString().ifBlank { null }, writesAvailable())
+            renderFolders(folders, cwd.text.toString().ifBlank { null }, writesAvailable())
         }
     }
 
@@ -677,23 +811,31 @@ class NewActivity : AppCompatActivity() {
     }
 
     private fun updateScopeCaption() {
-        scopeCaption.text = getString(
+        scopeCaption.text = destinationLabel()
+    }
+
+    private fun destinationLabel(): String = listOfNotNull(
+        destination.ownerDisplayName,
+        getString(
             R.string.new_machine_scope,
             scope.host ?: getString(R.string.new_this_machine),
             scope.session ?: getString(R.string.new_default_session),
-        )
-    }
+        ),
+    ).joinToString(" · ")
 
     private fun toggleStar(folder: String, starred: Boolean) {
         val captured = contextKey ?: return
-        if (!repository.isCurrent(captured) || !writesAvailable() || running) return
+        val epoch = presentationEpoch
+        val originalScope = scope
+        if (!formCallbackCurrent(epoch, captured, originalScope) || !writesAvailable() || running) return
         lifecycleScope.launch {
-            val result = repository.starFolder(scope, folder, starred, captured)
-            if (!repository.isCurrent(captured)) return@launch
+            if (!formCallbackCurrent(epoch, captured, originalScope)) return@launch
+            val result = repository.starFolder(originalScope, folder, starred, captured)
+            if (!formCallbackCurrent(epoch, captured, originalScope)) return@launch
             when (result) {
                 is ApiResult.Success -> {
                     folders = result.value
-                    folderPicker.render(folders, cwd.text.toString().ifBlank { null }, writesAvailable())
+                    renderFolders(folders, cwd.text.toString().ifBlank { null }, writesAvailable())
                 }
                 is ApiResult.Failure -> status.text = getString(R.string.folder_star_failed, MainViewModel.describe(resources, result.error))
                 is ApiResult.NotModified -> status.setText(R.string.folder_star_failed_unknown)
@@ -703,6 +845,9 @@ class NewActivity : AppCompatActivity() {
 
     private fun startSelected() {
         val captured = contextKey ?: return
+        val epoch = presentationEpoch
+        val originalScope = scope
+        if (!formCallbackCurrent(epoch, captured, originalScope)) return
         val selected = catalog.firstOrNull { it.key == selectedKey && it.available } ?: run {
             status.setText(R.string.new_choose_target_error)
             return
@@ -723,6 +868,7 @@ class NewActivity : AppCompatActivity() {
         progress.isVisible = true
         lifecycleScope.launch {
             try {
+                if (!formCallbackCurrent(epoch, captured, originalScope) || operation != uiOperation) return@launch
                 if (worktreeToggle.isChecked) {
                     startWorktreeForSelected(selected, captured, operation)
                     return@launch
@@ -737,17 +883,19 @@ class NewActivity : AppCompatActivity() {
                     noPrompts = selected.noPrompts,
                     target = selected.target,
                 )
-                if (!confirmLauncher(this@NewActivity, launcher, scope.host ?: captured.connection.origin.value)) return@launch
-                if (!repository.isCurrent(captured) || !writesAvailable()) return@launch
+                val confirmationLease = WorktreeUiLease(this@NewActivity, repository, captured)
+                try {
+                if (!confirmLauncher(this@NewActivity, launcher, destinationLabel(), confirmationLease)) return@launch
+                if (!confirmationLease.current() || !formCallbackCurrent(epoch, captured, originalScope) || !writesAvailable()) return@launch
                 val result = if (!selected.ownerIntentSupported) {
                     val command = selected.command ?: return@launch
                     val requestId = UUID.randomUUID().toString()
-                    repository.startLegacyLaunchInitial(scope, command, requestId, path, selected.noPrompts, captured)
+                    repository.startLegacyLaunchInitial(originalScope, command, requestId, path, selected.noPrompts, captured)
                 } else {
                     val requestId = UUID.randomUUID().toString()
-                    repository.startLaunchIntent(scope, selected.target, requestId, path, selected.noPrompts, captured)
+                    repository.startLaunchIntent(originalScope, selected.target, requestId, path, selected.noPrompts, captured)
                 }
-                if (!repository.isCurrent(captured)) {
+                if (!formCallbackCurrent(epoch, captured, originalScope)) {
                     settleStaleOperation(operation)
                     return@launch
                 }
@@ -763,6 +911,7 @@ class NewActivity : AppCompatActivity() {
                     }
                     is ApiResult.NotModified -> status.setText(R.string.new_start_failed)
                 }
+                } finally { confirmationLease.finish() }
             } finally {
                 if (operation == uiOperation) {
                     running = false
@@ -781,7 +930,7 @@ class NewActivity : AppCompatActivity() {
             // already belong to a later deliberate operation or replacement credential.
             if (worktreeFormOwner !== formOwner || contextKey !== formOwner.context) return@WorktreeUiLease
             clearEditableForm()
-            status.text = ""; recoverySlot.removeAllViews(); running = false; progress.isVisible = false
+            status.text = ""; wipePluginViews(recoverySlot); running = false; progress.isVisible = false
             launchButton.isEnabled = false
         }
         try {
@@ -809,7 +958,7 @@ class NewActivity : AppCompatActivity() {
             label = selected.label, cwd = repo, harness = selected.target.harness,
             noPrompts = selected.noPrompts, target = selected.target,
         )
-        if (!confirmLauncher(this, launcher, scope.host ?: captured.connection.origin.value, lease)) return
+        if (!confirmLauncher(this, launcher, destinationLabel(), lease)) return
         if (!lease.current() || operation != uiOperation || !writesAvailable()) return
         val planned = repository.planWorktree(scope, repo, branch, parent, captured)
         if (!lease.current() || operation != uiOperation) {
@@ -858,7 +1007,7 @@ class NewActivity : AppCompatActivity() {
         presentation: WorktreePlanPresentation.Result.Ready,
         lease: WorktreeUiLease,
     ) {
-        val detail = getString(R.string.new_worktree_plan_confirmation, selected.label, repo, branch, presentation.baseLabel, presentation.targetPath)
+        val detail = "${destinationLabel()}\n\n" + getString(R.string.new_worktree_plan_confirmation, selected.label, repo, branch, presentation.baseLabel, presentation.targetPath)
         if (!lease.current() || operation != uiOperation) return
         val requestId = UUID.randomUUID().toString()
         val once = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -907,7 +1056,7 @@ class NewActivity : AppCompatActivity() {
     }
 
     private fun showUnresolvedIntent() {
-        recoverySlot.removeAllViews()
+        wipePluginViews(recoverySlot)
         val unresolved = ownedUnresolvedIntents().firstOrNull { it.intent.operation in setOf("launch", "worktree.createAt", "worktree.create") } ?: return
         status.setText(R.string.new_outcome_unknown)
         launchButton.isEnabled = false
@@ -915,7 +1064,7 @@ class NewActivity : AppCompatActivity() {
     }
 
     private fun showRecoveryActions(requestId: String, receiptMode: LaunchIntentReceiptMode = LaunchIntentReceiptMode.ownerBound, operationKind: String = "launch") {
-        recoverySlot.removeAllViews()
+        wipePluginViews(recoverySlot)
         val recoveryContext = contextKey ?: return
         val recoveryScope = scope
         var retry: View? = null
@@ -1005,7 +1154,7 @@ class NewActivity : AppCompatActivity() {
     }
 
     private fun openCreatedPane(pane: com.lateapex.collie.network.CreatedPane) {
-        startActivity(Intent(this, PaneActivity::class.java).apply {
+        val paneIntent = Intent(this, PaneActivity::class.java).apply {
             putExtra(PaneActivity.EXTRA_PANE_ID, pane.paneId)
             putExtra(PaneActivity.EXTRA_HOST, scope.host)
             putExtra(PaneActivity.EXTRA_SESSION, scope.session)
@@ -1016,7 +1165,8 @@ class NewActivity : AppCompatActivity() {
             putExtra(PaneActivity.EXTRA_TAB_LABEL, pane.tabId)
             putExtra(PaneActivity.EXTRA_STATUS, "unknown")
             putExtra(PaneActivity.EXTRA_FRESH_PANE, true)
-        })
+        }
+        startActivity(destination.putOn(paneIntent, NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = pane.paneId)))
         finish()
     }
 
@@ -1034,7 +1184,7 @@ class NewActivity : AppCompatActivity() {
         scopedSnapshotReady = false
         progress.isVisible = false
         launchButton.isEnabled = false
-        folderPicker.render(folders, cwd.text.toString().ifBlank { null }, allowStar = false)
+        renderFolders(folders, cwd.text.toString().ifBlank { null }, allowStar = false)
         status.setText(R.string.new_authority_unavailable)
     }
 
@@ -1053,6 +1203,8 @@ class NewActivity : AppCompatActivity() {
         private const val STATE_SELECTED_KEY = "new.selectedKey"
         private const val STATE_FORM_OWNER = "new.formOwner"
         private const val STATE_FORM_INCARNATION = "new.formIncarnation"
+        private const val STATE_FORM_SERVER = "new.formServerId"
+        private const val STATE_FORM_SCOPE = "new.formScope"
         private const val STATE_CWD = "new.cwd"
         private const val STATE_FOLDER_SELECTED = "new.folderSelected"
         private const val STATE_WORKTREE_SELECTED = "new.worktreeSelected"

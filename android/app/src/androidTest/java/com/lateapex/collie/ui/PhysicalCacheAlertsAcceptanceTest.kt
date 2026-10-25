@@ -3,6 +3,7 @@ package com.lateapex.collie.ui
 import android.app.Activity
 import android.app.UiAutomation
 import android.content.Context
+import android.content.Intent
 import android.os.SystemClock
 import android.graphics.Rect
 import android.text.format.DateFormat
@@ -49,6 +50,8 @@ import org.junit.runner.RunWith
 /** Real paired native controls only. Parent prepares real telemetry and owns event timing. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalCacheAlertsAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val args get() = InstrumentationRegistry.getArguments()
     private data class Live(val app: CollieApplication, val paired: Connection)
@@ -59,13 +62,13 @@ class PhysicalCacheAlertsAcceptanceTest {
         assertFalse("Explicit liveOrigin must not be blank", origin.isNullOrBlank())
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Only the isolated completion package is permitted", app.packageName.endsWith(".completiontest"))
-        val paired = app.container.connectionStore.connection.value
+        val paired = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("Explicit liveOrigin requires an existing pairing", paired?.isPaired == true)
         assertEquals("Exact configured HTTPS origin and mount must match", OriginValidator().requireValid(requireNotNull(origin)), paired?.origin)
         assertTrue("Actual stock acceptance requires trusted HTTPS", paired?.origin?.value?.startsWith("https://") == true)
         val live = Live(app, requireNotNull(paired))
         try { test(live) }
-        finally { assertTrue("Physical controls must preserve the existing pairing", app.container.connectionStore.connection.value === paired) }
+        finally { assertTrue("Physical controls must preserve the existing pairing", PhysicalFixturePaths.connectionStore(app).connection.value === paired) }
     }
 
     private fun required(name: String): String = requireNotNull(args.getString(name)?.takeIf(String::isNotBlank)) {
@@ -76,7 +79,7 @@ class PhysicalCacheAlertsAcceptanceTest {
         val pane = required("livePaneId")
         assertTrue("Pane identifier must be bounded", pane.matches(Regex("[A-Za-z0-9:._-]{1,128}")))
         val address = PaneAddress(Scope(args.getString("liveHost")?.takeIf(String::isNotBlank), args.getString("liveSession")?.takeIf(String::isNotBlank)), pane)
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.repository(live.app)
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         try {
@@ -94,8 +97,9 @@ class PhysicalCacheAlertsAcceptanceTest {
         assertFalse("Global cache alerts must be off to prove a per-pane watch", before.global)
         assertTrue("Requested native toggle must change the real watch state", before.on != requested)
         if (requested) assertTrue("A real eligible cache reading must already exist", before.watchable)
-        ActivityScenario.launch<CacheWatchActivity>(CacheWatchActivity.intent(live.app, address)).use { scenario ->
+        ActivityScenario.launch<CacheWatchActivity>(cacheIntent(live, address)).use { scenario ->
             await(scenario, "native watch admission") { switch(it)?.let { button -> button.isEnabled && button.isChecked == before.on } == true }
+            scenario.onActivity { assertDestination(live, it, NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)) }
             current(live, actor)
             onView(withText(live.app.getString(R.string.cache_watch_label))).perform(scrollTo(), click())
             await(scenario, "native watch acknowledgement") { switch(it)?.let { button -> button.isEnabled && button.isChecked == requested } == true }
@@ -106,7 +110,7 @@ class PhysicalCacheAlertsAcceptanceTest {
     /** Requires an actual warm/expiring cache reading, source catalog and model on the live pane. */
     @Test fun liveCacheContextShowsRealSourceModelAndDecreasingCountdown() = withLive { live -> withPane(live) { address, actor ->
         current(live, actor)
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.repository(live.app)
         val result = runBlocking { repository.paneSnapshot(address.scope, actor) }
         current(live, actor)
         assertTrue("Actual pane snapshot must be readable", result is ApiResult.Success)
@@ -123,12 +127,13 @@ class PhysicalCacheAlertsAcceptanceTest {
         assertTrue("Actual lead catalog must be readable", catalog is ApiResult.Success)
         val rule = (catalog as ApiResult.Success).value.rules.singleOrNull { it.id == cache.ruleId }
         assertNotNull("Real pane rule must be present in the source catalog", rule)
-        ActivityScenario.launch<CacheWatchActivity>(CacheWatchActivity.intent(live.app, address)).use { scenario ->
+        ActivityScenario.launch<CacheWatchActivity>(cacheIntent(live, address)).use { scenario ->
             await(scenario, "actual source and model context") { activity ->
                 val texts = texts(activity)
                 texts.any { it == activity.getString(R.string.cache_model_value, pane.model) } &&
                     texts.any { rule!!.label in it && (if (cache.overridden == true) rule.overridden?.sourceUrl ?: "__missing_override__" else rule.sourceUrl) in it } && countdown(activity) != null
             }
+            scenario.onActivity { assertDestination(live, it, NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)) }
             var first = 0L
             scenario.onActivity { first = requireNotNull(countdown(it)) }
             assertTrue("Visible countdown must be bounded by the real TTL", first in 1..(requireNotNull(timing.ttlSeconds) + 300))
@@ -149,17 +154,23 @@ class PhysicalCacheAlertsAcceptanceTest {
         assertEquals("Only a disposable acceptance machine may be edited", "true", required("liveMachineDisposable"))
         val machineId = required("liveMachineId")
         val action = required("machineRuleAction")
-        val repository = live.app.container.repository
-        ActivityScenario.launch(MainActivity::class.java).use { dashboard ->
+        val repository = PhysicalFixturePaths.repository(live.app)
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent(live)).use { dashboard ->
             await(dashboard, "actual live global dashboard write admission") { activity ->
-                val state = ViewModelProvider(activity)[MainViewModel::class.java].state.value
-                val source = repository.readSource.value as? ReadSourceState.Live
+                val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
+                val destination = PhysicalFixturePaths.existingActivityDestination(activity)
+                val actor = state.originalReadContext
+                val source = destination.repository.readSource.value as? ReadSourceState.Live
                 state.snapshot != null && state.savedCopy == null && state.writeAuthorized &&
-                    repository.selectedScope.value == Scope() && source?.key?.host == null &&
+                    actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
+                    actor.committedServerId == PhysicalFixturePaths.lane(live.app).owner.serverId &&
+                    actor.connectionIncarnation == PhysicalFixturePaths.lane(live.app).owner.credentialIncarnation &&
+                    destination.repository.selectedScope.value == Scope() && source?.key?.host == null &&
                     source?.key?.session == null && source?.key?.subjectIdentity == null &&
-                    source != null && repository.writesAllowed(Scope(), null) &&
+                    source != null && destination.repository.writesAllowed(Scope(), null) &&
                     activity.findViewById<View>(R.id.dashboard_machines_button).let { it.isShown && it.isEnabled }
             }
+            dashboard.onActivity { assertDestination(live, it, NavigationTarget(NavigationTargetKind.SERVER_HOME)) }
             val actor = requireNotNull(repository.machineReadContext())
             val before = machine(live, actor, machineId)
             assertNotNull("Official server must expose rule revision and incarnation", before.rulesRevision)
@@ -179,7 +190,8 @@ class PhysicalCacheAlertsAcceptanceTest {
                 machinesActivity = awaitMachines("actual dashboard Machines navigation") { true }
                 current(live, actor)
                 assertTrue("Normal navigation must preserve the dashboard's live global write admission",
-                    repository.readSource.value is ReadSourceState.Live && repository.writesAllowed(Scope(), null))
+                    PhysicalFixturePaths.existingActivityDestination(requireNotNull(machinesActivity)).repository.readSource.value is ReadSourceState.Live &&
+                        PhysicalFixturePaths.existingActivityDestination(requireNotNull(machinesActivity)).repository.writesAllowed(Scope(), null))
                 val editDescription = live.app.getString(R.string.machines_edit_alert_rules_accessibility, before.name)
                 awaitMachines("actual machine census") { activity -> activity === machinesActivity && descendants(activity.window.decorView).filterIsInstance<TextView>().any { it.isShown && it.text.startsWith(before.name + "\n") } }
                 onView(withText(startsWith(before.name + "\n"))).perform(scrollTo(), click())
@@ -224,18 +236,26 @@ class PhysicalCacheAlertsAcceptanceTest {
                 args.getString("liveHost").isNullOrBlank() && args.getString("liveSession").isNullOrBlank())
             val expectedRevision = required("liveMachineRulesRevision")
             val expectedIncarnation = required("liveMachineIncarnation")
-            val repository = live.app.container.repository
-            val store = live.app.container.connectionStore
+            val repository = PhysicalFixturePaths.repository(live.app)
+            val store = PhysicalFixturePaths.connectionStore(live.app)
             val committed = requireNotNull(store.captureCommitted())
             assertTrue("A committed original pairing incarnation is required",
                 committed.connection === live.paired && committed.incarnationId != null)
-            val pushStore = com.lateapex.collie.notifications.NativePushStore(live.app)
-            val enrollment = requireNotNull(pushStore.read()) { "The exact Crew profile must already be enrolled" }
             val credentialHash = java.security.MessageDigest.getInstance("SHA-256")
                 .digest((live.paired.origin.value + "\u0000" + live.paired.token.orEmpty()).encodeToByteArray())
                 .joinToString("") { "%02x".format(it) }
+            val fixtureOwner = PhysicalFixturePaths.lane(live.app).owner
+            val ownedEnrollment = live.app.container.nativePushRegistry.enrollments().filter { (pushOwner, state) ->
+                pushOwner.serverId == fixtureOwner.serverId &&
+                    pushOwner.credentialIncarnation == committed.incarnationId &&
+                    pushOwner.origin == live.paired.origin.value && pushOwner.credentialHash == credentialHash && !state.retired
+            }.singleOrNull() ?: throw AssertionError("The exact saved Crew profile must already have one active owner-bound enrollment")
+            val pushStore = com.lateapex.collie.notifications.OwnerBoundNativePushStore(live.app.container.nativePushRegistry, ownedEnrollment.first)
+            val enrollment = requireNotNull(pushStore.readInstance(ownedEnrollment.second.instance)) {
+                "The exact Crew profile owner-bound enrollment must remain readable"
+            }
             fun enrolled() {
-                val now = pushStore.read()
+                val now = pushStore.readInstance(enrollment.instance)
                 assertTrue("The original Crew enrollment must stay active under its exact current credential incarnation",
                     now != null && !now.retired && now.instance == enrollment.instance &&
                         now.registrationId != null && now.registrationId == enrollment.registrationId &&
@@ -249,18 +269,24 @@ class PhysicalCacheAlertsAcceptanceTest {
             val priorScope = repository.selectedScope.value
             val priorSubject = repository.readContext()?.key?.subjectIdentity
             try {
-                ActivityScenario.launch(MainActivity::class.java).use { dashboard ->
+                ActivityScenario.launch<DashboardActivity>(dashboardIntent(live)).use { dashboard ->
                     await(dashboard, "actual Crew dashboard global live write admission") { activity ->
                         assertTrue("Dashboard cannot adopt another pair", store.connection.value === live.paired)
                         assertEquals("Dashboard cannot adopt another committed incarnation", committed, store.captureCommitted())
-                        val state = ViewModelProvider(activity)[MainViewModel::class.java].state.value
-                        val source = repository.readSource.value as? ReadSourceState.Live
+                        val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
+                        val destination = PhysicalFixturePaths.existingActivityDestination(activity)
+                        val actor = state.originalReadContext
+                        val source = destination.repository.readSource.value as? ReadSourceState.Live
                         state.snapshot != null && state.savedCopy == null && state.writeAuthorized &&
-                            repository.selectedScope.value == Scope() && source != null && source.key.host == null &&
+                            actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
+                            actor.committedServerId == PhysicalFixturePaths.lane(live.app).owner.serverId &&
+                            actor.connectionIncarnation == committed.incarnationId &&
+                            destination.repository.selectedScope.value == Scope() && source != null && source.key.host == null &&
                             source.key.session == null && source.key.subjectIdentity == null &&
-                            repository.writesAllowed(Scope(), null) &&
+                            destination.repository.writesAllowed(Scope(), null) &&
                             activity.findViewById<View>(R.id.dashboard_machines_button).let { it.isShown && it.isEnabled }
                     }
+                    dashboard.onActivity { assertDestination(live, it, NavigationTarget(NavigationTargetKind.SERVER_HOME)) }
                     val actor = requireNotNull(repository.machineReadContext())
                     fun owned() {
                         current(live, actor)
@@ -317,15 +343,19 @@ class PhysicalCacheAlertsAcceptanceTest {
                             override fun getConstraints(): org.hamcrest.Matcher<View> = normalClick.constraints
                             override fun perform(controller: androidx.test.espresso.UiController, view: View) {
                                 owned()
-                                assertTrue("Native actions require current global write admission", repository.writesAllowed(Scope(), null))
                                 if (activity != null) {
-                                    val vm = ViewModelProvider(activity)[MachinesViewModel::class.java]
+                                    val destination = PhysicalFixturePaths.existingActivityDestination(activity)
+                                    val vm = PhysicalFixturePaths.existingViewModel(activity, MachinesViewModel::class.java)
+                                    val uiActor = requireNotNull(vm.state.value.actor)
+                                    PhysicalFixturePaths.assertActivityOwner(activity, PhysicalFixturePaths.lane(live.app).owner,
+                                        NavigationTarget(NavigationTargetKind.CREW, Scope()), uiActor)
+                                    assertTrue("Native actions require current global write admission", destination.repository.writesAllowed(Scope(), null))
                                     val state = vm.state.value
                                     val shownActor = requireNotNull(state.actor)
                                     assertTrue("The native editor retains the captured actor witness",
-                                        shownActor.key == actor.key && shownActor.connection === actor.connection &&
-                                            shownActor.navigationGeneration == actor.navigationGeneration &&
-                                            shownActor.committedSnapshot == actor.committedSnapshot && repository.isCurrent(shownActor))
+                                        shownActor.key == PhysicalFixturePaths.originalActivityActor(activity).key && shownActor.connection === actor.connection &&
+                                            shownActor.navigationGeneration == PhysicalFixturePaths.originalActivityActor(activity).navigationGeneration &&
+                                            shownActor.committedSnapshot == actor.committedSnapshot && PhysicalFixturePaths.isCurrentActivityActor(activity, shownActor))
                                     val row = requireNotNull(state.response?.machines?.singleOrNull { it.id == before.id })
                                     assertTrue("Native action cannot silently replace changed rules, incarnation or extensions",
                                         row.alerts == before.alerts && row.rulesRevision == before.rulesRevision &&
@@ -363,15 +393,15 @@ class PhysicalCacheAlertsAcceptanceTest {
                             override fun getConstraints(): org.hamcrest.Matcher<View> = save.constraints
                             override fun perform(controller: androidx.test.espresso.UiController, view: View) {
                                 owned()
-                                val vm = ViewModelProvider(activity)[MachinesViewModel::class.java]
+                                val vm = PhysicalFixturePaths.existingViewModel(activity, MachinesViewModel::class.java)
                                 val state = vm.state.value
                                 val row = requireNotNull(state.response?.machines?.singleOrNull { it.id == before.id })
                                 assertTrue("The final Save requires the original current actor and unchanged whole-rule witness",
-                                    state.actor?.key == actor.key && state.actor?.navigationGeneration == actor.navigationGeneration &&
+                                    state.actor?.key == PhysicalFixturePaths.originalActivityActor(activity).key && state.actor?.navigationGeneration == PhysicalFixturePaths.originalActivityActor(activity).navigationGeneration &&
                                         state.actor?.committedSnapshot == committed && state.selectedMachineId == before.id &&
                                         row.alerts == before.alerts && row.rulesRevision == before.rulesRevision &&
                                         row.machineIncarnation == before.machineIncarnation && row.extensions == before.extensions &&
-                                        vm.canEditRules(row) && repository.writesAllowed(Scope(), null))
+                                        vm.canEditRules(row) && PhysicalFixturePaths.existingActivityDestination(activity).repository.writesAllowed(Scope(), null))
                                 val dialogViews = descendants(view.rootView)
                                 for (metric in listOf(R.string.machines_metric_cpu, R.string.machines_metric_memory, R.string.machines_metric_disk)) {
                                     val label = live.app.getString(R.string.machines_enable_metric_rule, live.app.getString(metric))
@@ -391,7 +421,7 @@ class PhysicalCacheAlertsAcceptanceTest {
                         awaitMachines("the sole real memory-rule save acknowledges positively") { currentActivity ->
                             owned()
                             assertTrue("The same actual Machines instance must acknowledge this edit", currentActivity === activity)
-                            val state = ViewModelProvider(currentActivity)[MachinesViewModel::class.java].state.value
+                            val state = PhysicalFixturePaths.existingViewModel(currentActivity, MachinesViewModel::class.java).state.value
                             assertTrue("A refusal, conflict or unknown outcome must not be replayed",
                                 state.ruleWriteState == null || state.ruleWriteState in setOf(MachineRuleWriteState.SAVING, MachineRuleWriteState.SAVED))
                             state.ruleWriteMachineId == before.id && state.ruleWriteState == MachineRuleWriteState.SAVED &&
@@ -431,16 +461,22 @@ class PhysicalCacheAlertsAcceptanceTest {
         val availableId = required("liveMachineId")
         val unavailableId = required("liveUnavailableMachineId")
         assertTrue("Sampled and unavailable members must be distinct explicit machines", availableId != unavailableId)
-        val repository = live.app.container.repository
-        ActivityScenario.launch(MainActivity::class.java).use { dashboard ->
+        val repository = PhysicalFixturePaths.repository(live.app)
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent(live)).use { dashboard ->
             await(dashboard, "real live global dashboard before machine chart navigation") { activity ->
-                val state = ViewModelProvider(activity)[MainViewModel::class.java].state.value
-                val source = repository.readSource.value as? ReadSourceState.Live
+                val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
+                val destination = PhysicalFixturePaths.existingActivityDestination(activity)
+                val actor = state.originalReadContext
+                val source = destination.repository.readSource.value as? ReadSourceState.Live
                 state.snapshot != null && state.savedCopy == null && state.writeAuthorized &&
-                    repository.selectedScope.value == Scope() && source != null &&
+                    actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) &&
+                    actor.committedServerId == PhysicalFixturePaths.lane(live.app).owner.serverId &&
+                    actor.connectionIncarnation == PhysicalFixturePaths.lane(live.app).owner.credentialIncarnation &&
+                    destination.repository.selectedScope.value == Scope() && source != null &&
                     source.key.host == null && source.key.session == null && source.key.subjectIdentity == null &&
-                    repository.writesAllowed(Scope(), null) && activity.findViewById<View>(R.id.dashboard_machines_button).isShown
+                    destination.repository.writesAllowed(Scope(), null) && activity.findViewById<View>(R.id.dashboard_machines_button).isShown
             }
+            dashboard.onActivity { assertDestination(live, it, NavigationTarget(NavigationTargetKind.SERVER_HOME)) }
             val actor = requireNotNull(repository.machineReadContext())
             val available = machine(live, actor, availableId)
             val unavailable = machine(live, actor, unavailableId)
@@ -467,11 +503,11 @@ class PhysicalCacheAlertsAcceptanceTest {
                 onView(withText(startsWith(available.name + "\n"))).perform(scrollTo(), click())
                 val sampledActivity = awaitMachines("real sampled machine history and native charts") { activity ->
                     if (activity !== owned) return@awaitMachines false
-                    val state = ViewModelProvider(activity)[MachinesViewModel::class.java].state.value
+                    val state = PhysicalFixturePaths.existingViewModel(activity, MachinesViewModel::class.java).state.value
                     val row = state.response?.machines?.singleOrNull { it.id == availableId }
                     val spark = row?.spark
                     val history = state.history
-                    state.actor?.key == actor.key && state.selectedMachineId == availableId && state.error == null && state.historyError == null &&
+                    state.actor?.key == PhysicalFixturePaths.originalActivityActor(activity).key && state.selectedMachineId == availableId && state.error == null && state.historyError == null &&
                         row?.sample != null && spark != null && history != null &&
                         machineSparkWindow(spark).zipWithNext().any { (a, b) -> a.cpu != null && b.cpu != null } &&
                         buildMachineHistoryWindow(history).points.zipWithNext().any { (a, b) -> a != null && b != null } &&
@@ -494,15 +530,15 @@ class PhysicalCacheAlertsAcceptanceTest {
                 onView(withText(startsWith(unavailable.name + "\n"))).perform(scrollTo(), click())
                 val missingActivity = awaitMachines("native unavailable member retains actual history and missing-minute gaps") { activity ->
                     if (activity !== owned) return@awaitMachines false
-                    val state = ViewModelProvider(activity)[MachinesViewModel::class.java].state.value
+                    val state = PhysicalFixturePaths.existingViewModel(activity, MachinesViewModel::class.java).state.value
                     val row = state.response?.machines?.singleOrNull { it.id == unavailableId }
-                    state.actor?.key == actor.key && state.selectedMachineId == unavailableId && state.error == null && state.historyError == null &&
+                    state.actor?.key == PhysicalFixturePaths.originalActivityActor(activity).key && state.selectedMachineId == unavailableId && state.error == null && state.historyError == null &&
                         row?.health == "unreachable" && row.sample == unavailable.sample && row.sampledAt == unavailable.sampledAt &&
                         state.history?.points?.any { it.t == lastRecordedMinute } == true &&
                         texts(activity).any { text -> text.lineSequence().any { it == activity.getString(R.string.machines_health, "unreachable") } }
                 }
                 instrumentation.runOnMainSync {
-                    val state = ViewModelProvider(missingActivity)[MachinesViewModel::class.java].state.value
+                    val state = PhysicalFixturePaths.existingViewModel(missingActivity, MachinesViewModel::class.java).state.value
                     val row = requireNotNull(state.response?.machines?.singleOrNull { it.id == unavailableId })
                     assertEquals("Unreachable member must retain its actual last reading without advancing time", unavailable.sample, row.sample)
                     assertEquals("Unreachable member must retain the actual sample timestamp", unavailable.sampledAt, row.sampledAt)
@@ -558,8 +594,8 @@ class PhysicalCacheAlertsAcceptanceTest {
             assertEquals("This acceptance is bounded to the supplied live server version", "1.19.0", expectedCurrent)
             assertTrue("The expected genuine offer must be bounded canonical stable SemVer",
                 expectedLatest.matches(Regex("(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})")))
-            val repository = live.app.container.repository
-            val store = live.app.container.connectionStore
+            val repository = PhysicalFixturePaths.repository(live.app)
+            val store = PhysicalFixturePaths.connectionStore(live.app)
             val actor = requireNotNull(repository.readContext()) { "The current installed actor is required" }
             val priorScope = repository.selectedScope.value
             val priorSubject = actor.key.subjectIdentity
@@ -614,7 +650,7 @@ class PhysicalCacheAlertsAcceptanceTest {
                 throw AssertionError("Physical native update dismissal checkpoint timed out: $checkpoint")
             }
 
-            ActivityScenario.launch(UpdatesActivity::class.java).use { scenario ->
+            ActivityScenario.launch<UpdatesActivity>(updatesIntent(live)).use { scenario ->
                 await(scenario, "actual genuine undismissed release offer") { activity ->
                     val button = activity.findViewById<View>(R.id.updates_native_offer_dismiss_button)
                     activity.findViewById<TextView>(R.id.updates_native_summary)?.let {
@@ -622,6 +658,7 @@ class PhysicalCacheAlertsAcceptanceTest {
                     } == true && button?.isShown == true && (button as? TextView)?.text?.toString() == expectedButton &&
                         button.isEnabled
                 }
+                scenario.onActivity { assertDestination(live, it, NavigationTarget(NavigationTargetKind.UPDATES)) }
                 onView(withId(R.id.updates_native_offer_dismiss_button)).perform(scrollTo())
                 var fullyVisible = false
                 scenario.onActivity { activity ->
@@ -640,8 +677,9 @@ class PhysicalCacheAlertsAcceptanceTest {
                 awaitDismissal(scenario, "activity recreation keeps the exact offer dismissed")
             }
 
-            ActivityScenario.launch(UpdatesActivity::class.java).use { reopened ->
+            ActivityScenario.launch<UpdatesActivity>(updatesIntent(live)).use { reopened ->
                 awaitDismissal(reopened, "fresh Updates Activity keeps the exact offer dismissed")
+                reopened.onActivity { assertDestination(live, it, NavigationTarget(NavigationTargetKind.UPDATES)) }
             }
             owner()
             val after = updates(live, actor)
@@ -656,13 +694,14 @@ class PhysicalCacheAlertsAcceptanceTest {
     @Test fun liveServerUpdatesNativeCheckShowsGenuineReleaseWithoutInstalling() = withLive { live ->
         val expected = required("expectedServerRelease")
         assertTrue("Expected official release must be an explicit stable semantic version", expected.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+")))
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.repository(live.app)
         val actor = requireNotNull(repository.readContext())
-        ActivityScenario.launch(UpdatesActivity::class.java).use { scenario ->
+        ActivityScenario.launch<UpdatesActivity>(updatesIntent(live)).use { scenario ->
             await(scenario, "actual server Updates read") { activity ->
                 activity.findViewById<View>(R.id.updates_check_button)?.isEnabled == true &&
                     activity.findViewById<TextView>(R.id.updates_native_summary)?.text?.contains(activity.getString(R.string.updates_native_newest_suffix, expected)) == true
             }
+            scenario.onActivity { assertDestination(live, it, NavigationTarget(NavigationTargetKind.UPDATES)) }
             val before = updates(live, actor)
             assertTrue("Actual official check must offer a real newer server release", before.releaseAvailable)
             assertEquals("Only the expected genuine official offer is accepted", expected, before.latest)
@@ -685,24 +724,24 @@ class PhysicalCacheAlertsAcceptanceTest {
         }
     }
 
-    private fun current(live: Live, actor: ScopedReadContext) = assertTrue("Original pairing and actor must remain current", live.app.container.connectionStore.connection.value === live.paired && live.app.container.repository.isCurrent(actor))
+    private fun current(live: Live, actor: ScopedReadContext) = assertTrue("Original pairing and actor must remain current", PhysicalFixturePaths.connectionStore(live.app).connection.value === live.paired && PhysicalFixturePaths.repository(live.app).isCurrent(actor))
     private fun watch(live: Live, address: PaneAddress, actor: ScopedReadContext): CacheWatchResponse {
         current(live, actor)
-        val result = runBlocking { live.app.container.repository.cacheWatch(address, actor) }
+        val result = runBlocking { PhysicalFixturePaths.repository(live.app).cacheWatch(address, actor) }
         current(live, actor)
         assertTrue("Actual cache watch must be readable", result is ApiResult.Success)
         return (result as ApiResult.Success).value
     }
     private fun machine(live: Live, actor: ScopedReadContext, id: String): MachineRow {
         current(live, actor)
-        val result = runBlocking { live.app.container.repository.machines(actor) }
+        val result = runBlocking { PhysicalFixturePaths.repository(live.app).machines(actor) }
         current(live, actor)
         assertTrue("Actual official machine census must be readable", result is ApiResult.Success)
         return requireNotNull((result as ApiResult.Success).value.machines.singleOrNull { it.id == id }) { "Explicit disposable machine must be present" }
     }
     private fun updates(live: Live, actor: ScopedReadContext): UpdateCheckResponse {
         current(live, actor)
-        val result = runBlocking { live.app.container.repository.updateState() }
+        val result = runBlocking { PhysicalFixturePaths.repository(live.app).updateState() }
         current(live, actor)
         assertTrue("Actual original-actor server update state must be readable", result is ApiResult.Success)
         return (result as ApiResult.Success).value
@@ -711,7 +750,7 @@ class PhysicalCacheAlertsAcceptanceTest {
         val deadline = SystemClock.uptimeMillis() + 25_000
         while (SystemClock.uptimeMillis() < deadline) {
             current(live, actor)
-            val result = runBlocking { live.app.container.repository.updateState() }
+            val result = runBlocking { PhysicalFixturePaths.repository(live.app).updateState() }
             current(live, actor)
             if (result is ApiResult.Success) {
                 val state = result.value
@@ -761,7 +800,10 @@ class PhysicalCacheAlertsAcceptanceTest {
             instrumentation.runOnMainSync {
                 val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
                     .filterIsInstance<MachinesActivity>().singleOrNull()
-                if (activity != null && ready(activity)) matched = activity
+                if (activity != null) {
+                    val actor = PhysicalFixturePaths.existingViewModel(activity, MachinesViewModel::class.java).state.value.actor
+                    if (actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor) && ready(activity)) matched = activity
+                }
             }
             matched?.let { return it }
             SystemClock.sleep(100)
@@ -779,9 +821,9 @@ class PhysicalCacheAlertsAcceptanceTest {
         while (SystemClock.uptimeMillis() < deadline) {
             current(live, actor)
             instrumentation.runOnMainSync {
-                val state = ViewModelProvider(activity)[MachinesViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, MachinesViewModel::class.java).state.value
                 val row = state.response?.machines?.singleOrNull { it.id == expected.id }
-                assertTrue("Real rule dialog must retain its original actor and current row", state.actor?.key == actor.key && row != null)
+                assertTrue("Real rule dialog must retain its original actor and current row", state.actor?.key == PhysicalFixturePaths.originalActivityActor(activity).key && row != null)
                 assertTrue("Real rule dialog must retain its original revision/incarnation/extensions",
                     row?.rulesRevision == expected.rulesRevision && row?.machineIncarnation == expected.machineIncarnation && row?.extensions == expected.extensions)
                 assertTrue("Real rule dialog must not hide a screen admission failure", state.error == null)
@@ -814,8 +856,8 @@ class PhysicalCacheAlertsAcceptanceTest {
             current(live, actor)
             var matched = false
             instrumentation.runOnMainSync {
-                val state = ViewModelProvider(activity)[MachinesViewModel::class.java].state.value
-                if (state.actor?.key != actor.key || state.selectedMachineId != id || state.error != null || state.historyError != null) return@runOnMainSync
+                val state = PhysicalFixturePaths.existingViewModel(activity, MachinesViewModel::class.java).state.value
+                if (state.actor?.key != PhysicalFixturePaths.originalActivityActor(activity).key || state.selectedMachineId != id || state.error != null || state.historyError != null) return@runOnMainSync
                 val description = if (history) {
                     val currentHistory = state.history ?: return@runOnMainSync
                     val window = buildMachineHistoryWindow(currentHistory)
@@ -843,8 +885,8 @@ class PhysicalCacheAlertsAcceptanceTest {
             current(live, actor)
             var matched = false
             instrumentation.runOnMainSync {
-                val state = ViewModelProvider(activity)[MachinesViewModel::class.java].state.value
-                if (state.actor?.key != actor.key || state.selectedMachineId != id || state.error != null || state.historyError != null) return@runOnMainSync
+                val state = PhysicalFixturePaths.existingViewModel(activity, MachinesViewModel::class.java).state.value
+                if (state.actor?.key != PhysicalFixturePaths.originalActivityActor(activity).key || state.selectedMachineId != id || state.error != null || state.historyError != null) return@runOnMainSync
                 val window = buildMachineHistoryWindow(state.history ?: return@runOnMainSync)
                 val expected = activity.getString(R.string.machines_history_legend, historyRange(activity, window))
                 matched = descendants(activity.window.decorView).filterIsInstance<TextView>().any { view ->
@@ -859,4 +901,31 @@ class PhysicalCacheAlertsAcceptanceTest {
     }
     private fun historyRange(activity: Activity, window: MachineHistoryWindow) = activity.getString(R.string.machines_history_time_range,
         DateFormat.format("MMM d, HH:mm", window.startAt), DateFormat.format("MMM d, HH:mm", window.endAt))
+
+    private fun dashboardIntent(live: Live) = PhysicalFixturePaths.ownedIntent(
+        Intent(live.app, DashboardActivity::class.java), PhysicalFixturePaths.lane(live.app).owner,
+        NavigationTarget(NavigationTargetKind.SERVER_HOME),
+    )
+
+    private fun cacheIntent(live: Live, address: PaneAddress) = PhysicalFixturePaths.ownedIntent(
+        CacheWatchActivity.intent(live.app, address), PhysicalFixturePaths.lane(live.app).owner,
+        NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId),
+    )
+
+    private fun updatesIntent(live: Live) = PhysicalFixturePaths.ownedIntent(
+        Intent(live.app, UpdatesActivity::class.java), PhysicalFixturePaths.lane(live.app).owner,
+        NavigationTarget(NavigationTargetKind.UPDATES),
+    )
+
+    private fun assertDestination(live: Live, activity: androidx.appcompat.app.AppCompatActivity, target: NavigationTarget) {
+        val destination = PhysicalFixturePaths.existingActivityDestination(activity)
+        val actor = when (activity) {
+            is CacheWatchActivity -> PhysicalFixturePaths.existingViewModel(activity, CacheWatchViewModel::class.java).state.value.actor
+            is DashboardActivity -> PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value.originalReadContext
+            is UpdatesActivity -> PhysicalFixturePaths.existingAcceptedActor(activity, "expectedContext")
+            else -> null
+        }
+        PhysicalFixturePaths.assertActivityOwner(activity, PhysicalFixturePaths.lane(live.app).owner, target, actor)
+    }
+
 }

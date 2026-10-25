@@ -74,7 +74,7 @@ class OwnedRetirementBoundaryTest {
             }
             try {
                 Thread {
-                    try { runBlocking { repository.disconnect() } }
+                    try { runBlocking { repository.disconnect(actorA) } }
                     catch (error: Throwable) { failed.set(error) }
                     finally { finished.countDown() }
                 }.start()
@@ -142,7 +142,7 @@ class OwnedRetirementBoundaryTest {
         Fixture().use { f ->
             val a = Connection(CollieOrigin("https://owned.fixture/"), "A", "paired")
             f.store.save(a)
-            val repository = CollieRepository(f.app.container.api, f.store, f.app.container.originValidator)
+            val repository = CollieRepository(explicitRepositoryTestApi(), f.store, f.app.container.originValidator)
             val old = repository.readContext()!!
             f.awaitPublication()
             val events = java.util.concurrent.CopyOnWriteArrayList<AuthorityRetirement>()
@@ -167,10 +167,11 @@ class OwnedRetirementBoundaryTest {
 
     private class Fixture : AutoCloseable {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val context = IsolatedAuthorityTestContext(app)
         val json = Json { ignoreUnknownKeys = true; explicitNulls = false; encodeDefaults = false }
         val cipher = Cipher()
-        private val connectionPreferences = app.getSharedPreferences("owned-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE)
-        val journalPreferences = app.getSharedPreferences("owned-journal-${UUID.randomUUID()}", Context.MODE_PRIVATE)
+        private val connectionPreferences = context.getSharedPreferences("owned-connection-${UUID.randomUUID()}", Context.MODE_PRIVATE)
+        val journalPreferences = context.getSharedPreferences("owned-journal-${UUID.randomUUID()}", Context.MODE_PRIVATE)
         var failCommit = false
         private val guardedPreferences = object : SharedPreferences by journalPreferences {
             override fun edit(): SharedPreferences.Editor {
@@ -182,9 +183,9 @@ class OwnedRetirementBoundaryTest {
                 }
             }
         }
-        val store = EncryptedConnectionStore(app, cipher, json, app.container.originValidator, preferencesOverride = connectionPreferences)
+        val store = EncryptedConnectionStore(context, cipher, json, app.container.originValidator, preferencesOverride = connectionPreferences)
         val journal = recreateJournal()
-        fun recreateJournal() = LaunchIntentStore(app, cipher, json, preferencesOverride = guardedPreferences)
+        fun recreateJournal() = LaunchIntentStore(context, cipher, json, preferencesOverride = guardedPreferences)
         fun awaitPublication() {
             val done = CountDownLatch(1)
             val observation = store.observeCommitted { done.countDown() }

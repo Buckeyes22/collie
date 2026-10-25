@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.text.InputFilter
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -37,7 +38,8 @@ import kotlinx.serialization.json.contentOrNull
 
 /** Native, owner-scoped workspace/tab organization; focus is only changed by an explicit Focus row. */
 class OrganizeSpacesActivity : AppCompatActivity() {
-    private val repository: CollieRepository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository: CollieRepository get() = destination.repository
     private lateinit var scope: Scope
     private lateinit var rows: LinearLayout
     private lateinit var notice: TextView
@@ -48,8 +50,49 @@ class OrganizeSpacesActivity : AppCompatActivity() {
     private var busy = false
     private var uncertainRequestId: String? = null
     private var uncertainOwnerIdentity: String? = null
+    private data class UncertainOwner(val serverId: String?, val incarnation: String?, val scope: Scope, val identity: String)
+    private var uncertainOwner: UncertainOwner? = null
+    private fun uncertainOwner(actor: ScopedReadContext) = UncertainOwner(actor.committedServerId?.value,
+        actor.connectionIncarnation, actor.requestScope, actor.custodyOwner.storageIdentity)
+    private fun rememberUncertain(requestId: String, actor: ScopedReadContext) {
+        uncertainRequestId = requestId; uncertainOwnerIdentity = actor.custodyOwner.storageIdentity
+        uncertainOwner = uncertainOwner(actor)
+    }
+    private fun clearUncertain() { uncertainRequestId = null; uncertainOwnerIdentity = null; uncertainOwner = null }
     private var authorityRegistration: AutoCloseable? = null
-    private val planActors = linkedMapOf<String, ScopedReadContext>()
+    private var ownerRetired = false
+    private var presentationGeneration = 0L
+    private var presentationActive = true
+    private var startedOnce = false
+    private var modalLease: WorktreeUiLease? = null
+    private var modalDialog: AlertDialog? = null
+    private data class PlanActor(val actor: ScopedReadContext, val generation: Long)
+    private val planActors = linkedMapOf<String, PlanActor>()
+
+    private fun presentationCurrent(generation: Long, actor: ScopedReadContext?): Boolean =
+        presentationActive && generation == presentationGeneration && actor != null && context === actor && repository.isCurrent(actor)
+
+    private fun scrub(view: View) {
+        view.contentDescription = null; view.setOnClickListener(null)
+        if (view is TextView) { view.text = ""; view.hint = "" }
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) scrub(view.getChildAt(index))
+            view.removeAllViews()
+        }
+    }
+    private fun clearRows() {
+        if (!::rows.isInitialized) return
+        for (index in 0 until rows.childCount) scrub(rows.getChildAt(index))
+        rows.removeAllViews()
+    }
+    private fun clearPresentation() {
+        presentationActive = false; presentationGeneration++
+        modalLease?.close(); modalLease = null; modalDialog = null
+        clearRows()
+        if (::notice.isInitialized) notice.text = ""
+        busy = false; snapshot = null; capabilities = emptyMap(); expandedWorkspaceId = null
+        planActors.clear()
+    }
     private val layoutLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) refresh()
     }
@@ -57,14 +100,37 @@ class OrganizeSpacesActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val legacyLocalPresentation = destination.hasLane && !intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION)
+        if (!destination.available && !legacyLocalPresentation) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && (addressed.kind != NavigationTargetKind.ORGANIZE || addressed.scope.viewAll)) {
+            destination.showUnavailable(this); return
+        }
         window.prepareEdgeToEdgeContent()
-        scope = Scope(
+        scope = addressed?.scope ?: Scope(
             host = intent.getStringExtra(EXTRA_HOST),
             session = intent.getStringExtra(EXTRA_SESSION),
             viewAll = intent.getBooleanExtra(EXTRA_VIEW_ALL, false),
         )
-        uncertainRequestId = savedInstanceState?.getString(STATE_UNCERTAIN_ID)
-        uncertainOwnerIdentity = savedInstanceState?.getString(STATE_UNCERTAIN_OWNER)
+        if (!scope.viewAll) {
+            context = repository.readContext(scope, addressed?.subjectId)
+            if (context == null || !repository.isCurrent(context!!)) { destination.showUnavailable(this); return }
+        }
+        context?.let { actor ->
+            val requestId = savedInstanceState?.getString(STATE_UNCERTAIN_ID)
+            if (savedInstanceState != null && requestId != null && requestId.matches(Regex("[A-Za-z0-9_-]{1,128}"))) {
+                val expected = uncertainOwner(actor)
+                val stamped = savedInstanceState.getBoolean(STATE_UNCERTAIN_STAMPED)
+                val matches = if (stamped) expected == runCatching { UncertainOwner(
+                    savedInstanceState.getString(STATE_UNCERTAIN_SERVER), savedInstanceState.getString(STATE_UNCERTAIN_INCARNATION),
+                    Scope(savedInstanceState.getString(STATE_UNCERTAIN_HOST), savedInstanceState.getString(STATE_UNCERTAIN_SESSION),
+                        savedInstanceState.getBoolean(STATE_UNCERTAIN_VIEW_ALL)), savedInstanceState.getString(STATE_UNCERTAIN_OWNER).orEmpty()) }.getOrNull()
+                else actor.committedServerId == null && scope == Scope() &&
+                    (savedInstanceState.getString(STATE_UNCERTAIN_OWNER) == expected.identity || !actor.committedStore &&
+                        savedInstanceState.getString(STATE_UNCERTAIN_OWNER) == null)
+                if (matches) rememberUncertain(requestId, actor)
+            }
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(16), dp(24))
@@ -74,10 +140,10 @@ class OrganizeSpacesActivity : AppCompatActivity() {
         setContentView(scroll)
         window.applySafeContentInsets(scroll)
         root.addView(TextView(this).apply {
-            text = getString(R.string.organization_title)
+            text = destination.ownerDisplayName?.let { "${getString(R.string.organization_title)} · $it" } ?: getString(R.string.organization_title)
             textSize = 22f
             setTextColor(getColor(R.color.collie_on_background))
-            contentDescription = getString(R.string.organization_title)
+            contentDescription = text
         }, fullWidth())
         notice = TextView(this).apply {
             textSize = 14f
@@ -100,21 +166,20 @@ class OrganizeSpacesActivity : AppCompatActivity() {
         }, fullWidth())
         authorityRegistration = repository.onReadContextRetired { event ->
             withRetirementOnMain(event, { context }) {
-                runOnUiThread {
+                    clearPresentation()
                     busy = false
                     if (event.reason in setOf(com.lateapex.collie.data.AuthorityInvalidation.CONNECTION_CHANGED,
                         com.lateapex.collie.data.AuthorityInvalidation.DISCONNECTED, com.lateapex.collie.data.AuthorityInvalidation.PAIRING_RETIRED) &&
                         uncertainOwnerIdentity == event.owner?.storageIdentity) {
-                        uncertainRequestId = null
-                        uncertainOwnerIdentity = null
+                        clearUncertain()
                     }
                     context = null
+                    ownerRetired = true
                     snapshot = null
                     capabilities = emptyMap()
                     planActors.clear()
                     notice.text = getString(R.string.organization_scope_changed)
                     render()
-                }
             }
         }
         if (scope.viewAll) {
@@ -124,22 +189,41 @@ class OrganizeSpacesActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        uncertainRequestId?.let { outState.putString(STATE_UNCERTAIN_ID, it); outState.putString(STATE_UNCERTAIN_OWNER, uncertainOwnerIdentity) }
+        uncertainRequestId?.let { requestId -> uncertainOwner?.let { original ->
+            outState.putString(STATE_UNCERTAIN_ID, requestId); outState.putString(STATE_UNCERTAIN_OWNER, original.identity)
+            outState.putBoolean(STATE_UNCERTAIN_STAMPED, true)
+            outState.putString(STATE_UNCERTAIN_SERVER, original.serverId); outState.putString(STATE_UNCERTAIN_INCARNATION, original.incarnation)
+            outState.putString(STATE_UNCERTAIN_HOST, original.scope.host); outState.putString(STATE_UNCERTAIN_SESSION, original.scope.session)
+            outState.putBoolean(STATE_UNCERTAIN_VIEW_ALL, original.scope.viewAll)
+        } }
         super.onSaveInstanceState(outState)
     }
 
     override fun onDestroy() {
+        clearPresentation()
         authorityRegistration?.close()
         super.onDestroy()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!::rows.isInitialized || ownerRetired) return
+        presentationActive = true
+        if (startedOnce) refresh() else startedOnce = true
+    }
+
+    override fun onStop() { clearPresentation(); super.onStop() }
+
     private fun refresh() {
+        if (!presentationActive) return
+        if (ownerRetired) { notice.text = getString(R.string.organization_unavailable); render(); return }
         if (scope.viewAll) { notice.text = getString(R.string.organization_select_session); render(); return }
         if (busy) return
         busy = true
         notice.text = getString(R.string.organization_loading)
         render()
-        val actor = repository.readContext(scope)
+        val actor = context
+        val generation = presentationGeneration
         lifecycleScope.launch {
             if (actor == null) {
                 busy = false
@@ -151,15 +235,14 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                 return@launch
             }
             if (context != null && (context?.connection !== actor.connection || context?.connectionIncarnation != actor.connectionIncarnation)) {
-                snapshot = null; capabilities = emptyMap(); planActors.clear(); uncertainRequestId = null; rows.removeAllViews()
+                snapshot = null; capabilities = emptyMap(); planActors.clear(); clearUncertain(); clearRows()
             }
             if (uncertainRequestId != null) {
-                if (uncertainOwnerIdentity == null && !actor.committedStore) uncertainOwnerIdentity = actor.custodyOwner.storageIdentity
-                else if (uncertainOwnerIdentity != actor.custodyOwner.storageIdentity) { uncertainRequestId = null; uncertainOwnerIdentity = null }
+                if (uncertainOwner != uncertainOwner(actor)) clearUncertain()
             }
             context = actor
             val response = repository.paneSnapshot(scope, actor)
-            if (context !== actor) return@launch
+            if (!presentationCurrent(generation, actor)) return@launch
             if (!repository.isCurrent(actor)) {
                 context = null
                 snapshot = null
@@ -173,9 +256,9 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                 is ApiResult.Success -> {
                     snapshot = response.value
                     val config = repository.config(scope, actor)
-                    if (context !== actor) return@launch
+                    if (!presentationCurrent(generation, actor)) return@launch
                     if (repository.isCurrent(actor)) capabilities = (config as? ApiResult.Success)?.value?.mux?.capabilities.orEmpty()
-                    if (context !== actor) return@launch
+                    if (!presentationCurrent(generation, actor)) return@launch
                     if (!repository.isCurrent(actor)) {
                         context = null
                         snapshot = null
@@ -197,7 +280,8 @@ class OrganizeSpacesActivity : AppCompatActivity() {
     }
 
     private fun render() {
-        rows.removeAllViews()
+        clearRows()
+        if (!presentationActive) return
         renderStatusButton()
         val current = snapshot ?: return
         val workspaces = current.workspaces.filter { it.host == scope.host }.sortedBy(WorkspaceSummary::number)
@@ -254,7 +338,8 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                 line.addView(button(R.string.tab_transfer_open, disabled = context?.let(repository::isCurrent) != true) openTransfer@{
                     val actor = context ?: return@openTransfer
                     if (context !== actor || !repository.isCurrent(actor)) return@openTransfer
-                    transferLauncher.launch(TabTransferActivity.intent(this, scope, tab.tabId, workspace.workspaceId))
+                    val child = TabTransferActivity.intent(this, scope, tab.tabId, workspace.workspaceId)
+                    transferLauncher.launch(destination.putOn(child, NavigationTarget(NavigationTargetKind.TAB, scope, workspaceId = workspace.workspaceId, tabId = tab.tabId)))
                 }, fullWidth())
             }
             val move = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -282,11 +367,12 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                     paneLine.addView(button(R.string.organization_move_pane, disabled = capabilities["paneMove"] != true || context?.let(repository::isCurrent) != true) openLayout@{
                         val actor = context ?: return@openLayout
                         if (context !== actor || !repository.isCurrent(actor)) return@openLayout
-                        layoutLauncher.launch(android.content.Intent(this, LayoutActivity::class.java).apply {
+                        val child = android.content.Intent(this, LayoutActivity::class.java).apply {
                             putExtra(LayoutActivity.EXTRA_PANE_ID, pane.paneId)
                             putExtra(LayoutActivity.EXTRA_HOST, scope.host)
                             putExtra(LayoutActivity.EXTRA_SESSION, scope.session)
-                        })
+                        }
+                        layoutLauncher.launch(destination.putOn(child, NavigationTarget(NavigationTargetKind.LAYOUT, scope, subjectId = pane.paneId)))
                     }, weightWidth())
                     line.addView(paneLine, fullWidth())
                 }
@@ -296,6 +382,9 @@ class OrganizeSpacesActivity : AppCompatActivity() {
     }
 
     private fun showReorderDialog() {
+        val generation = presentationGeneration
+        val actor = context ?: return
+        if (!presentationCurrent(generation, actor)) return
         val items = snapshot?.workspaces?.filter { it.host == scope.host }?.sortedBy { it.number }.orEmpty()
         if (items.size < 2 || !supports("workspaceMoveBlock")) return
         val selected = BooleanArray(items.size)
@@ -304,6 +393,7 @@ class OrganizeSpacesActivity : AppCompatActivity() {
             .setTitle(R.string.organization_select_block)
             .setMultiChoiceItems(labels, selected) { _, which, checked -> selected[which] = checked }
             .setPositiveButton(R.string.organization_choose_anchor) { _, _ ->
+                if (!presentationCurrent(generation, actor)) return@setPositiveButton
                 val ids = items.filterIndexed { index, _ -> selected[index] }.map { it.workspaceId }
                 if (ids.isEmpty()) return@setPositiveButton
                 val remaining = items.filterNot { it.workspaceId in ids }
@@ -311,18 +401,21 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                 AlertDialog.Builder(this)
                     .setTitle(R.string.organization_before_workspace)
                     .setItems(anchors + getString(R.string.organization_at_end)) { _, which ->
+                        if (!presentationCurrent(generation, actor)) return@setItems
                         val before = if (which == remaining.size) null else remaining.getOrNull(which)?.workspaceId ?: return@setItems
                         runAction(OrganizationAction.ReorderWorkspaces(ids, before))
                     }
                     .setNegativeButton(android.R.string.cancel, null)
-                    .show()
+                    .showOwned()
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showOwned()
     }
 
     private fun planCloseWorkspace(workspace: WorkspaceSummary) {
         runPlan(OrganizationAction.CloseWorkspace(workspace.workspaceId, false)) { plan ->
+            val generation = presentationGeneration
+            val actor = context ?: return@runPlan
             val required = (plan.effects["groupCloseRequired"] as? JsonPrimitive)?.booleanOrNull == true
             if (required) {
                 val names = stringArray(plan.effects["groupPreviewIds"]).map { id ->
@@ -330,12 +423,13 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                 }
                 AlertDialog.Builder(this)
                     .setTitle(R.string.organization_group_close_title)
-                    .setMessage(getString(R.string.organization_group_close_message, names.joinToString("\n• "), paneEffectSummary(plan.effects)))
+                    .setMessage(withOwner(getString(R.string.organization_group_close_message, names.joinToString("\n• "), paneEffectSummary(plan.effects))))
                     .setPositiveButton(R.string.organization_review_group_close) { _, _ ->
+                        if (!presentationCurrent(generation, actor)) return@setPositiveButton
                         runPlan(OrganizationAction.CloseWorkspace(workspace.workspaceId, true)) { groupPlan -> confirmClose(groupPlan, workspace.label) }
                     }
                     .setNegativeButton(android.R.string.cancel, null)
-                    .show()
+                    .showOwned()
             } else confirmClose(plan, workspace.label)
         }
     }
@@ -344,17 +438,17 @@ class OrganizeSpacesActivity : AppCompatActivity() {
         runPlan(OrganizationAction.CloseTab(tabId)) { plan ->
             AlertDialog.Builder(this)
                 .setTitle(R.string.organization_close_tab_title)
-                .setMessage(getString(R.string.organization_close_tab_message, label, paneEffectSummary(plan.effects, paneCount)))
+                .setMessage(withOwner(getString(R.string.organization_close_tab_message, label, paneEffectSummary(plan.effects, paneCount))))
                 .setPositiveButton(R.string.organization_close_confirm) { _, _ -> applyPlan(OrganizationAction.CloseTab(tabId), plan) }
                 .setNegativeButton(android.R.string.cancel, null)
-                .show()
+                .showOwned()
         }
     }
 
     private fun confirmClose(plan: OrganizationPlanResponse, label: String) {
         AlertDialog.Builder(this)
             .setTitle(R.string.organization_close_title)
-            .setMessage(getString(R.string.organization_close_message, label, paneEffectSummary(plan.effects)))
+            .setMessage(withOwner(getString(R.string.organization_close_message, label, paneEffectSummary(plan.effects))))
             .setPositiveButton(R.string.organization_close_confirm) { _, _ ->
                 val action = OrganizationAction.CloseWorkspace(
                     workspaceId = (plan.action["workspaceId"] as? JsonPrimitive)?.contentOrNull ?: return@setPositiveButton,
@@ -363,7 +457,7 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                 applyPlan(action, plan)
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showOwned()
     }
 
     private fun runAction(action: OrganizationAction) {
@@ -371,21 +465,22 @@ class OrganizeSpacesActivity : AppCompatActivity() {
     }
 
     private fun runPlan(action: OrganizationAction, onReady: (OrganizationPlanResponse) -> Unit) {
+        val generation = presentationGeneration
+        val actor = context ?: return
+        if (!presentationCurrent(generation, actor)) return
         if (busy || uncertainRequestId != null || !supports(action.capability) || !repository.writesAllowed(scope)) return
         busy = true
         notice.text = getString(R.string.organization_loading)
-        val actor = context ?: repository.readContext(scope)
-        if (actor == null) { busy = false; notice.text = getString(R.string.organization_unavailable); render(); return }
-        context = actor
         render()
         lifecycleScope.launch {
+            if (!presentationCurrent(generation, actor)) return@launch
             val result = repository.planOrganization(scope, action, actor)
-            if (context !== actor) return@launch
+            if (!presentationCurrent(generation, actor)) return@launch
             if (!repository.isCurrent(actor)) { busy = false; notice.text = getString(R.string.organization_scope_changed); return@launch }
             busy = false
             when (result) {
                 is ApiResult.Success -> if (result.value.validFor(action)) {
-                    planActors[result.value.planToken] = actor
+                    planActors[result.value.planToken] = PlanActor(actor, generation)
                     while (planActors.size > 8) planActors.remove(planActors.keys.first())
                     onReady(result.value)
                 } else notice.text = getString(R.string.organization_plan_invalid)
@@ -397,43 +492,52 @@ class OrganizeSpacesActivity : AppCompatActivity() {
     }
 
     private fun applyPlan(action: OrganizationAction, plan: OrganizationPlanResponse) {
-        val actor = planActors.remove(plan.planToken) ?: return
+        val witness = planActors.remove(plan.planToken) ?: return
+        val actor = witness.actor
+        val generation = witness.generation
+        if (!presentationCurrent(generation, actor)) return
         if (busy || uncertainRequestId != null || context !== actor || !repository.isCurrent(actor) || !repository.writesAllowed(scope)) {
             notice.text = getString(R.string.organization_scope_changed)
             return
         }
         val requestId = java.util.UUID.randomUUID().toString()
+        // Once dispatch may begin, a stopped presentation keeps this ID for explicit receipt
+        // review. A late result never silently grants a fresh mutation gesture.
+        rememberUncertain(requestId, actor)
         busy = true
         notice.text = getString(R.string.organization_sending)
         render()
         lifecycleScope.launch {
+            if (!presentationCurrent(generation, actor)) return@launch
             val result = repository.applyOrganization(scope, action, requestId, plan.planToken, actor)
-            if (context !== actor) return@launch
-            if (!repository.isCurrent(actor)) { uncertainRequestId = requestId; uncertainOwnerIdentity = actor.custodyOwner.storageIdentity; busy = false; notice.text = getString(R.string.organization_unknown_notice); render(); return@launch }
+            if (!presentationCurrent(generation, actor)) return@launch
+            if (!repository.isCurrent(actor)) { rememberUncertain(requestId, actor); busy = false; notice.text = getString(R.string.organization_unknown_notice); render(); return@launch }
             busy = false
             when (result) {
                 is ApiResult.Success -> {
                     if (result.value.validFor(requestId, action) && result.value.ok) {
+                        clearUncertain()
                         notice.text = getString(R.string.organization_succeeded)
-                        refreshAfterMutation(actor)
+                        refreshAfterMutation(actor, generation)
                     } else {
-                        uncertainRequestId = requestId; uncertainOwnerIdentity = actor.custodyOwner.storageIdentity
+                        rememberUncertain(requestId, actor)
                         notice.text = getString(R.string.organization_unknown_notice)
                         render()
                     }
                 }
                 is ApiResult.Failure -> {
                     if (result.error is ApiFailure.Http && result.error.source == com.lateapex.collie.network.FailureSource.COLLIE && result.error.factor == com.lateapex.collie.network.FailureFactor.OPERATION && result.error.status in 400..499) {
+                        clearUncertain()
                         notice.text = getString(R.string.organization_refused)
                         refresh()
                     } else {
-                        uncertainRequestId = requestId; uncertainOwnerIdentity = actor.custodyOwner.storageIdentity
+                        rememberUncertain(requestId, actor)
                         notice.text = getString(R.string.organization_unknown_notice)
                         render()
                     }
                 }
                 is ApiResult.NotModified -> {
-                    uncertainRequestId = requestId; uncertainOwnerIdentity = actor.custodyOwner.storageIdentity
+                    rememberUncertain(requestId, actor)
                     notice.text = getString(R.string.organization_unknown_notice)
                     render()
                 }
@@ -441,25 +545,25 @@ class OrganizeSpacesActivity : AppCompatActivity() {
         }
     }
 
-    private suspend fun refreshAfterMutation(actor: ScopedReadContext) {
-        if (!repository.isCurrent(actor)) return
+    private suspend fun refreshAfterMutation(actor: ScopedReadContext, generation: Long) {
+        if (!presentationCurrent(generation, actor)) return
         val result = repository.paneSnapshot(scope, actor)
-        if (context !== actor || !repository.isCurrent(actor)) return
+        if (!presentationCurrent(generation, actor)) return
         if (result is ApiResult.Success) snapshot = result.value
         render()
     }
 
     private fun reconcileUnknown() {
+        val generation = presentationGeneration
         val requestId = uncertainRequestId ?: return
         if (busy) return
-        val actor = context ?: repository.readContext(scope) ?: return
-        if (!repository.isCurrent(actor)) return
-        context = actor
+        val actor = context ?: return
+        if (!presentationCurrent(generation, actor)) return
         busy = true
         render()
         lifecycleScope.launch {
             val receipt = repository.controlOperation(scope, requestId, actor)
-            if (context !== actor) return@launch
+            if (!presentationCurrent(generation, actor)) return@launch
             if (!repository.isCurrent(actor)) {
                 busy = false
                 notice.text = getString(R.string.organization_scope_changed)
@@ -472,7 +576,7 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                         "succeeded", "refused" -> {
                             val state = receipt.value.operation.state
                             val refreshed = repository.paneSnapshot(scope, actor)
-                            if (context !== actor) return@launch
+                            if (!presentationCurrent(generation, actor)) return@launch
                             if (!repository.isCurrent(actor)) {
                                 busy = false
                                 notice.text = getString(R.string.organization_scope_changed)
@@ -480,7 +584,7 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                                 return@launch
                             }
                             if (refreshed is ApiResult.Success) snapshot = refreshed.value
-                            uncertainRequestId = null
+                            clearUncertain()
                             notice.text = getString(if (state == "succeeded") R.string.organization_succeeded else R.string.organization_refused)
                         }
                         else -> notice.text = getString(R.string.organization_unknown_notice)
@@ -495,16 +599,20 @@ class OrganizeSpacesActivity : AppCompatActivity() {
     }
 
     private fun showReconcileAcknowledgement() {
+        val generation = presentationGeneration
+        val actor = context ?: return
+        val requestId = uncertainRequestId ?: return
         AlertDialog.Builder(this)
             .setTitle(R.string.organization_reconcile_title)
-            .setMessage(R.string.organization_reconcile_message)
+            .setMessage(withOwner(getString(R.string.organization_reconcile_message)))
             .setPositiveButton(R.string.organization_reconcile_done) { _, _ ->
-                uncertainRequestId = null
+                if (!presentationCurrent(generation, actor) || uncertainRequestId != requestId) return@setPositiveButton
+                clearUncertain()
                 notice.text = getString(R.string.organization_ready)
                 refresh()
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+            .showOwned()
     }
 
     private fun paneEffectSummary(effects: JsonObject, fallbackCount: Int? = null): String {
@@ -531,11 +639,13 @@ class OrganizeSpacesActivity : AppCompatActivity() {
             minHeight = dp(48)
             isAllCaps = false
             isEnabled = !busy && !disabled && (uncertainRequestId == null || allowUnknown) && (capability == null || capabilityAvailable(capability)) && (!allowUnknown || this@OrganizeSpacesActivity.context?.let(repository::isCurrent) == true)
-            setOnClickListener { onClick() }
+            setOnClickListener { if (presentationActive) onClick() }
         }
     private fun promptRename(current: String, onSubmit: (String) -> Unit) {
+        val generation = presentationGeneration
         val actor = context
         val input = EditText(this).apply {
+            isSaveEnabled = false; importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             setText(current)
             setSingleLine(true)
             filters = arrayOf(InputFilter.LengthFilter(128))
@@ -543,11 +653,22 @@ class OrganizeSpacesActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this).setTitle(R.string.organization_rename_title).setView(input)
             .setPositiveButton(R.string.organization_save) { _, _ ->
-                if (actor == null || context !== actor || !repository.isCurrent(actor)) {
+                if (!presentationCurrent(generation, actor)) {
                     notice.text = getString(R.string.organization_scope_changed)
                 } else input.text.toString().takeIf { it.isNotBlank() }?.let(onSubmit)
             }
-            .setNegativeButton(android.R.string.cancel, null).show()
+            .setNegativeButton(android.R.string.cancel, null).showOwned(input)
+    }
+
+    private fun AlertDialog.Builder.showOwned(body: View? = null) {
+        val dialog = create()
+        val actor = this@OrganizeSpacesActivity.context
+        val lease = modalLease?.takeIf { it.current() } ?: WorktreeUiLease(this@OrganizeSpacesActivity, repository, actor).also { modalLease = it }
+        if (!presentationCurrent(presentationGeneration, actor)) lease.close()
+        modalDialog?.takeIf { it.isShowing }?.let(lease::handoff)
+        if (!lease.bind(dialog, body)) return
+        modalDialog = dialog
+        dialog.show()
     }
 
     private fun renderStatusButton() {
@@ -557,6 +678,7 @@ class OrganizeSpacesActivity : AppCompatActivity() {
     }
     private fun fullWidth() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
     private fun weightWidth() = LinearLayout.LayoutParams(0, dp(48), 1f).also { it.setMarginEnd(dp(4)) }
+    private fun withOwner(message: String): String = destination.ownerDisplayName?.let { "$message\n\nServer: $it" } ?: message
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
@@ -565,6 +687,12 @@ class OrganizeSpacesActivity : AppCompatActivity() {
         private const val EXTRA_VIEW_ALL = "organization_view_all"
         private const val STATE_UNCERTAIN_ID = "organization_uncertain_request"
         private const val STATE_UNCERTAIN_OWNER = "organization_uncertain_owner"
+        private const val STATE_UNCERTAIN_STAMPED = "organization_uncertain_stamped"
+        private const val STATE_UNCERTAIN_SERVER = "organization_uncertain_server"
+        private const val STATE_UNCERTAIN_INCARNATION = "organization_uncertain_incarnation"
+        private const val STATE_UNCERTAIN_HOST = "organization_uncertain_host"
+        private const val STATE_UNCERTAIN_SESSION = "organization_uncertain_session"
+        private const val STATE_UNCERTAIN_VIEW_ALL = "organization_uncertain_view_all"
         fun intent(context: Context, scope: Scope): Intent = Intent(context, OrganizeSpacesActivity::class.java).apply {
             putExtra(EXTRA_HOST, scope.host)
             putExtra(EXTRA_SESSION, scope.session)

@@ -10,6 +10,7 @@ import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
+import com.lateapex.collie.data.*
 import com.lateapex.collie.data.CipherEnvelope
 import com.lateapex.collie.data.CollieRepository
 import com.lateapex.collie.data.EncryptedConnectionStore
@@ -43,6 +44,12 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class FilesEncryptedRetirementTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(androidx.test.core.app.ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test fun idleStoreClearRetiresOriginalHandoffWithoutAnotherReadAndFreshBStillWorks() {
         Fixture().use { f ->
             f.repository.selectSubject(Scope(), "pane")
@@ -62,16 +69,16 @@ class FilesEncryptedRetirementTest {
                 } catch (failure: Throwable) { callbackFailure.set(failure) }
             }
             try {
-                val worker = Thread { f.store.clear() }.apply { start() }
+                val worker = Thread { f.authority.rawReplace(null) }.apply { start() }
                 await { acknowledged.get() || callbackFailure.get() != null }
                 worker.join(2000)
                 assertFalse(worker.isAlive)
                 assertNull(callbackFailure.get())
-                assertTrue(f.repository.isActorRetired(original))
+                assertTrue(f.repositoryFor(original).isActorRetired(original))
                 assertEquals("idle retirement performs no repository read", reads, f.reads.size)
                 assertNull(field(vm, "navigationContext"))
                 assertNull(field(vm, "pageContext"))
-                f.store.save(f.second)
+                f.authority.replaceAndEnter(f.second)
                 vm.refresh()
                 shadowOf(Looper.getMainLooper()).idle()
                 assertEquals("a consumed original handoff never acquires B", reads, f.reads.size)
@@ -89,42 +96,38 @@ class FilesEncryptedRetirementTest {
             val vm = f.vm()
             await { vm.state.value.answer is FilesAnswer.Source }
             val actorA = requireNotNull(vm.state.value.acceptedContext)
-            val entered = CountDownLatch(1)
-            val release = CountDownLatch(1)
-            val callbackFailure = AtomicReference<Throwable?>()
+            val oldRepository = f.repository
             val retirements = AtomicInteger(0)
             val subscription = vm.onPageRetired { retirements.incrementAndGet() }
-            f.store.beforePublicationForTesting = {
-                entered.countDown()
-                try { assertTrue(release.await(2, TimeUnit.SECONDS)) }
-                catch (failure: Throwable) { callbackFailure.set(failure) }
-            }
+            var fresh: FilesViewModel? = null
             try {
-                f.store.clear()
-                assertTrue(entered.await(2, TimeUnit.SECONDS))
-                f.store.save(f.second)
-                // Explicit user refresh observes committed B while A's publication is still queued.
-                vm.refresh()
-                await { (vm.state.value.answer as? FilesAnswer.Source)?.text?.contains("Private B") == true }
-                val actorB = requireNotNull(vm.state.value.acceptedContext)
-                assertTrue(f.repository.isActorRetired(actorA))
-                assertFalse(f.repository.isActorRetired(actorB))
-                val count = f.reads.size
-                val retiredCount = retirements.get()
-                f.store.beforePublicationForTesting = {}
-                release.countDown()
-                val published = CountDownLatch(1)
-                f.store.beforePublicationForTesting = { published.countDown() }
-                f.store.save(f.second)
-                await { published.count == 0L }
-                assertNull(callbackFailure.get())
-                assertEquals("queued A notifications do not clear B", retiredCount, retirements.get())
-                assertTrue(vm.state.value.acceptedContext === actorB)
-                assertTrue((vm.state.value.answer as FilesAnswer.Source).text.contains("Private B"))
-                assertEquals("notification handling never issues a stale read", count, f.reads.size)
-            } finally {
-                release.countDown(); f.store.beforePublicationForTesting = {}; subscription.close(); clear(vm)
-            }
+                val result = f.authority.managedReplace(f.second, interruptBeforeAdmission = true)
+                val successor = f.authority.captureSuccessor(result, f.second)
+                val oldReads = f.reads.size
+                vm.refresh(); shadowOf(Looper.getMainLooper()).idle()
+                assertEquals("Original VM cannot read successor credentials", oldReads, f.reads.size)
+                f.authority.enter(successor)
+                val bVm = f.vm().also { fresh = it }
+                await { (bVm.state.value.answer as? FilesAnswer.Source)?.text?.contains("Private B") == true }
+                val actorB = requireNotNull(bVm.state.value.acceptedContext)
+                assertTrue(oldRepository.isActorRetired(actorA)); assertFalse(f.repository.isActorRetired(actorB))
+                val bRetired = AtomicInteger(0)
+                val bSubscription = bVm.onPageRetired { bRetired.incrementAndGet() }
+                try {
+                    val count = f.reads.size
+                    f.authority.retryManagement(result)
+                    val retiredCount = retirements.get()
+                    val published = CountDownLatch(1)
+                    f.store.beforePublicationForTesting = { published.countDown() }
+                    f.authority.recommitMetadata(); await { published.count == 0L }
+                    assertEquals("Queued A never retires B", 0, bRetired.get())
+                    assertEquals(retiredCount, retirements.get())
+                    assertTrue(bVm.state.value.acceptedContext === actorB)
+                    assertTrue((bVm.state.value.answer as FilesAnswer.Source).text.contains("Private B"))
+                    assertEquals("Notifications issue no stale read", count, f.reads.size)
+                    assertNull(vm.state.value.answer)
+                } finally { bSubscription.close() }
+            } finally { subscription.close(); clear(vm); fresh?.let(::clear) }
         }
     }
 
@@ -132,41 +135,33 @@ class FilesEncryptedRetirementTest {
         Fixture().use { f ->
             val vm = f.vm()
             await { vm.state.value.answer is FilesAnswer.Source }
-            val entered = AtomicBoolean(false)
-            val returned = AtomicBoolean(false)
+            val entered = AtomicBoolean(false); val returned = AtomicBoolean(false)
             val old = CompletableDeferred<ApiResult<FilesAnswer>>()
-            f.source = { owner, path ->
-                if (owner === f.first) withContext(NonCancellable) {
-                    entered.set(true)
-                    old.await().also { returned.set(true) }
-                } else f.answer(owner, path)
-            }
+            f.source = { owner, path -> if (owner === f.first) withContext(NonCancellable) {
+                entered.set(true); old.await().also { returned.set(true) }
+            } else f.answer(owner, path) }
+            var fresh: FilesViewModel? = null
             try {
-                vm.refresh()
-                await { entered.get() }
-                f.store.save(f.second)
+                vm.refresh(); await { entered.get() }
+                f.authority.replaceAndEnter(f.second)
                 await { vm.state.value.answer == null && field(vm, "pageContext") == null }
-                val countAfterRetirement = f.reads.size
-                assertEquals("retirement does not dispatch under replacement credentials", 2, countAfterRetirement)
-                vm.refresh()
-                await { (vm.state.value.answer as? FilesAnswer.Source)?.text?.contains("Private B") == true }
-                val actorB = vm.state.value.acceptedContext
-                old.complete(f.answer(f.first, "private.md"))
-                await { returned.get() }
+                assertEquals("Retirement never dispatches under B", 2, f.reads.size)
+                val bVm = f.vm().also { fresh = it }
+                await { (bVm.state.value.answer as? FilesAnswer.Source)?.text?.contains("Private B") == true }
+                val actorB = bVm.state.value.acceptedContext
+                old.complete(f.answer(f.first, "private.md")); await { returned.get() }
                 shadowOf(Looper.getMainLooper()).idle()
-                assertTrue(vm.state.value.acceptedContext === actorB)
-                assertTrue((vm.state.value.answer as FilesAnswer.Source).text.contains("Private B"))
-                assertEquals(3, f.reads.size)
+                assertTrue(bVm.state.value.acceptedContext === actorB)
+                assertTrue((bVm.state.value.answer as FilesAnswer.Source).text.contains("Private B"))
+                assertNull(vm.state.value.answer); assertEquals(3, f.reads.size)
                 assertNull(field(vm, "navigationContext"))
-            } finally { old.complete(f.answer(f.first, "private.md")); clear(vm) }
+            } finally { old.complete(f.answer(f.first, "private.md")); clear(vm); fresh?.let(::clear) }
         }
     }
 
     @Test fun stoppedActivityWipesSourcePreviewDialogAndFindCopiesOnOffMainStoreClear() {
         Fixture().use { f ->
-            val controller = Robolectric.buildActivity(FilesActivity::class.java,
-                FilesActivity.intent(f.app, FilesTarget.Pane("pane"), Scope(), path = "private.md"))
-                .create().start().resume().visible()
+            val controller = f.activity()
             try {
                 val activity = controller.get()
                 val content = activity.findViewById<ViewGroup>(R.id.files_source_content)
@@ -198,7 +193,7 @@ class FilesEncryptedRetirementTest {
                     controller.pause().stop()
                     assertTrue("stopped content really remains owned before retirement", text(content).contains("Private A"))
                     val reads = f.reads.size
-                    Thread { f.store.clear() }.start()
+                    Thread { f.authority.rawReplace(null) }.start()
                     await { callbacks.get() || callbackFailure.get() != null }
                     assertNull(callbackFailure.get())
                     assertNull(vm.state.value.answer)
@@ -220,9 +215,8 @@ class FilesEncryptedRetirementTest {
 
     @Test fun stoppedReplacementWipesOnlyAAndExplicitCurrentBRetryRendersPositiveContent() {
         Fixture().use { f ->
-            val controller = Robolectric.buildActivity(FilesActivity::class.java,
-                FilesActivity.intent(f.app, FilesTarget.Pane("pane"), Scope(), path = "private.md"))
-                .create().start().resume().visible()
+            val controller = f.activity()
+            var freshController: org.robolectric.android.controller.ActivityController<FilesActivity>? = null
             try {
                 val activity = controller.get()
                 val content = activity.findViewById<ViewGroup>(R.id.files_source_content)
@@ -231,18 +225,24 @@ class FilesEncryptedRetirementTest {
                 val actorA = requireNotNull(vm.state.value.acceptedContext)
                 val count = f.reads.size
                 controller.pause().stop()
-                Thread { f.store.save(f.second) }.start()
-                await { content.childCount == 0 && vm.state.value.answer == null }
-                assertEquals(count, f.reads.size)
-                assertTrue(f.repository.isActorRetired(actorA))
+                val result = AtomicReference<SavedCredentialReplacementResult?>()
+                val done = AtomicBoolean(false)
+                Thread { result.set(f.authority.managedReplace(f.second)); done.set(true) }.start()
+                await { done.get() && content.childCount == 0 && vm.state.value.answer == null }
+                assertEquals(count, f.reads.size); assertTrue(f.repositoryFor(actorA).isActorRetired(actorA))
                 controller.start().resume().visible()
                 await { activity.findViewById<View>(R.id.files_retry).visibility == View.VISIBLE }
-                activity.findViewById<View>(R.id.files_retry).performClick()
-                await { text(content).contains("Private B") }
-                assertTrue(vm.state.value.acceptedContext?.let(f.repository::isCurrent) == true)
-                assertEquals(count + 1, f.reads.size)
-                assertFalse(text(content).contains("Private A"))
-            } finally { controller.pause().stop().destroy() }
+                activity.findViewById<View>(R.id.files_retry).performClick(); shadowOf(Looper.getMainLooper()).idle()
+                assertEquals("Original task's retry cannot attach B", count, f.reads.size)
+                assertEquals(0, content.childCount)
+                val successor = f.authority.captureSuccessor(requireNotNull(result.get()), f.second)
+                val b = f.activity(successor).also { freshController = it }.get()
+                val bContent = b.findViewById<ViewGroup>(R.id.files_source_content)
+                await { text(bContent).contains("Private B") }
+                val bVm = field(b, "viewModel") as FilesViewModel
+                assertTrue(bVm.state.value.acceptedContext?.let(f.repository::isCurrent) == true)
+                assertEquals(count + 1, f.reads.size); assertFalse(text(bContent).contains("Private A"))
+            } finally { freshController?.pause()?.stop()?.destroy(); controller.pause().stop().destroy() }
         }
     }
 
@@ -294,46 +294,38 @@ class FilesEncryptedRetirementTest {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         val first = Connection(CollieOrigin("https://files.retirement.fixture/"), "A", "fixture-a")
         val second = Connection(first.origin, "B", "fixture-b")
-        private val cipher = object : SecretCipher {
-            override fun encrypt(plaintext: ByteArray) = CipherEnvelope(byteArrayOf(7), plaintext.map { (it.toInt() xor 0x5a).toByte() }.toByteArray())
-            override fun decrypt(envelope: CipherEnvelope) = envelope.ciphertext.map { (it.toInt() xor 0x5a).toByte() }.toByteArray()
-        }
-        private val preferences = app.getSharedPreferences("files-retirement-${System.nanoTime()}", Context.MODE_PRIVATE)
-        val store = EncryptedConnectionStore(app, cipher, Json, app.container.originValidator, preferences)
         val reads = Collections.synchronizedList(mutableListOf<Connection>())
         var source: suspend (Connection, String) -> ApiResult<FilesAnswer> = { owner, path -> answer(owner, path) }
-        private val api = object : CollieApi by app.container.api {
+        private val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun files(connection: Connection, target: FilesTarget, scope: Scope, path: RelativeFilePath?, dir: RelativeFilePath?, ignored: Boolean): ApiResult<FilesAnswer> {
                 reads.add(connection)
                 return source(connection, path?.value.orEmpty())
             }
             override suspend fun config(connection: Connection, scope: Scope): ApiResult<BridgeConfigResponse> = ApiResult.Failure(ApiFailure.Protocol("temporary fixture failure"))
         }
-        val repository = CollieRepository(api, store, app.container.originValidator)
-        private val oldRepository = app.container.repository
-        private val oldImages = app.container.imageLoader
-        private val images = ScopedImageLoader(repository)
-        init {
-            store.save(first)
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository)
-            app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }.set(app.container, images)
-        }
+        val authority = SavedFilesAuthorityFixture(app, first, api)
+        val repository get() = authority.repository
+        val images get() = authority.images
+        val store get() = authority.store
+        fun repositoryFor(actor: ScopedReadContext) = authority.repositoryFor(actor)
         fun vm() = FilesViewModel(app, repository, FilesTarget.Pane("pane"), Scope(), "", "private.md", false)
+        fun activity(owner: SavedFixtureOwner = authority.owner) : org.robolectric.android.controller.ActivityController<FilesActivity> {
+            val intent = owner.envelope(NavigationTarget(NavigationTargetKind.FILES, Scope(), subjectId = "pane"))
+                .putOn(FilesActivity.intent(app, FilesTarget.Pane("pane"), Scope(), path = "private.md"))
+            val controller = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
+            authority.captureActivity(controller.get(), owner)
+            return controller
+        }
         fun answer(owner: Connection, path: String): ApiResult<FilesAnswer> = ApiResult.Success(
             FilesAnswer.Source("/repo", path, 64, 1.0, false, false, "# Private ${owner.label}\n\nhttps://must-not-open.invalid/secret"), 200)
         fun assertNoOwnerLocksHeld(vm: FilesViewModel) {
-            for ((owner, name) in listOf(store to "persistenceLock", repository to "readAdmissionLock", vm to "custodyLock")) {
+            authority.assertPublicationLocksReleased()
+            for ((owner, name) in listOf(store to "stateLock", repository to "readAdmissionLock", vm to "custodyLock")) {
                 val lock = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
                 assertFalse("retirement callbacks must run outside $name", Thread.holdsLock(lock))
             }
         }
-        override fun close() {
-            store.beforePublicationForTesting = {}
-            images.close()
-            app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, oldRepository)
-            app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }.set(app.container, oldImages)
-            preferences.edit().clear().commit()
-        }
+        override fun close() = authority.close()
     }
 
     private fun field(owner: Any, name: String): Any? = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)

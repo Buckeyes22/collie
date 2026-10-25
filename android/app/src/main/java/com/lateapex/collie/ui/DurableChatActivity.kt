@@ -23,6 +23,7 @@ import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.data.AuthorityInvalidation
 import com.lateapex.collie.data.ScopedReadContext
+import com.lateapex.collie.data.savedServerCustodyRoute
 import com.lateapex.collie.domain.PaneAddress
 import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.AgentStatus
@@ -42,8 +43,9 @@ import java.util.UUID
 
 /** Native Chat surface for Collie's screenless durable-agent pane. It exposes no terminal controls. */
 class DurableChatActivity : AppCompatActivity() {
-    private val repository get() = (application as CollieApplication).container.repository
-    private val imageLoader get() = (application as CollieApplication).container.imageLoader
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
+    private val imageLoader get() = destination.imageLoader
     private lateinit var address: PaneAddress
     private lateinit var paneTitle: String
     private lateinit var status: TextView
@@ -72,14 +74,64 @@ class DurableChatActivity : AppCompatActivity() {
     private var lastAskRender: List<Any?>? = null
     private var screenlessVerified = false
     private var liveReadReady = false
-    private val journal by lazy { com.lateapex.collie.data.DurableIntentJournal(applicationContext) }
+    private val journal by lazy {
+        val container = (application as CollieApplication).container
+        com.lateapex.collie.data.DurableIntentJournal(applicationContext,
+            container.startupCipher("com.lateapex.collie.durable-intents.v1"))
+    }
     private var recoveredIntent: com.lateapex.collie.data.DurableIntentRecord? = null
     private var journalUnreadable = false
+    private var resolutionDialog: androidx.appcompat.app.AlertDialog? = null
+    private var resolutionCapture: ResolutionCapture? = null
+    private var resolutionEpoch = 0L
+    private data class ResolutionCapture(
+        val epoch: Long, val actor: ScopedReadContext,
+        val record: com.lateapex.collie.data.DurableIntentRecord?, val unreadableWitness: String?,
+        val pendingControl: PendingControl?, val pendingAnswer: PendingAnswer?,
+        val recoveredIntent: com.lateapex.collie.data.DurableIntentRecord?, val unreadable: Boolean,
+    )
     private fun owner(actor: ScopedReadContext) = com.lateapex.collie.data.DurableIntentOwner.from(actor.connection, address)
+    private fun readJournal(actor: ScopedReadContext): com.lateapex.collie.data.DurableIntentJournal.Lookup {
+        val route = actor.savedServerCustodyRoute()
+        if (actor.committedServerId != null && route == null) return com.lateapex.collie.data.DurableIntentJournal.Lookup.Unreadable
+        return if (route != null) journal.read(route, owner(actor)) else journal.read(owner(actor))
+    }
+    private fun clearJournal(actor: ScopedReadContext, record: com.lateapex.collie.data.DurableIntentRecord): Boolean {
+        val route = actor.savedServerCustodyRoute()
+        if (actor.committedServerId != null && route == null) return false
+        return repository.acknowledgeLocalCustody(actor) {
+            if (route != null) journal.clear(route, owner(actor), record) else journal.clear(owner(actor), record)
+        }
+    }
+    private fun reserveJournal(actor: ScopedReadContext, action: String, requestId: String, body: String): Boolean {
+        val route = actor.savedServerCustodyRoute()
+        if (actor.committedServerId != null && route == null) return false
+        return repository.acknowledgeLocalCustody(actor) {
+            if (route != null) journal.reserve(route, owner(actor), action, requestId, body)
+                else journal.reserve(owner(actor), action, requestId, body)
+        }
+    }
+    private fun unreadableJournalWitness(actor: ScopedReadContext): String? {
+        val route = actor.savedServerCustodyRoute()
+        if (actor.committedServerId != null && route == null) return null
+        return if (route != null) journal.unreadableWitness(route, owner(actor)) else journal.unreadableWitness(owner(actor))
+    }
+    private fun discardUnreadableJournal(actor: ScopedReadContext, witness: String): Boolean {
+        val route = actor.savedServerCustodyRoute()
+        if (actor.committedServerId != null && route == null) return false
+        return repository.acknowledgeLocalCustody(actor) {
+            if (route != null) journal.discardUnreadable(route, owner(actor), witness) else journal.discardUnreadable(owner(actor), witness)
+        }
+    }
+    private fun retireJournal(actor: ScopedReadContext) {
+        val route = actor.savedServerCustodyRoute()
+        if (route != null) journal.retire(route)
+        else if (actor.committedServerId == null) journal.retire(owner(actor))
+    }
     private fun unsettled(): Boolean = pendingControl != null || pendingAnswer != null || recoveredIntent != null || journalUnreadable
     private fun recoverJournal(actor: ScopedReadContext) {
         if (busy || pendingControl != null || pendingAnswer != null) return
-        when (val record = journal.read(owner(actor))) {
+        when (val record = readJournal(actor)) {
             com.lateapex.collie.data.DurableIntentJournal.Lookup.Empty -> { recoveredIntent = null; journalUnreadable = false }
             is com.lateapex.collie.data.DurableIntentJournal.Lookup.Pending -> {
                 recoveredIntent = record.record
@@ -89,11 +141,70 @@ class DurableChatActivity : AppCompatActivity() {
             com.lateapex.collie.data.DurableIntentJournal.Lookup.Unreadable -> { journalUnreadable = true; showNotice(getString(R.string.durable_chat_unknown)) }
         }
     }
-    private fun settled(actor: ScopedReadContext, requestId: String) {
-        journal.clear(owner(actor), requestId)
-        if (recoveredIntent?.requestId == requestId) recoveredIntent = null
+    private fun settled(actor: ScopedReadContext, record: com.lateapex.collie.data.DurableIntentRecord) {
+        if (!clearJournal(actor, record)) {
+            journalUnreadable = true
+            showNotice(getString(R.string.durable_chat_unknown))
+            return
+        }
+        if (recoveredIntent == record) recoveredIntent = null
     }
     private lateinit var abandonButton: MaterialButton
+
+    private fun dismissResolutionDialog() {
+        resolutionEpoch++
+        resolutionCapture = null
+        val dialog = resolutionDialog
+        resolutionDialog = null
+        dialog?.setOnDismissListener(null)
+        dialog?.window?.decorView?.let(::wipePluginViews)
+        dialog?.dismiss()
+    }
+
+    private fun showResolutionDialog() {
+        if (resolutionDialog?.isShowing == true || busy || !liveReadReady ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val actor = currentActor?.takeIf(repository::isCurrent) ?: return
+        val record = (readJournal(actor) as? com.lateapex.collie.data.DurableIntentJournal.Lookup.Pending)?.record
+        val unreadableWitness = if (record == null) unreadableJournalWitness(actor) else null
+        if (record == null && unreadableWitness == null) return
+        val epoch = ++resolutionEpoch
+        resolutionCapture = ResolutionCapture(epoch, actor, record, unreadableWitness,
+            pendingControl, pendingAnswer, recoveredIntent, journalUnreadable)
+        lateinit var dialog: androidx.appcompat.app.AlertDialog
+        dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setMessage(destination.ownerDisplayName?.let { "${getString(R.string.durable_chat_resolve_unknown_detail)}\n\n$it" }
+                ?: getString(R.string.durable_chat_resolve_unknown_detail))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.durable_chat_resolve_unknown) { _, _ ->
+                val capture = resolutionCapture?.takeIf { it.epoch == epoch && resolutionEpoch == epoch }
+                    ?: return@setPositiveButton
+                if (resolutionDialog !== dialog || !dialog.isShowing || busy || !liveReadReady ||
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || currentActor !== capture.actor ||
+                    !repository.isCurrent(capture.actor) || pendingControl !== capture.pendingControl ||
+                    pendingAnswer !== capture.pendingAnswer || recoveredIntent != capture.recoveredIntent ||
+                    journalUnreadable != capture.unreadable) return@setPositiveButton
+                val acknowledged = if (capture.record != null) clearJournal(capture.actor, capture.record)
+                    else capture.unreadableWitness?.let { discardUnreadableJournal(capture.actor, it) } == true
+                if (!acknowledged) return@setPositiveButton
+                pendingControl = null
+                pendingAnswer = null
+                recoveredIntent = null
+                journalUnreadable = false
+                updateControls()
+                updateAskCards()
+            }.create()
+        resolutionDialog = dialog
+        dialog.setOnDismissListener {
+            if (resolutionDialog === dialog) {
+                resolutionEpoch++
+                resolutionCapture = null
+                resolutionDialog = null
+            }
+            dialog.window?.decorView?.let(::wipePluginViews)
+        }
+        dialog.show()
+    }
 
     private data class PendingControl(
         val request: DurableControlRequest,
@@ -110,17 +221,26 @@ class DurableChatActivity : AppCompatActivity() {
         val optionId: String,
         val actor: ScopedReadContext,
     )
+    private var originalActor: ScopedReadContext? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind !in setOf(NavigationTargetKind.PANE, NavigationTargetKind.AGENT)) { destination.showUnavailable(this); return }
         window.prepareEdgeToEdgeContent()
-        address = PaneAddress(
-            Scope(
-                host = intent.getStringExtra(EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
-                session = intent.getStringExtra(EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty),
-            ),
-            intent.getStringExtra(EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty) ?: run { finish(); return },
+        val addressedPane = (if (addressed != null) addressed.subjectId else intent.getStringExtra(EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty))
+            ?: run { destination.showUnavailable(this); return }
+        val addressedScope = addressed?.scope ?: Scope(
+            host = intent.getStringExtra(EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
+            session = intent.getStringExtra(EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty),
         )
+        address = PaneAddress(
+            addressedScope,
+            addressedPane,
+        )
+        originalActor = repository.readContext(address.scope, address.paneId)
+        if (originalActor == null || !repository.isCurrent(originalActor!!)) { destination.showUnavailable(this); return }
         paneTitle = intent.getStringExtra(EXTRA_TITLE)?.trim()?.takeIf(String::isNotEmpty) ?: getString(R.string.durable_chat_title)
         setContentView(buildContent())
         window.applySafeContentInsets(findViewById(ROOT_ID))
@@ -128,7 +248,8 @@ class DurableChatActivity : AppCompatActivity() {
         retirement = repository.onReadContextRetired { event ->
             val observed = currentActor
             if (event.affects(observed)) acknowledgeChatRetirement {
-                if (observed != null && event.reason in setOf(AuthorityInvalidation.CONNECTION_CHANGED, AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) journal.retire(owner(observed))
+                dismissResolutionDialog()
+                if (observed != null && event.reason in setOf(AuthorityInvalidation.CONNECTION_CHANGED, AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) retireJournal(observed)
                 recoveredIntent = null
                 journalUnreadable = false
                 busy = false
@@ -144,8 +265,8 @@ class DurableChatActivity : AppCompatActivity() {
                 notice = null
                 renderer = null
                 lastAskRender = null
-                askCards.removeAllViews()
-                turns.removeAllViews()
+                wipePluginViews(askCards)
+                wipePluginViews(turns)
                 showNotice(getString(R.string.durable_chat_unavailable))
                 updateControls()
                 if (event.reason in setOf(AuthorityInvalidation.CONNECTION_CHANGED, AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) finish()
@@ -167,6 +288,7 @@ class DurableChatActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        dismissResolutionDialog()
         liveReadReady = false
         updateControls()
         updateAskCards()
@@ -174,6 +296,7 @@ class DurableChatActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        dismissResolutionDialog()
         retirement?.close()
         retirement = null
         renderer = null
@@ -194,7 +317,7 @@ class DurableChatActivity : AppCompatActivity() {
                 contentDescription = getString(R.string.navigate_back)
             })
             addView(TextView(this@DurableChatActivity).apply {
-                text = paneTitle
+                text = destination.ownerDisplayName?.let { "$paneTitle · $it" } ?: paneTitle
                 textSize = 20f
                 setPadding(dp(12), 0, 0, 0)
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -211,7 +334,10 @@ class DurableChatActivity : AppCompatActivity() {
             setText(R.string.pane_action_history)
             setOnClickListener {
                 val actor = currentActor ?: return@setOnClickListener
-                if (liveReadReady && repository.isCurrent(actor)) startActivity(HistoryActivity.intent(this@DurableChatActivity, address, paneTitle, "durable"))
+                if (liveReadReady && repository.isCurrent(actor)) {
+                    val child = HistoryActivity.intent(this@DurableChatActivity, address, paneTitle, "durable")
+                    startActivity(destination.putOn(child, NavigationTarget(NavigationTargetKind.HISTORY, address.scope, subjectId = address.paneId)))
+                }
             }
         })
         askCards = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -253,26 +379,7 @@ class DurableChatActivity : AppCompatActivity() {
         abandonButton = MaterialButton(this).apply {
             setText(R.string.durable_chat_resolve_unknown)
             isVisible = false
-            setOnClickListener {
-                androidx.appcompat.app.AlertDialog.Builder(this@DurableChatActivity)
-                    .setMessage(R.string.durable_chat_resolve_unknown_detail)
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(R.string.durable_chat_resolve_unknown) { _, _ ->
-                        if (busy || !liveReadReady || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@setPositiveButton
-                        val actor = currentActor?.takeIf(repository::isCurrent) ?: return@setPositiveButton
-                        if (journalUnreadable) {
-                            if (!journal.discardUnreadable(owner(actor))) return@setPositiveButton
-                            journalUnreadable = false
-                        }
-                        val requestId = pendingControl?.request?.requestId ?: pendingAnswer?.request?.requestId ?: recoveredIntent?.requestId
-                        if (requestId != null && !journal.clear(owner(actor), requestId)) return@setPositiveButton
-                        pendingControl = null
-                        pendingAnswer = null
-                        recoveredIntent = null
-                        updateControls()
-                        updateAskCards()
-                    }.show()
-            }
+            setOnClickListener { showResolutionDialog() }
         }
         root.addView(abandonButton)
         composer.addTextChangedListener(object : android.text.TextWatcher {
@@ -286,7 +393,7 @@ class DurableChatActivity : AppCompatActivity() {
     }
 
     private suspend fun refresh() {
-        val actor = repository.readContext(address.scope, address.paneId) ?: return
+        val actor = originalActor?.takeIf(repository::isCurrent) ?: return
         val snapshot = repository.snapshot(address.scope, actor)
         if (snapshot !is ApiResult.Success) {
             liveReadReady = false
@@ -350,6 +457,10 @@ class DurableChatActivity : AppCompatActivity() {
         pane.host == address.scope.host && pane.session == address.scope.session
 
     private fun updateAskCards() {
+        // A refused destination returns before buildContent(), but Android still delivers the
+        // normal stop callbacks for that Activity. Do not turn refusal into an owner re-read or
+        // touch view fields that were never initialized.
+        if (!::askCards.isInitialized) return
         val pane = currentPane
         val actor = currentActor
         val asks = pane?.asks.orEmpty()
@@ -357,7 +468,7 @@ class DurableChatActivity : AppCompatActivity() {
         val renderKey = listOf(asks, existingPending?.request, pendingControl?.request, recoveredIntent, journalUnreadable, busy, liveReadReady, actor?.key, lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         if (lastAskRender == renderKey) return
         lastAskRender = renderKey
-        askCards.removeAllViews()
+        wipePluginViews(askCards)
         if (asks.isEmpty()) return
         for (ask in asks) {
             val card = LinearLayout(this).apply {
@@ -399,7 +510,7 @@ class DurableChatActivity : AppCompatActivity() {
     private fun renderEntries(actor: ScopedReadContext) {
         if (renderedEntries == entries) return
         val wasAtBottom = scroll.getChildAt(0)?.let { scroll.scrollY + scroll.height >= it.height - dp(32) } ?: true
-        turns.removeAllViews()
+        wipePluginViews(turns)
         val renderer = HistoryTurnRenderer(
             this,
             "durable",
@@ -467,8 +578,11 @@ class DurableChatActivity : AppCompatActivity() {
 
     private fun performControl(intent: PendingControl) {
         if (!liveReadReady || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || busy || !repository.isCurrent(intent.actor)) return
-        if (!journal.reserve(owner(intent.actor), if (intent.stop) "abort" else "send", intent.request.requestId,
-            kotlinx.serialization.json.Json.encodeToString(DurableControlRequest.serializer(), intent.request))) {
+        val action = if (intent.stop) "abort" else "send"
+        val body = kotlinx.serialization.json.Json.encodeToString(DurableControlRequest.serializer(), intent.request)
+        val receipt = com.lateapex.collie.data.DurableIntentRecord(owner(intent.actor), action, intent.request.requestId,
+            body, intent.actor.savedServerCustodyRoute())
+        if (!reserveJournal(intent.actor, action, intent.request.requestId, body)) {
             recoverJournal(intent.actor); updateControls(); return
         }
         busy = true
@@ -487,11 +601,11 @@ class DurableChatActivity : AppCompatActivity() {
             if (!repository.isCurrent(intent.actor)) return@launch
             busy = false
             val uncertain = when (result) {
-                is ApiResult.Success -> result.value.outcome in setOf("unknown", "maybe-applied")
+                is ApiResult.Success -> !result.value.valid(answer = false, status = result.status) || result.value.outcome in setOf("unknown", "maybe-applied")
                 is ApiResult.Failure -> result.error.mutationOutcomeUnknown()
                 is ApiResult.NotModified -> true
             }
-            if (!uncertain) settled(intent.actor, intent.request.requestId)
+            if (!uncertain) settled(intent.actor, receipt)
             var refreshAfter = false
             when (result) {
                 is ApiResult.Success -> {
@@ -575,8 +689,10 @@ class DurableChatActivity : AppCompatActivity() {
 
     private fun performAnswer(intent: PendingAnswer) {
         if (!liveReadReady || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || busy || !repository.isCurrent(intent.actor)) return
-        if (!journal.reserve(owner(intent.actor), "answer", intent.request.requestId,
-            kotlinx.serialization.json.Json.encodeToString(DurableAnswerRequest.serializer(), intent.request))) {
+        val body = kotlinx.serialization.json.Json.encodeToString(DurableAnswerRequest.serializer(), intent.request)
+        val receipt = com.lateapex.collie.data.DurableIntentRecord(owner(intent.actor), "answer", intent.request.requestId,
+            body, intent.actor.savedServerCustodyRoute())
+        if (!reserveJournal(intent.actor, "answer", intent.request.requestId, body)) {
             recoverJournal(intent.actor); updateAskCards(); updateControls(); return
         }
         busy = true
@@ -595,11 +711,11 @@ class DurableChatActivity : AppCompatActivity() {
             if (!repository.isCurrent(intent.actor)) return@launch
             busy = false
             val uncertain = when (result) {
-                is ApiResult.Success -> result.value.outcome in setOf("unknown", "maybe-applied")
+                is ApiResult.Success -> !result.value.valid(answer = true, status = result.status) || result.value.outcome in setOf("unknown", "maybe-applied")
                 is ApiResult.Failure -> result.error.mutationOutcomeUnknown()
                 is ApiResult.NotModified -> true
             }
-            if (!uncertain) settled(intent.actor, intent.request.requestId)
+            if (!uncertain) settled(intent.actor, receipt)
             var refreshAfter = false
             when (result) {
                 is ApiResult.Success -> {

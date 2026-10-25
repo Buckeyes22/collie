@@ -51,6 +51,12 @@ import org.robolectric.shadows.ShadowSystemClock
 @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 @RunWith(RobolectricTestRunner::class)
 class PaneActivityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test
     fun ompMultiCardShowsCheckedRowsAndKeepsUnmeasuredCustomAnswerOutOfToggleActions() {
         val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("omp:multi", "omp"))
@@ -153,7 +159,7 @@ class PaneActivityTest {
             override fun clear() { connection.value = null }
         }
         var fileReads = 0
-        val api = object : com.lateapex.collie.network.CollieApi by app.container.api {
+        val api = object : com.lateapex.collie.network.CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun config(connection: com.lateapex.collie.domain.Connection) =
                 com.lateapex.collie.network.ApiResult.Success(com.lateapex.collie.network.BridgeConfigResponse(control = com.lateapex.collie.network.ControlCapabilityResponse(mapOf("filesDiscovery" to true))), 200)
             override suspend fun pane(
@@ -187,12 +193,11 @@ class PaneActivityTest {
                 com.lateapex.collie.network.FilesExistAnswer(paths.map { it.value }.filter { it == "src/Main.kt" }.toSet()), 200,
             )
         }
-        val repository = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
-        val original = app.container.repository
-        val repositoryField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        repositoryField.set(app.container, repository)
+        val responseFixture = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
+        legacyActivityFixture.installRepository(responseFixture)
         val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("printed:pane")).create().visible()
         val activity = controller.get()
+        val repository = ActivityServerDestination.retain(activity, app.container).repository
         try {
             assertTrue(kotlinx.coroutines.runBlocking { repository.readPane(com.lateapex.collie.domain.PaneAddress(com.lateapex.collie.domain.Scope(), "printed:pane"), 100) } is com.lateapex.collie.network.ApiResult.Success)
             val accepted = requireNotNull(repository.readContext(com.lateapex.collie.domain.Scope(), "printed:pane"))
@@ -243,7 +248,6 @@ class PaneActivityTest {
             assertEquals(12, opened.getIntExtra("files_line", 0))
         } finally {
             controller.destroy()
-            repositoryField.set(app.container, original)
         }
     }
 
@@ -771,8 +775,6 @@ class PaneActivityTest {
 
     private class PrintedPaneFixture : AutoCloseable {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        private val original = app.container.repository
-        private val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
         private val connection = com.lateapex.collie.domain.Connection(com.lateapex.collie.domain.CollieOrigin("https://printed.fixture/"), "phone", "token")
         private val store = object : com.lateapex.collie.data.ConnectionStore {
             override val connection = kotlinx.coroutines.flow.MutableStateFlow<com.lateapex.collie.domain.Connection?>(this@PrintedPaneFixture.connection)
@@ -844,9 +846,10 @@ class PaneActivityTest {
                 return com.lateapex.collie.network.ApiResult.Success(com.lateapex.collie.network.FilesExistAnswer(paths.map { it.value }.filter { it in existingFiles }.toSet()), 200)
             }
         }
-        val repository = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
-        init { field.set(app.container, repository) }
-        override fun close() { field.set(app.container, original) }
+        private val responseFixture = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
+        private val routing = LegacyActivityFixture(app).apply { installRepository(responseFixture) }
+        val repository get() = requireNotNull(LegacyFixtureDependencies.repository(app.container, routing.owner))
+        override fun close() { routing.close(); responseFixture.dispose() }
     }
 
     @Test
@@ -859,7 +862,7 @@ class PaneActivityTest {
             override fun clear() { connection.value = null }
         }
         var uploads = 0
-        val api = object : com.lateapex.collie.network.CollieApi by app.container.api {
+        val api = object : com.lateapex.collie.network.CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun snapshot(connection: com.lateapex.collie.domain.Connection, scope: com.lateapex.collie.domain.Scope) =
                 com.lateapex.collie.network.ApiResult.Success(com.lateapex.collie.network.SnapshotResponse("connected",
                     agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(),
@@ -870,12 +873,11 @@ class PaneActivityTest {
                 return com.lateapex.collie.network.ApiResult.Success(com.lateapex.collie.network.UploadResponse(true, "/new/upload.png"), 200)
             }
         }
-        val repository = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
-        val original = app.container.repository
-        val repositoryField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        repositoryField.set(app.container, repository)
+        val responseFixture = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
+        val originalOwner = legacyActivityFixture.installRepository(responseFixture)
         val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("picker:pane")).create()
         val activity = controller.get()
+        val repository = ActivityServerDestination.retain(activity, app.container).repository
         fun field(name: String) = PaneActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
         fun launch(name: String, target: PaneActivity = activity) = PaneActivity::class.java.getDeclaredMethod(name)
             .apply { isAccessible = true }.invoke(target)
@@ -889,21 +891,24 @@ class PaneActivityTest {
             assertNotNull(permissionContext.get(activity))
             assertTrue(field("imagePickerOutstanding").getBoolean(activity))
             assertTrue(field("microphonePermissionOutstanding").getBoolean(activity))
-            store.save(com.lateapex.collie.domain.Connection(initial.origin, initial.label, "replacement-token"))
-            kotlinx.coroutines.runBlocking { repository.snapshot() }
-            assertTrue(repository.writesAllowed(com.lateapex.collie.domain.Scope(), "picker:pane"))
+            val replacementConnection = com.lateapex.collie.domain.Connection(initial.origin, initial.label, "replacement-token")
+            val replaced = originalOwner.replaceCredential(replacementConnection)
+            assertTrue(replaced.mutation is com.lateapex.collie.data.RegistryMutationResult.Committed)
+            val successor = LegacyFixtureDependencies.captureCommittedSuccessor(
+                app.container, originalOwner, replaced, replacementConnection, api,
+            )
+            assertFalse("The original lane cannot reacquire successor write authority",
+                repository.writesAllowed(com.lateapex.collie.domain.Scope(), "picker:pane"))
             assertNull(pickerContext.get(activity))
             assertNull(permissionContext.get(activity))
-            // The external system still owns the old callback slots despite replacement Live admission.
+            // The external system still owns the original callbacks after that lane retires.
             launch("launchImagePicker")
             launch("requestMicrophonePermission")
             assertNull(pickerContext.get(activity))
             assertNull(permissionContext.get(activity))
             assertTrue(field("imagePickerOutstanding").getBoolean(activity))
             assertTrue(field("microphonePermissionOutstanding").getBoolean(activity))
-            render(activity, PaneUiState(loading = false, canWrite = true,
-                pane = PaneReadResponse("picker:pane", "replacement output", false, 1), composerReady = true))
-            // Invoke the same callback registered with ActivityResultRegistry, after new Live admission.
+            // Deliver the old system callbacks while a successor exists in the registry.
             PaneActivity::class.java.getDeclaredMethod("onImagePicked", android.net.Uri::class.java)
                 .apply { isAccessible = true }.invoke(activity, android.net.Uri.parse("content://fixture/old-image"))
             PaneActivity::class.java.getDeclaredMethod("onMicrophonePermissionResult", Boolean::class.javaPrimitiveType)
@@ -913,15 +918,28 @@ class PaneActivityTest {
             assertNull(field("recordingContext").get(activity))
             assertFalse(PaneActivity::class.java.getDeclaredField("composerMediaBusy").apply { isAccessible = true }.getBoolean(activity))
             assertEquals(0, uploads)
-            assertEquals("replacement output", (PaneActivity::class.java.getDeclaredField("currentState")
-                .apply { isAccessible = true }.get(activity) as PaneUiState).pane?.text)
+            assertNull("Old callbacks cannot paint successor output", (PaneActivity::class.java.getDeclaredField("currentState")
+                .apply { isAccessible = true }.get(activity) as PaneUiState).pane)
 
-            // Rotation saves only outstanding latches; callbacks must not regain sensitive actor custody.
-            launch("launchImagePicker")
-            launch("requestMicrophonePermission")
+            // A deliberate B screen has its own B destination witness. An A screen's saved
+            // witness must never restore against B. Rotate unchanged B with outstanding slots:
+            // the latches survive, but callbacks cannot regain sensitive actor custody.
+            controller.destroy()
+            val successorIntent = successor.envelope(NavigationTarget(
+                NavigationTargetKind.PANE, subjectId = "picker:pane",
+            )).putOn(paneIntent("picker:pane"))
+            val fresh = Robolectric.buildActivity(PaneActivity::class.java, successorIntent).create()
+            val successorRepository = ActivityServerDestination.retain(fresh.get(), app.container).repository
+            assertTrue(kotlinx.coroutines.runBlocking { successorRepository.snapshot() } is
+                com.lateapex.collie.network.ApiResult.Success)
+            assertTrue(successorRepository.writesAllowed(com.lateapex.collie.domain.Scope(), "picker:pane"))
+            render(fresh.get(), PaneUiState(loading = false, canWrite = true,
+                pane = PaneReadResponse("picker:pane", "replacement output", false, 1), composerReady = true))
+            launch("launchImagePicker", fresh.get())
+            launch("requestMicrophonePermission", fresh.get())
             val saved = Bundle()
-            controller.saveInstanceState(saved).destroy()
-            val recreated = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("picker:pane")).create(saved)
+            fresh.saveInstanceState(saved).destroy()
+            val recreated = Robolectric.buildActivity(PaneActivity::class.java, successorIntent).create(saved)
             try {
                 val replacement = recreated.get()
                 assertTrue(field("imagePickerOutstanding").getBoolean(replacement))
@@ -941,7 +959,7 @@ class PaneActivityTest {
             } finally { recreated.destroy() }
         } finally {
             if (!activity.isDestroyed) controller.destroy()
-            repositoryField.set(app.container, original)
+            responseFixture.dispose()
         }
     }
 
@@ -954,21 +972,24 @@ class PaneActivityTest {
             override fun save(connection: com.lateapex.collie.domain.Connection) { this.connection.value = connection }
             override fun clear() { connection.value = null }
         }
-        val repository = com.lateapex.collie.data.CollieRepository(app.container.api, store, app.container.originValidator)
-        val original = app.container.repository
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        field.set(app.container, repository)
+        val responseFixture = com.lateapex.collie.data.CollieRepository(
+            com.lateapex.collie.network.UnavailableFixtureApi, store, app.container.originValidator,
+        )
+        val originalOwner = legacyActivityFixture.installRepository(responseFixture)
         try {
             val intent = paneIntent("custody:restore")
             val controller = Robolectric.buildActivity(PaneActivity::class.java, intent).create().start()
             controller.get().acceptUploadForTest("/private/old-upload.png")
             val saved = Bundle()
             controller.saveInstanceState(saved).stop().destroy()
-            store.save(com.lateapex.collie.domain.Connection(initial.origin, initial.label, "replacement-token"))
+            val replacement = com.lateapex.collie.domain.Connection(initial.origin, initial.label, "replacement-token")
+            assertTrue(originalOwner.replaceCredential(replacement).mutation is
+                com.lateapex.collie.data.RegistryMutationResult.Committed)
             val recreated = Robolectric.buildActivity(PaneActivity::class.java, intent).create(saved)
+            assertFalse(ActivityServerDestination.retain(recreated.get(), app.container).hasLane)
             assertEquals("draft", recreated.get().outgoingReplyForTest("draft"))
             recreated.destroy()
-        } finally { field.set(app.container, original) }
+        } finally { responseFixture.dispose() }
     }
 
     @Test
@@ -980,10 +1001,13 @@ class PaneActivityTest {
             override fun save(connection: com.lateapex.collie.domain.Connection) { this.connection.value = connection }
             override fun clear() { connection.value = null }
         }
-        val repository = com.lateapex.collie.data.CollieRepository(app.container.api, store, app.container.originValidator)
-        val original = app.container.repository
-        val repositoryField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        repositoryField.set(app.container, repository)
+        val responseFixture = com.lateapex.collie.data.CollieRepository(
+            com.lateapex.collie.network.UnavailableFixtureApi, store, app.container.originValidator,
+        )
+        val originalOwner = legacyActivityFixture.installRepository(responseFixture)
+        app.container.serverRuntimeManager.awaitQueuedReconciliationForTesting()
+        val originalRuntime = requireNotNull(app.container.serverRuntimeManager.find(originalOwner.serverId))
+        assertEquals(originalOwner.credentialIncarnation, originalRuntime.owner.credentialIncarnation)
         val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("custody:pane")).create()
         val activity = controller.get()
         fun field(name: String) = PaneActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
@@ -997,7 +1021,8 @@ class PaneActivityTest {
             val generation = field("terminalRenderGeneration").getLong(activity)
             field("paneActionInFlight").setBoolean(activity, true)
             field("tabCreateInFlight").setBoolean(activity, true)
-            kotlinx.coroutines.runBlocking { repository.disconnect() }
+            val removed = originalOwner.remove()
+            assertTrue("Exact original removal must complete: $removed", removed is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
             // No Looper drain: copied custody must retire before a delayed collector/render can run.
             for (name in listOf("lastRawText", "latestRawText", "renderedTerminalText")) assertEquals("", field(name).get(activity))
             for (name in listOf("pendingAttachment", "pendingAttachmentThumb", "pendingTerminalText", "lastRenderedState")) assertNull(field(name).get(activity))
@@ -1016,7 +1041,6 @@ class PaneActivityTest {
             assertEquals("draft", activity.outgoingReplyForTest("draft"))
         } finally {
             controller.destroy()
-            repositoryField.set(app.container, original)
         }
     }
 
@@ -1706,7 +1730,7 @@ class PaneActivityTest {
         normal.pause().saveInstanceState(normalState).stop().destroy()
         val reconstructedNormal = Robolectric.buildActivity(
             PaneActivity::class.java,
-            paneIntent("recreate-reply:pane"),
+            Intent(normal.get().intent),
         ).create(normalState).get()
 
         assertEquals(
@@ -1730,7 +1754,7 @@ class PaneActivityTest {
 
         val reconstructedDirect = Robolectric.buildActivity(
             PaneActivity::class.java,
-            paneIntent("recreate-direct:pane"),
+            Intent(direct.get().intent),
         ).create(directState).get()
         val recreatedInput = reconstructedDirect.findViewById<DirectTypingEditText>(R.id.reply_input)
         assertFalse(recreatedInput.directTypingEnabled)
@@ -2050,7 +2074,10 @@ class PaneActivityTest {
             invoke(activity, PaneUiState(loading = false, panes = panes))
         }
 
-        assertEquals("project › build", activity.findViewById<TextView>(R.id.pane_title).text.toString())
+        val destination = ActivityServerDestination.retain(activity, (activity.application as com.lateapex.collie.CollieApplication).container)
+        val expectedTitle = "${destination.ownerDisplayName} · project › build"
+        assertEquals(expectedTitle, activity.findViewById<TextView>(R.id.pane_title).text.toString())
+        assertEquals(expectedTitle, activity.findViewById<TextView>(R.id.pane_title).contentDescription)
         assertEquals("p1", activity.findViewById<TextView>(R.id.pane_discriminator).text.toString())
         assertEquals(View.GONE, activity.findViewById<View>(R.id.pane_cwd).visibility)
     }
@@ -2197,7 +2224,13 @@ class PaneActivityTest {
             isAccessible = true
             get(activity) as String
         }
-        assertEquals("this is ordinary input", NativePreferences(activity).paneDraft(draftKey))
+        val exactRepository = ActivityServerDestination.retain(activity,
+            (activity.application as CollieApplication).container).repository
+        val exactDraft = requireNotNull(exactRepository.localDraftCustody(
+            com.lateapex.collie.domain.PaneAddress(com.lateapex.collie.domain.Scope(), "password-dismiss:pane")))
+        assertEquals(draftKey, exactDraft.key)
+        assertEquals("this is ordinary input", NativePreferences(activity).paneDraft(
+            exactDraft.key, exactDraft.owner, exactDraft.scope, exactDraft.localIdentity))
 
         PaneActivity::class.java.getDeclaredMethod("render", PaneUiState::class.java).apply {
             isAccessible = true
@@ -2280,12 +2313,17 @@ class PaneActivityTest {
         )
 
         val home = shadowOf(activity).nextStartedActivity
-        assertEquals(MainActivity::class.java.name, home.component?.className)
+        assertEquals(DashboardActivity::class.java.name, home.component?.className)
         assertTrue(home.flags and Intent.FLAG_ACTIVITY_CLEAR_TOP != 0)
         assertTrue(home.flags and Intent.FLAG_ACTIVITY_SINGLE_TOP != 0)
         assertEquals("Pane closed", ShadowToast.getTextOfLatestToast())
-        assertEquals("peer-1", activity.repositoryForTest().selectedScope.value.host)
-        assertEquals("work", activity.repositoryForTest().selectedScope.value.session)
+        val destination = ActivityServerDestination.retain(activity, (activity.application as com.lateapex.collie.CollieApplication).container)
+        assertEquals("peer-1", destination.repository.selectedScope.value.host)
+        assertEquals("work", destination.repository.selectedScope.value.session)
+        val returned = (ServerNavigationEnvelope.fromIntent(home) as NavigationDecodeResult.Valid).envelope
+        assertEquals(destination.serverId, returned.serverId)
+        assertEquals(destination.credentialIncarnation, returned.expectedCredentialIncarnation)
+        assertEquals(com.lateapex.collie.domain.Scope("peer-1", "work"), returned.target.scope)
         assertTrue(activity.isFinishing)
     }
 
@@ -2329,7 +2367,7 @@ class PaneActivityTest {
 
         render(activity, PaneUiState(loading = false, topologyKnown = true, panes = emptyList()))
 
-        assertEquals(MainActivity::class.java.name, shadowOf(activity).nextStartedActivity.component?.className)
+        assertEquals(DashboardActivity::class.java.name, shadowOf(activity).nextStartedActivity.component?.className)
         assertTrue(activity.isFinishing)
     }
 
@@ -2346,7 +2384,7 @@ class PaneActivityTest {
         val recreated = Robolectric.buildActivity(PaneActivity::class.java, intent).create(savedState).get()
         render(recreated, PaneUiState(loading = false, topologyKnown = true, panes = emptyList()))
 
-        assertEquals(MainActivity::class.java.name, shadowOf(recreated).nextStartedActivity.component?.className)
+        assertEquals(DashboardActivity::class.java.name, shadowOf(recreated).nextStartedActivity.component?.className)
         assertTrue(recreated.isFinishing)
     }
 
@@ -2749,7 +2787,9 @@ class PaneActivityTest {
         }
     }
 
-    private fun PaneActivity.repositoryForTest() = (application as com.lateapex.collie.CollieApplication).container.repository
+    private fun PaneActivity.repositoryForTest() = ActivityServerDestination.retain(
+        this, (application as com.lateapex.collie.CollieApplication).container,
+    ).repository
 
     private fun sheetButton(dialog: CollieBottomSheetDialog, label: String): MaterialButton =
         descendants(requireNotNull(dialog.findViewById<View>(R.id.collie_sheet_content)))

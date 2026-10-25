@@ -41,6 +41,8 @@ import java.util.UUID
 /** Real operator launcher / published API only. External process death is a separate two-phase run. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalLaunchAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val args get() = InstrumentationRegistry.getArguments()
     private data class Live(val app: CollieApplication, val scope: Scope, val owner: String)
@@ -56,8 +58,8 @@ class PhysicalLaunchAcceptanceTest {
         assertEquals("Only the declared harmless operator launcher is permitted", LABEL, required("liveLauncherName"))
         assertEquals("Only the task-owned fixture folder is permitted", ROOT, required("liveRepoPath"))
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
-        val repository = app.container.repository
-        val connection = app.container.connectionStore.connection.value
+        val repository = PhysicalFixturePaths.repository(app)
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("Preserve the existing live pairing", connection?.isPaired == true)
         assertEquals(app.container.originValidator.requireValid(requireNotNull(origin)), connection?.origin)
         val scope = Scope(args.getString("liveHost")?.takeIf(String::isNotBlank), args.getString("liveSession")?.takeIf(String::isNotBlank))
@@ -80,17 +82,18 @@ class PhysicalLaunchAcceptanceTest {
             assertTrue(repository.isCurrent(actor))
             test(Live(app, scope, owner))
         } finally {
-            assertSame("Acceptance must retain the original paired connection", connection, app.container.connectionStore.connection.value)
+            assertSame("Acceptance must retain the original paired connection", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
             instrumentation.runOnMainSync { repository.selectSubject(previousScope, previousSubject) }
         }
     }
 
     @Test fun nativeConfiguredLaunchCreatesExactlyOnePaneAcrossActivityRecreation() = withLive { live ->
-        assertTrue("Resolve earlier uncertainty before starting another launch", live.app.container.repository.unresolvedLaunchIntents(live.scope).isEmpty())
+        assertTrue("Resolve earlier uncertainty before starting another launch", PhysicalFixturePaths.repository(live.app).unresolvedLaunchIntents(live.scope).isEmpty())
         val beforePanes = panes(live).map { it.paneId }.toSet()
-        val beforeIds = live.app.container.launchIntentStore.all().map { it.intent.requestId }.toSet()
-        ActivityScenario.launch<NewActivity>(NewActivity.intent(live.app, live.scope)).use { scenario ->
+        val beforeIds = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).map { it.intent.requestId }.toSet()
+        ActivityScenario.launch<NewActivity>(newIntent(live)).use { scenario ->
             chooseLauncher(scenario)
+            scenario.onActivity { assertNewOwner(live, it) }
             scenario.recreate() // Rotation/recreation coverage; this is expressly not process death.
             waitFor("Recreated New screen must retain the actual selected launcher") {
                 var selected = false
@@ -101,6 +104,7 @@ class PhysicalLaunchAcceptanceTest {
             val paneActivity = awaitPane()
             try {
                 val createdId = requireNotNull(paneActivity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID))
+                assertPaneOwner(live, paneActivity, createdId)
                 val record = newRecord(live, beforeIds, LaunchIntentState.succeeded)
                 assertFrozen(live, record)
                 assertOneNewPane(live, beforePanes, createdId)
@@ -115,11 +119,12 @@ class PhysicalLaunchAcceptanceTest {
     /** Parent must hold only the POST /completion/api/launch RESPONSE, leaving normal reads intact. */
     @Test fun holdNativeLaunchForExternalProcessDeath() = withLive { live ->
         assertEquals("External kill preparation requires an explicit controlled response hold", "true", required("liveHoldForKill"))
-        assertTrue(live.app.container.repository.unresolvedLaunchIntents(live.scope).isEmpty())
+        assertTrue(PhysicalFixturePaths.repository(live.app).unresolvedLaunchIntents(live.scope).isEmpty())
         val beforePanes = panes(live).map { it.paneId }.toSet()
-        val beforeIds = live.app.container.launchIntentStore.all().map { it.intent.requestId }.toSet()
-        ActivityScenario.launch<NewActivity>(NewActivity.intent(live.app, live.scope)).use { scenario ->
+        val beforeIds = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).map { it.intent.requestId }.toSet()
+        ActivityScenario.launch<NewActivity>(newIntent(live)).use { scenario ->
             chooseLauncher(scenario)
+            scenario.onActivity { assertNewOwner(live, it) }
             onView(withText(R.string.new_start)).perform(scrollTo(), click())
             val record = newRecord(live, beforeIds, LaunchIntentState.pending)
             assertFrozen(live, record)
@@ -130,7 +135,7 @@ class PhysicalLaunchAcceptanceTest {
                 createdId = added.singleOrNull()
                 createdId != null
             }
-            assertEquals("Kill marker requires a still-pending durable request", LaunchIntentState.pending, live.app.container.launchIntentStore.get(record.intent.requestId)?.state)
+            assertEquals("Kill marker requires a still-pending durable request", LaunchIntentState.pending, live.app.container.launchIntentStore.get(PhysicalFixturePaths.launchRoute(live.app), record.intent.requestId)?.state)
             assertOneNewPane(live, beforePanes, requireNotNull(createdId))
             emit(record, beforePanes, requireNotNull(createdId), live.owner)
             // A real external force-stop terminates this instrumentation; that interrupted run is
@@ -154,33 +159,35 @@ class PhysicalLaunchAcceptanceTest {
         assertTrue(beforePanes.size <= 200 && beforePanes.all { it.matches(Regex("[A-Za-z0-9:._-]{1,128}")) })
         assertTrue(createdId.matches(Regex("[A-Za-z0-9:._-]{1,128}")))
         val store = live.app.container.launchIntentStore
-        val record = requireNotNull(store.get(requestId))
+        val record = requireNotNull(store.get(PhysicalFixturePaths.launchRoute(live.app), requestId))
         assertEquals("Startup must recover the actual pending write as unknown", LaunchIntentState.unknown, record.state)
         assertEquals(bodyHash, record.intent.bodySha256)
         assertFrozen(live, record)
-        val beforeIds = store.all().map { it.intent.requestId }.toSet()
+        val beforeIds = store.all(PhysicalFixturePaths.launchRoute(live.app)).map { it.intent.requestId }.toSet()
         assertOneNewPane(live, beforePanes, createdId)
-        ActivityScenario.launch<NewActivity>(NewActivity.intent(live.app, live.scope)).use { scenario ->
+        ActivityScenario.launch<NewActivity>(newIntent(live)).use { scenario ->
             waitFor("Native recovery must offer deliberate same-ID retry") { shown(scenario, live.app.getString(R.string.new_retry_same_intent)) }
-            assertEquals("Opening New must not silently retry", LaunchIntentState.unknown, store.get(requestId)?.state)
-            assertEquals(beforeIds, store.all().map { it.intent.requestId }.toSet())
+            scenario.onActivity { assertNewOwner(live, it) }
+            assertEquals("Opening New must not silently retry", LaunchIntentState.unknown, store.get(PhysicalFixturePaths.launchRoute(live.app), requestId)?.state)
+            assertEquals(beforeIds, store.all(PhysicalFixturePaths.launchRoute(live.app)).map { it.intent.requestId }.toSet())
             assertOneNewPane(live, beforePanes, createdId)
             onView(withText(R.string.new_retry_same_intent)).perform(scrollTo(), click())
             val paneActivity = awaitPane()
             try {
+                assertPaneOwner(live, paneActivity, createdId)
                 assertEquals("Replay must open the exact original receipt pane", createdId, paneActivity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID))
                 assertEquals(live.scope.host, paneActivity.intent.getStringExtra(PaneActivity.EXTRA_HOST))
                 assertEquals(live.scope.session, paneActivity.intent.getStringExtra(PaneActivity.EXTRA_SESSION))
-                assertEquals(LaunchIntentState.succeeded, store.get(requestId)?.state)
-                assertEquals("Retry must preserve every byte of the frozen intent", record.intent, store.get(requestId)?.intent)
-                assertEquals("Retry must not mint another request UUID", beforeIds, store.all().map { it.intent.requestId }.toSet())
+                assertEquals(LaunchIntentState.succeeded, store.get(PhysicalFixturePaths.launchRoute(live.app), requestId)?.state)
+                assertEquals("Retry must preserve every byte of the frozen intent", record.intent, store.get(PhysicalFixturePaths.launchRoute(live.app), requestId)?.intent)
+                assertEquals("Retry must not mint another request UUID", beforeIds, store.all(PhysicalFixturePaths.launchRoute(live.app)).map { it.intent.requestId }.toSet())
                 assertOneNewPane(live, beforePanes, createdId)
             } finally { instrumentation.runOnMainSync { paneActivity.finish() } }
         }
     }
 
     private fun panes(live: Live): List<PaneSummary> {
-        val repository = live.app.container.repository
+        val repository = PhysicalFixturePaths.repository(live.app)
         val actor = requireNotNull(repository.readContext(live.scope))
         assertEquals(live.owner, LaunchIntentStore.sha256(actor.key.pairedDeviceIdentity))
         val result = runBlocking { repository.snapshot(live.scope, actor) }
@@ -204,7 +211,7 @@ class PhysicalLaunchAcceptanceTest {
         assertEquals("launch", frozen.operation)
         assertEquals(LaunchIntentReceiptMode.ownerBound, frozen.receiptMode)
         assertEquals(live.owner, LaunchIntentStore.sha256(frozen.pairedDeviceIdentity))
-        assertEquals(live.app.container.connectionStore.connection.value?.origin?.value, frozen.origin)
+        assertEquals(PhysicalFixturePaths.connectionStore(live.app).connection.value?.origin?.value, frozen.origin)
         assertEquals(frozen.origin, frozen.mount)
         assertEquals(live.scope.host, frozen.host)
         assertEquals(live.scope.session, frozen.session)
@@ -221,7 +228,7 @@ class PhysicalLaunchAcceptanceTest {
     private fun newRecord(live: Live, before: Set<String>, state: LaunchIntentState): StoredLaunchIntent {
         var found: StoredLaunchIntent? = null
         waitFor("Native Start must persist exactly one new request UUID in state $state") {
-            val added = live.app.container.launchIntentStore.all().filter { it.intent.requestId !in before }
+            val added = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).filter { it.intent.requestId !in before }
             assertTrue("One Start must not reserve multiple UUIDs", added.size <= 1)
             found = added.singleOrNull()?.takeIf { it.state == state }
             found != null
@@ -253,7 +260,14 @@ class PhysicalLaunchAcceptanceTest {
     private fun awaitPane(): PaneActivity {
         var found: PaneActivity? = null
         waitFor("Actual native launch must resume its receipt PaneActivity") {
-            instrumentation.runOnMainSync { found = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).filterIsInstance<PaneActivity>().singleOrNull() }
+            instrumentation.runOnMainSync {
+                val pane = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).filterIsInstance<PaneActivity>().singleOrNull()
+                if (pane != null) {
+                    val state = PhysicalFixturePaths.existingViewModel(pane, PaneViewModel::class.java).state.value
+                    val actor = state.paneReadContext
+                    if (actor != null && state.savedCopy == null && state.pane != null && PhysicalFixturePaths.isCurrentActivityActor(pane, actor)) found = pane
+                }
+            }
             found != null
         }
         return requireNotNull(found)
@@ -276,4 +290,22 @@ class PhysicalLaunchAcceptanceTest {
         const val LABEL = "Completion harmless shell"
         val COMMAND get() = "bash --noprofile --norc ${PhysicalFixturePaths.root}/completion-shell.sh"
     }
+
+    private fun newIntent(live: Live) = PhysicalFixturePaths.ownedIntent(
+        NewActivity.intent(live.app, live.scope), PhysicalFixturePaths.lane(live.app).owner,
+        NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope),
+    )
+
+    private fun assertNewOwner(live: Live, activity: NewActivity) {
+        val actor = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(activity, "contextKey"))
+        PhysicalFixturePaths.assertActivityOwner(activity, PhysicalFixturePaths.lane(live.app).owner,
+            NavigationTarget(NavigationTargetKind.NEW_LAUNCH, live.scope), actor)
+    }
+
+    private fun assertPaneOwner(live: Live, activity: PaneActivity, paneId: String) {
+        val actor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+        PhysicalFixturePaths.assertActivityOwner(activity, PhysicalFixturePaths.lane(live.app).owner,
+            NavigationTarget(NavigationTargetKind.PANE, live.scope, subjectId = paneId), actor)
+    }
+
 }

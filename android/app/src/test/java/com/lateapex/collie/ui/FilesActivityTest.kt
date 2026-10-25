@@ -36,108 +36,108 @@ import org.robolectric.annotation.GraphicsMode
 import okhttp3.Protocol
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.Dispatcher
+import mockwebserver3.RecordedRequest
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import kotlinx.serialization.json.Json
 
 @RunWith(RobolectricTestRunner::class)
 class FilesActivityTest {
-    @Test fun mountedHttpsFilesReadFlowsThroughApiRepositoryViewModelAndVisibleActivity() {
-        val certificate = HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
-        val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
-        val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
-        val server = MockWebServer().apply { useHttps(serverTls.sslSocketFactory()); start() }
-        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        val originalRepository = app.container.repository
-        val originalLoader = app.container.imageLoader
-        val repositoryField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val loaderField = app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }
-        val connection = Connection(CollieOrigin(server.url("/mount/").toString()), "phone", "mounted-token")
-        val http = CollieApiClient.defaultHttpClient().newBuilder()
-            .sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager)
-            .protocols(listOf(Protocol.HTTP_1_1))
-            .build()
-        val repository = CollieRepository(CollieApiClient(http, Json { ignoreUnknownKeys = true }), TestStore(connection), app.container.originValidator)
-        val testLoader = ScopedImageLoader(repository)
-        repositoryField.set(app.container, repository)
-        loaderField.set(app.container, testLoader)
+    private var fixture: LegacyActivityFixture? = null
+    private val legacyActivityFixture: LegacyActivityFixture
+        get() = checkNotNull(fixture) { "This test uses a controlled HTTPS application without the response adapter" }
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        val app = ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>()
+        if (app is com.lateapex.collie.LegacyCompatibilityTestApplication) fixture = LegacyActivityFixture(app)
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { fixture?.close() }
+
+    @Test @org.robolectric.annotation.Config(application = ControlledHttpsFixtureApplication::class)
+    fun mountedHttpsFilesReadFlowsThroughApiRepositoryViewModelAndVisibleActivity() {
+        val app = ApplicationProvider.getApplicationContext<ControlledHttpsFixtureApplication>()
+        val endpoint = app.https.endpoints[0]
+        val connection = Connection(CollieOrigin(endpoint.baseUrl), endpoint.identity.id, endpoint.identity.token)
+        val owner = LegacyFixtureDependencies.captureOwner(app.container, connection)
+        val scope = Scope("peer", "work")
+        val intent = FilesActivity.intent(app, FilesTarget.Pane("w1:p1"), scope, path = "src/Main.kt")
+        owner.envelope(NavigationTarget(NavigationTargetKind.FILES, scope, subjectId = "w1:p1")).putOn(intent)
         val sourceText = "mounted-native-source-content"
-        server.enqueue(MockResponse.Builder().code(200).setHeader("Content-Type", "application/json")
-            .body("""{"paneId":"w1:p1","available":true,"root":"/repo","path":"src/Main.kt","size":${sourceText.length},"mtimeMs":12.5,"binary":false,"truncated":false,"text":"$sourceText"}""").build())
-        val controller = Robolectric.buildActivity(
-            FilesActivity::class.java,
-            FilesActivity.intent(app, FilesTarget.Pane("w1:p1"), Scope("peer", "work"), path = "src/Main.kt"),
-        ).create().start().resume().visible()
+        endpoint.success("""{"paneId":"w1:p1","available":true,"root":"/repo","path":"src/Main.kt","size":${sourceText.length},"mtimeMs":12.5,"binary":false,"truncated":false,"text":"$sourceText"}""")
+        val controller = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
         try {
             val activity = controller.get()
             waitForMain { activity.findViewById<View>(R.id.files_source_scroll).visibility == View.VISIBLE }
             assertTrue(activity.findViewById<ViewGroup>(R.id.files_source_content).descendants().filterIsInstance<TextView>().any { it.text.toString().contains(sourceText) })
-            val request = server.takeRequest()
+            val request = endpoint.takeRequest()!!
             assertEquals("GET", request.method)
-            assertEquals("/mount/api/pane/w1%3Ap1/files?path=src%2FMain.kt&host=peer&session=work", request.target)
-            assertEquals("Bearer mounted-token", request.headers["Authorization"])
+            assertEquals("/alpha/collie/api/pane/w1%3Ap1/files?path=src%2FMain.kt&host=peer&session=work", request.target)
+            assertEquals("Bearer ${endpoint.identity.token}", request.headers["Authorization"])
             assertNull(request.headers["Origin"])
         } finally {
             controller.pause().stop().destroy()
-            server.close()
-            testLoader.close()
-            repositoryField.set(app.container, originalRepository)
-            loaderField.set(app.container, originalLoader)
+            app.https.close()
+            owner.remove()
         }
     }
 
-    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @org.robolectric.annotation.Config(application = ControlledHttpsFixtureApplication::class)
     fun actualPreviewRendersNativeBlocksAndLocalImageThenRetiresCopiesAndRetries() {
-        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        val originalRepository = app.container.repository
-        val originalLoader = app.container.imageLoader
-        val repositoryField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val loaderField = app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }
-        val certificate = HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
-        val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
-        val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
-        val server = MockWebServer().apply { useHttps(serverTls.sslSocketFactory()); start() }
-        val http = CollieApiClient.defaultHttpClient().newBuilder()
-            .sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager)
-            .protocols(listOf(Protocol.HTTP_1_1)).build()
-        val imageApi = CollieApiClient(http, Json { ignoreUnknownKeys = true })
-        val store = TestStore(Connection(CollieOrigin(server.url("/files-mount/").toString()), "phone", "token"))
+        val app = ApplicationProvider.getApplicationContext<ControlledHttpsFixtureApplication>()
+        val endpoint = app.https.endpoints[0]
+        val connection = Connection(CollieOrigin(endpoint.baseUrl), endpoint.identity.id, endpoint.identity.token)
+        val owner = LegacyFixtureDependencies.captureOwner(app.container, connection)
         val png = ByteArrayOutputStream().also { Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
-        server.enqueue(MockResponse.Builder().code(200).setHeader("Content-Type", "image/png")
-            .setHeader("X-Collie-File-Size", png.size).setHeader("X-Collie-File-Mtime", "8.0")
-            .body(okio.Buffer().write(png)).build())
-        var fileCalls = 0
-        var imageCalls = 0
-        var failNextRead = false
-        val api = object : CollieApi by app.container.api {
-            override suspend fun files(connection: Connection, target: FilesTarget, scope: Scope, path: RelativeFilePath?, dir: RelativeFilePath?, ignored: Boolean): ApiResult<FilesAnswer> {
-                fileCalls++
-                if (failNextRead) {
-                    failNextRead = false
-                    return ApiResult.Failure(ApiFailure.Http(403, "proxy factor required", "device.not_authorised", source = FailureSource.COLLIE, factor = FailureFactor.DEVICE))
+        val fileCalls = java.util.concurrent.atomic.AtomicInteger()
+        val imageCalls = java.util.concurrent.atomic.AtomicInteger()
+        val failNextRead = java.util.concurrent.atomic.AtomicBoolean(false)
+        endpoint.server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.target.contains("/files/image?")) {
+                    imageCalls.incrementAndGet()
+                    return MockResponse.Builder().setHeader("Content-Type", "image/png")
+                        .setHeader("X-Collie-File-Size", png.size).setHeader("X-Collie-File-Mtime", "8.0")
+                        .body(okio.Buffer().write(png)).build()
                 }
-                return if (path == null) ApiResult.Success(FilesAnswer.Listing("/repo", dir?.value.orEmpty(), emptyList(), false), 200)
-                else ApiResult.Success(FilesAnswer.Source("/repo", path.value, 150, 7.0, false, false,
-                    "# Guide\n\nA paragraph. [Source](../src/Main.kt#part)\n\n| key | value |\n| --- | --- |\n| a | b |\n\n![diagram](images/a diagram.bin)"), 200)
-            }
-            override suspend fun filesExist(connection: Connection, target: FilesTarget, scope: Scope, paths: List<RelativeFilePath>) =
-                ApiResult.Success(FilesExistAnswer(paths.map { it.value }.toSet()), 200)
-            override suspend fun fileImage(connection: Connection, target: FilesTarget, scope: Scope, path: RelativeFilePath): ApiResult<FilesImageBlob> {
-                imageCalls++
-                assertEquals("docs/images/a diagram.bin", path.value)
-                return imageApi.fileImage(connection, target, scope, path)
+                if (request.target.endsWith("/files/exist")) {
+                    val payload = Json.parseToJsonElement(requireNotNull(request.body).utf8()) as kotlinx.serialization.json.JsonObject
+                    val requested = payload.getValue("paths") as kotlinx.serialization.json.JsonArray
+                    val existing = requested.filter { value ->
+                        (value as? kotlinx.serialization.json.JsonPrimitive)?.content in
+                            setOf("docs/images/a diagram.bin", "src/Main.kt")
+                    }
+                    // The production Files wire parser refuses extra unrequested paths. Link and
+                    // image existence are separate real requests, each with its own exact bound.
+                    val body = kotlinx.serialization.json.JsonObject(mapOf(
+                        "exists" to kotlinx.serialization.json.JsonArray(existing),
+                    )).toString()
+                    return MockResponse.Builder().setHeader("Content-Type", "application/json")
+                        .body(body).build()
+                }
+                fileCalls.incrementAndGet()
+                if (failNextRead.compareAndSet(true, false)) return MockResponse.Builder().code(403)
+                    .setHeader("Content-Type", "application/json")
+                    .setHeader("X-Collie-Error-Source", "collie")
+                    .setHeader("X-Collie-Error-Code", "device.not_authorised")
+                    .setHeader("X-Collie-Error-Factor", "device")
+                    .body("""{"error":"proxy factor required","code":"device.not_authorised"}""").build()
+                return MockResponse.Builder().setHeader("Content-Type", "application/json")
+                    .body("""{"paneId":"w1:p1","available":true,"root":"/repo","path":"docs/readme.md","size":150,"mtimeMs":7.0,"binary":false,"truncated":false,"text":"# Guide\n\nA paragraph. [Source](../src/Main.kt#part)\n\n| key | value |\n| --- | --- |\n| a | b |\n\n![diagram](images/a diagram.bin)"}""").build()
             }
         }
-        val repository = CollieRepository(api, store, app.container.originValidator)
-        val testLoader = ScopedImageLoader(repository)
-        repositoryField.set(app.container, repository)
-        loaderField.set(app.container, testLoader)
+        val scope = Scope()
+        val intent = FilesActivity.intent(app, FilesTarget.Pane("w1:p1"), scope, path = "docs/readme.md")
+        owner.envelope(NavigationTarget(NavigationTargetKind.FILES, scope, subjectId = "w1:p1")).putOn(intent)
         val controller = Robolectric.buildActivity(
             FilesActivity::class.java,
-            FilesActivity.intent(app, FilesTarget.Pane("w1:p1"), Scope(), path = "docs/readme.md"),
+            intent,
         ).create().start().resume().visible()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
         try {
             var activity = controller.get()
+            val destination = ActivityServerDestination.retain(activity, app.container)
+            assertEquals(owner.serverId, destination.serverId)
+            assertEquals(owner.credentialIncarnation, destination.credentialIncarnation)
             waitForMain { activity.findViewById<View>(R.id.files_source_scroll).visibility == View.VISIBLE }
             val sourceContent = activity.findViewById<ViewGroup>(R.id.files_source_content)
             assertTrue(sourceContent.descendants().filterIsInstance<TextView>().any { it.text.toString().contains("# Guide") })
@@ -145,15 +145,27 @@ class FilesActivityTest {
             waitForMain { sourceContent.descendants().filterIsInstance<TextView>().any { it.text.toString() == "Guide" } }
             assertTrue("the live preview renders the heading as a native view", sourceContent.descendants().filterIsInstance<TextView>().any { it.tag == "files.heading" })
             assertTrue("the live preview renders table cells as native views", sourceContent.descendants().filterIsInstance<TextView>().any { it.text.toString() == "key" })
-            waitForMain {
+            measureAndLayoutWindow(activity)
+            waitForMain(diagnostic = {
+                "imageCalls=${imageCalls.get()}; cards=" + sourceContent.descendants()
+                    .filterIsInstance<AuthenticatedImageView>().map { card ->
+                        "attached=${card.isAttachedToWindow}; children=" + card.descendants()
+                            .filterIsInstance<TextView>().map { it.text.toString() }
+                    }
+            }) {
                 sourceContent.descendants().filterIsInstance<AuthenticatedImageView>().any { card ->
                     card.descendants().filterIsInstance<android.widget.ImageView>().any { it.visibility == View.VISIBLE && it.drawable != null }
                 }
             }
-            assertEquals("response byte sniff admits an extensionless-looking local image reference", 1, imageCalls)
-            val imageRequest = server.takeRequest()
-            assertEquals("actual mounted HTTPS bytes reach the attached decoder", "/files-mount/api/pane/w1%3Ap1/files/image?path=docs%2Fimages%2Fa%20diagram.bin", imageRequest.target)
-            assertEquals("Bearer token", imageRequest.headers["Authorization"])
+            assertEquals("response byte sniff admits an extensionless-looking local image reference", 1, imageCalls.get())
+            var imageRequest: RecordedRequest? = null
+            repeat(8) {
+                val request = endpoint.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS) ?: return@repeat
+                if (request.target.contains("/files/image?")) imageRequest = request
+            }
+            val actualImageRequest = requireNotNull(imageRequest)
+            assertEquals("actual mounted HTTPS bytes reach the attached decoder", "/alpha/collie/api/pane/w1%3Ap1/files/image?path=docs%2Fimages%2Fa%20diagram.bin", actualImageRequest.target)
+            assertEquals("Bearer ${endpoint.identity.token}", actualImageRequest.headers["Authorization"])
             assertEquals("markdown image path is resolved relative to the source file", 1, sourceContent.descendants().filterIsInstance<AuthenticatedImageView>().size)
             val imageCard = sourceContent.descendants().filterIsInstance<AuthenticatedImageView>().single()
             assertTrue("attached ready card opens its native viewer", imageCard.performClick())
@@ -163,10 +175,19 @@ class FilesActivityTest {
             waitForMain { sourceContent.descendants().filterIsInstance<android.widget.Button>().any { it.text.toString().contains("Source") } }
             val sourceLink = sourceContent.descendants().filterIsInstance<android.widget.Button>().single { it.text.toString().contains("Source") }
             sourceLink.performClick()
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50))
-            val linkIntent = shadowOf(app).nextStartedActivity
+            var pendingLinkIntent: android.content.Intent? = null
+            waitForMain {
+                if (pendingLinkIntent == null) pendingLinkIntent = shadowOf(activity).nextStartedActivity
+                pendingLinkIntent != null
+            }
+            val linkIntent = requireNotNull(pendingLinkIntent)
             assertEquals("src/Main.kt", linkIntent.getStringExtra("files_path"))
             assertEquals("part", linkIntent.getStringExtra("files_anchor"))
+            val child = (ServerNavigationEnvelope.fromIntent(linkIntent) as NavigationDecodeResult.Valid).envelope
+            assertEquals(owner.serverId, child.serverId)
+            assertEquals(owner.credentialIncarnation, child.expectedCredentialIncarnation)
+            assertEquals(NavigationTargetKind.FILES, child.target.kind)
+            assertEquals("src/Main.kt", child.target.resourceId)
 
             val wipedBeforeInvalidationReturned = java.util.concurrent.atomic.AtomicBoolean(false)
             val invalidationFinished = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -181,35 +202,29 @@ class FilesActivityTest {
             assertTrue("retiring the page actor clears copied source and image views", sourceContent.childCount == 0)
             assertTrue("retiring the page actor erases the detached Source text", activity.findViewById<ViewGroup>(R.id.files_source_scroll).descendants().filterIsInstance<TextView>().none { it.text.toString().contains("Guide") })
 
-            failNextRead = true
+            failNextRead.set(true)
             activity.findViewById<View>(R.id.files_retry).performClick()
-            waitForMain { activity.findViewById<View>(R.id.files_retry).visibility == View.VISIBLE && fileCalls >= 2 }
+            waitForMain { activity.findViewById<View>(R.id.files_retry).visibility == View.VISIBLE && fileCalls.get() >= 2 }
             assertFalse("refusal settles the progress state", activity.findViewById<View>(R.id.files_progress).visibility == View.VISIBLE)
             assertNotNull("refusal leaves an accessible retry button", activity.findViewById<View>(R.id.files_retry))
-            val beforeRecovery = fileCalls
+            val beforeRecovery = fileCalls.get()
             activity.findViewById<View>(R.id.files_retry).performClick()
-            waitForMain { fileCalls > beforeRecovery && activity.findViewById<View>(R.id.files_source_scroll).visibility == View.VISIBLE }
+            waitForMain { fileCalls.get() > beforeRecovery && activity.findViewById<View>(R.id.files_source_scroll).visibility == View.VISIBLE }
             assertTrue("fresh recovery retains the user's Preview mode", sourceContent.descendants().filterIsInstance<TextView>().any { it.tag == "files.heading" && it.text.toString() == "Guide" })
             assertTrue("the actual Source control restores raw text after current recovery", activity.findViewById<View>(R.id.files_source).performClick())
             assertTrue("a fresh authorized read restores the source page", sourceContent.descendants().filterIsInstance<TextView>().any { it.text.toString().contains("# Guide") })
         } finally {
             controller.pause().stop().destroy()
-            server.close()
-            testLoader.close()
-            repositoryField.set(app.container, originalRepository)
-            loaderField.set(app.container, originalLoader)
+            owner.remove()
+            app.https.close()
         }
     }
 
     @Test fun processRestoreReissuesTheCurrentFileReadWithoutSavingContentOrActor() {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        val originalRepository = app.container.repository
-        val originalLoader = app.container.imageLoader
-        val repositoryField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val loaderField = app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }
         val store = TestStore(Connection(CollieOrigin("https://files.restore.fixture/"), "phone", "token"))
         val reads = mutableListOf<String>()
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun files(connection: Connection, target: FilesTarget, scope: Scope, path: RelativeFilePath?, dir: RelativeFilePath?, ignored: Boolean): ApiResult<FilesAnswer> {
                 reads += path?.value ?: dir?.value.orEmpty()
                 return if (path != null) ApiResult.Success(FilesAnswer.Source("/repo", path.value, 12, 2.0, false, false, "process restore content"), 200)
@@ -218,10 +233,9 @@ class FilesActivityTest {
                     else listOf(FileEntry("Main.kt", FileEntryKind.FILE, 12, false)), false), 200)
             }
         }
-        val repository = CollieRepository(api, store, app.container.originValidator)
-        val testLoader = ScopedImageLoader(repository)
-        repositoryField.set(app.container, repository)
-        loaderField.set(app.container, testLoader)
+        val responseFixture = CollieRepository(api, store, app.container.originValidator)
+        val owner = legacyActivityFixture.installRepository(responseFixture)
+        responseFixture.dispose()
         val activityIntent = FilesActivity.intent(app, FilesTarget.Pane("w1:p1"), Scope())
         var controller = Robolectric.buildActivity(FilesActivity::class.java, activityIntent).create().start().resume().visible()
         try {
@@ -252,41 +266,65 @@ class FilesActivityTest {
             assertTrue("current file content was freshly fetched", activity.findViewById<ViewGroup>(R.id.files_source_content).descendants().filterIsInstance<TextView>().any { it.text.toString().contains("process restore content") })
         } finally {
             runCatching { controller.pause().stop().destroy() }
-            testLoader.close()
-            repositoryField.set(app.container, originalRepository)
-            loaderField.set(app.container, originalLoader)
         }
     }
 
     @Test fun retainedBreadcrumbCannotReadThroughReplacementCredentialsOrAnotherPage() {
         val fixture = FilesFixture()
-        val controller = Robolectric.buildActivity(FilesActivity::class.java,
-            FilesActivity.intent(fixture.app, FilesTarget.Pane("w1:p1"), Scope(), directory = "docs/sub"))
+        var successor: SavedFixtureOwner? = null
+        val oldIntent = FilesActivity.intent(fixture.app, FilesTarget.Pane("w1:p1"), Scope(), directory = "docs/sub")
+        fixture.owner.envelope(NavigationTarget(NavigationTargetKind.FILES, Scope(), subjectId = "w1:p1")).putOn(oldIntent)
+        val controller = Robolectric.buildActivity(FilesActivity::class.java, oldIntent)
             .create().start().resume().visible()
         try {
             val activity = controller.get()
             waitForMain { activity.findViewById<TextView>(R.id.files_breadcrumb).text.toString() == "/docs/sub" }
             val breadcrumb = activity.findViewById<TextView>(R.id.files_breadcrumb)
             val old = (breadcrumb.text as Spanned).getSpans(0, breadcrumb.text.length, ClickableSpan::class.java).last()
-            fixture.store.save(Connection(CollieOrigin("https://replacement.files.fixture/"), "phone", "replacement"))
-            // Force observation of the replacement, as every next request does in production.
-            fixture.repository.readContext(Scope(), "w1:p1")
+            val replacement = Connection(fixture.owner.connection.origin, "phone", "replacement-token")
+            val committed = fixture.owner.replaceCredential(replacement)
+            successor = LegacyFixtureDependencies.captureCommittedSuccessor(
+                fixture.app.container, fixture.owner, committed, replacement, fixture.api,
+            )
             waitForMain { activity.findViewById<View>(R.id.files_retry).visibility == View.VISIBLE }
-            activity.findViewById<View>(R.id.files_retry).performClick()
-            waitForMain { breadcrumb.text.toString() == "/docs/sub" }
             val readsBeforeStaleClick = fixture.reads.size
             old.onClick(breadcrumb)
             shadowOf(Looper.getMainLooper()).idle()
-            assertEquals("a retired breadcrumb cannot acquire replacement authority", readsBeforeStaleClick, fixture.reads.size)
-            val current = (breadcrumb.text as Spanned).getSpans(0, breadcrumb.text.length, ClickableSpan::class.java)
-            current[1].onClick(breadcrumb)
-            waitForMain { breadcrumb.text.toString() == "/docs" }
-            assertEquals("current breadcrumb navigation remains reachable", "dir:docs", fixture.reads.last())
-            val afterPageChange = fixture.reads.size
-            current.last().onClick(breadcrumb)
-            shadowOf(Looper.getMainLooper()).idle()
-            assertEquals("old page callbacks cannot navigate a newer page on the same actor", afterPageChange, fixture.reads.size)
-        } finally { controller.pause().stop().destroy(); fixture.close() }
+            assertEquals("a retired breadcrumb cannot read through the committed successor", readsBeforeStaleClick, fixture.reads.size)
+
+            val successorIntent = FilesActivity.intent(fixture.app, FilesTarget.Pane("w1:p1"), Scope(), directory = "docs/sub")
+            checkNotNull(successor).envelope(NavigationTarget(NavigationTargetKind.FILES, Scope(), subjectId = "w1:p1")).putOn(successorIntent)
+            val successorController = Robolectric.buildActivity(FilesActivity::class.java, successorIntent)
+                .create().start().resume().visible()
+            try {
+                val next = successorController.get()
+                val destination = ActivityServerDestination.retain(next, fixture.app.container)
+                assertEquals("a new explicit destination opens the exact committed successor incarnation",
+                    checkNotNull(successor).credentialIncarnation, destination.credentialIncarnation)
+                waitForMain { next.findViewById<TextView>(R.id.files_breadcrumb).text.toString() == "/docs/sub" &&
+                    fixture.apiTokens.lastOrNull() == replacement.token }
+                assertEquals("the successor lane response provider receives replacement credentials",
+                    replacement.token, fixture.apiTokens.last())
+                assertTrue("a stale owner cannot remove the committed successor", runCatching { fixture.owner.remove() }.isFailure)
+                assertTrue("the exact successor remains committed after the stale remove refusal",
+                    fixture.app.container.serverRegistry.find(checkNotNull(successor).serverId)?.activeConnection === replacement)
+                val nextBreadcrumb = next.findViewById<TextView>(R.id.files_breadcrumb)
+                val spans = (nextBreadcrumb.text as Spanned).getSpans(0, nextBreadcrumb.text.length, ClickableSpan::class.java)
+                spans[1].onClick(nextBreadcrumb)
+                waitForMain { next.findViewById<TextView>(R.id.files_breadcrumb).text.toString() == "/docs" }
+                assertEquals("current breadcrumb navigation remains reachable", "dir:docs", fixture.reads.last())
+                val afterPageChange = fixture.reads.size
+                // Retain the old page span captured BEFORE navigation. Reading nextBreadcrumb.text
+                // here would capture the newly rendered /docs page and invoke a legitimate action.
+                spans.last().onClick(nextBreadcrumb)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals("old page callbacks cannot navigate a newer page on the successor actor", afterPageChange, fixture.reads.size)
+            } finally { successorController.pause().stop().destroy() }
+        } finally {
+            controller.pause().stop().destroy()
+            runCatching { successor?.remove() }
+            fixture.close()
+        }
     }
 
     @Test fun delayedCrossDocumentReadPreservesPreviewAndAppliesTheNativeHeadingAfterLayout() {
@@ -357,6 +395,8 @@ class FilesActivityTest {
     @Test
     fun directReferenceToolbarAndSystemBackReturnToCallerWithoutReadingADirectory() {
         for (systemBack in listOf(false, true)) {
+            legacyActivityFixture.close()
+            fixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
             FilesFixture().use { fixture ->
                 val intent = FilesActivity.intent(fixture.app, FilesTarget.Pane("p1"), Scope(),
                     path = "docs/guide.md", line = 3, openReference = true)
@@ -364,7 +404,7 @@ class FilesActivityTest {
                 try {
                     val activity = controller.get()
                     waitForMain { activity.findViewById<View>(R.id.files_source_scroll).isShown }
-                    assertEquals("guide.md", activity.findViewById<TextView>(R.id.files_title).text.toString())
+                    assertEquals("phone · https://files.actor.fixture/ · guide.md", activity.findViewById<TextView>(R.id.files_title).text.toString())
                     val readsBeforeBack = fixture.reads.toList()
                     if (systemBack) activity.onBackPressedDispatcher.onBackPressed()
                     else activity.findViewById<View>(R.id.files_back).performClick()
@@ -441,17 +481,15 @@ class FilesActivityTest {
 
     private class FilesFixture : AutoCloseable {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        private val originalRepository = app.container.repository
-        private val originalLoader = app.container.imageLoader
-        private val repositoryField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        private val loaderField = app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }
         val store = TestStore(Connection(CollieOrigin("https://files.actor.fixture/"), "phone", "token"))
         val reads = mutableListOf<String>()
+        val apiTokens = mutableListOf<String>()
         var sourceRead: suspend (String) -> ApiResult<FilesAnswer> = { path ->
             ApiResult.Success(FilesAnswer.Source("/repo", path, 4, 1.0, false, false, "text"), 200)
         }
-        private val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun files(connection: Connection, target: FilesTarget, scope: Scope, path: RelativeFilePath?, dir: RelativeFilePath?, ignored: Boolean): ApiResult<FilesAnswer> {
+                apiTokens.add(requireNotNull(connection.token))
                 reads += if (path != null) "path:${path.value}" else "dir:${dir?.value.orEmpty()}"
                 if (path != null) return sourceRead(path.value)
                 val directory = dir?.value.orEmpty()
@@ -461,13 +499,16 @@ class FilesActivityTest {
             override suspend fun filesExist(connection: Connection, target: FilesTarget, scope: Scope, paths: List<RelativeFilePath>) =
                 ApiResult.Success(FilesExistAnswer(paths.map { it.value }.toSet()), 200)
         }
-        val repository = CollieRepository(api, store, app.container.originValidator)
-        private val loader = ScopedImageLoader(repository)
-        init { repositoryField.set(app.container, repository); loaderField.set(app.container, loader) }
+        private val responseFixture = CollieRepository(api, store, app.container.originValidator)
+        val owner = LegacyFixtureDependencies.captureOwner(app.container, checkNotNull(store.connection.value), api)
+        init {
+            LegacyFixtureDependencies.installResponseProvider(app.container, owner, api)
+            responseFixture.dispose()
+        }
         override fun close() {
-            loader.close()
-            repositoryField.set(app.container, originalRepository)
-            loaderField.set(app.container, originalLoader)
+            // A test may have committed an exact same-ID successor. The immutable original owner
+            // must refuse to remove it; teardown then leaves that successor to its own owner.
+            runCatching { owner.remove() }
         }
     }
 
@@ -495,7 +536,8 @@ class FilesActivityTest {
         val model = FilesActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }.get(activity) as FilesViewModel
         val state = model.state.value
         fun field(name: String) = FilesActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity)
-        return "reads=${fixture.reads}; lifecycle=${activity.lifecycle.currentState}; loading=${state.loading}; error=${state.error}; path=${state.path}; answer=${state.answer?.javaClass?.simpleName}; accepted=${state.acceptedContext != null}; current=${state.acceptedContext?.let(fixture.repository::isCurrent)}; sameActivityActor=${state.acceptedContext === field("acceptedPageContext")}; preview=${field("showPreview")}; anchor=${field("pendingAnchor")}; headings=${activity.findViewById<ViewGroup>(R.id.files_source_content).descendants().filterIsInstance<TextView>().filter { it.tag == "files.heading" }.map { it.text.toString() }}"
+        val exactRepository = LegacyFixtureDependencies.activityBoundRepository(fixture.app.container, fixture.owner, activity)
+        return "reads=${fixture.reads}; lifecycle=${activity.lifecycle.currentState}; loading=${state.loading}; error=${state.error}; path=${state.path}; answer=${state.answer?.javaClass?.simpleName}; accepted=${state.acceptedContext != null}; current=${state.acceptedContext?.let(exactRepository::isCurrent)}; sameActivityActor=${state.acceptedContext === field("acceptedPageContext")}; preview=${field("showPreview")}; anchor=${field("pendingAnchor")}; headings=${activity.findViewById<ViewGroup>(R.id.files_source_content).descendants().filterIsInstance<TextView>().filter { it.tag == "files.heading" }.map { it.text.toString() }}"
     }
 
     private fun waitForMain(diagnostic: () -> String = { "" }, condition: () -> Boolean) {

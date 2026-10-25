@@ -1,10 +1,12 @@
 package com.lateapex.collie.ui
 
 import android.content.Context
+import android.content.Intent
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.test.core.app.ApplicationProvider
 import com.google.android.material.button.MaterialButton
 import com.lateapex.collie.CollieApplication
@@ -37,6 +39,16 @@ import kotlinx.serialization.json.jsonPrimitive
 
 @RunWith(RobolectricTestRunner::class)
 class NewActivityFlowTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    private var fixtureOwner: SavedFixtureOwner? = null
+    private var fixtureApi: TestApi? = null
+
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<CollieApplication>())
+    }
+
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test
     fun selectingPeerAndSessionObtainsScopedAuthorityBeforeConfirmedRichLaunch() {
         val fixture = fixture(Scope())
@@ -74,6 +86,7 @@ class NewActivityFlowTest {
         val api = TestApi(true, true).apply { harnessByScope = mapOf(hostScope to "muse", sessionScope to "pi") }
         val first = fixture(Scope(), apiOverride = api)
         val saved = android.os.Bundle()
+        var retainedIntent: Intent? = null
         try {
             val activity = first.activity
             button(activity, activity.getString(R.string.new_machine_select, activity.getString(R.string.new_this_machine))).performClick()
@@ -89,10 +102,12 @@ class NewActivityFlowTest {
             idleMain()
             assertFalse(button(activity, activity.getString(R.string.new_start)).isEnabled)
             assertTrue(allViews(field<ViewGroup>(activity, "choicesView")).filterIsInstance<android.widget.RadioButton>().none { it.isChecked })
+            retainedIntent = Intent(activity.intent)
             first.controller.saveInstanceState(saved)
             assertEquals(0, api.richLaunchCalls)
         } finally { first.controller.destroy() }
-        val restored = fixture(Scope(), clearIntents = false, apiOverride = api, restoredState = saved)
+        val restored = fixture(Scope(), clearIntents = false, apiOverride = api, restoredState = saved,
+            repositoryOverride = first.repository, intentOverride = retainedIntent)
         try {
             idleMain()
             assertEquals(sessionScope, field<Scope>(restored.activity, "scope"))
@@ -289,6 +304,83 @@ class NewActivityFlowTest {
         val repository: CollieRepository,
     ) { val activity: NewActivity get() = controller.get() }
 
+    @Test fun stoppedMachineChooserCannotBorrowAResumedPresentation() {
+        val fixture = fixture(Scope())
+        try {
+            val activity = fixture.activity
+            button(activity, activity.getString(R.string.new_machine_select, activity.getString(R.string.new_this_machine))).performClick()
+            val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+            val list = dialog.listView
+            val oldClick = list.onItemClickListener!!
+            val itemId = list.adapter.getItemId(1)
+            fixture.controller.pause().stop().start().resume()
+            idleMain()
+            val baseline = fixture.api.snapshotScopes.size
+            oldClick.onItemClick(list, null, 1, itemId)
+            idleMain()
+            assertEquals(Scope(), field<Scope>(activity, "scope"))
+            assertEquals(baseline, fixture.api.snapshotScopes.size)
+            assertFalse(dialog.isShowing)
+            assertTrue(list.adapter == null)
+            // A new explicit gesture still selects that same machine normally.
+            button(activity, activity.getString(R.string.new_machine_select, activity.getString(R.string.new_this_machine))).performClick()
+            chooseDialogItem(1); idleMain()
+            assertEquals(Scope(host = "builder"), field<Scope>(activity, "scope"))
+        } finally { fixture.controller.pause().stop().destroy() }
+    }
+
+    @Test fun oldSessionChoiceCannotAttachItsSessionToAnotherMachine() {
+        val fixture = fixture(Scope(host = "builder"))
+        try {
+            val activity = fixture.activity
+            button(activity, activity.getString(R.string.new_session_select, activity.getString(R.string.new_default_session))).performClick()
+            val old = ShadowDialog.getLatestDialog() as AlertDialog
+            val list = old.listView
+            val oldClick = list.onItemClickListener!!
+            val itemId = list.adapter.getItemId(1)
+            button(activity, activity.getString(R.string.new_machine_select, "builder")).performClick()
+            chooseDialogItem(0); idleMain()
+            assertEquals(Scope(), field<Scope>(activity, "scope"))
+            val baseline = fixture.api.snapshotScopes.size
+            oldClick.onItemClick(list, null, 1, itemId)
+            idleMain()
+            assertEquals(Scope(), field<Scope>(activity, "scope"))
+            assertEquals(baseline, fixture.api.snapshotScopes.size)
+            assertFalse(old.isShowing)
+            assertTrue(fixture.api.snapshotScopes.none { it.host == null && it.session == "review" })
+        } finally { fixture.controller.pause().stop().destroy() }
+    }
+
+    @Test fun queuedOldLaunchAndStarListenersCannotAcquireFreshAuthorityAfterResume() {
+        val fixture = fixture(Scope())
+        try {
+            val activity = fixture.activity
+            allViews(field<ViewGroup>(activity, "choicesView")).filterIsInstance<android.widget.RadioButton>()
+                .single { it.text == "Pinned Codex" }.performClick()
+            val launch = button(activity, activity.getString(R.string.new_start))
+            val star = button(activity, activity.getString(R.string.folder_star))
+            val oldLaunch = clickListener(launch)
+            val oldStar = clickListener(star)
+            fixture.controller.pause().stop().start().resume()
+            idleMain()
+            oldLaunch.onClick(launch)
+            oldStar.onClick(star)
+            idleMain()
+            assertEquals(0, fixture.api.richLaunchCalls)
+            assertEquals(0, fixture.api.legacyLaunchCalls)
+            assertTrue(fixture.api.starScopes.isEmpty())
+            button(activity, activity.getString(R.string.folder_star)).performClick()
+            idleMain()
+            assertEquals(listOf(Scope()), fixture.api.starScopes)
+        } finally { fixture.controller.pause().stop().destroy() }
+    }
+
+    private fun clickListener(view: View): View.OnClickListener {
+        val info = View::class.java.getDeclaredField("mListenerInfo").apply { isAccessible = true }.get(view)
+        return View.OnClickListener::class.java.cast(info.javaClass.getDeclaredField("mOnClickListener")
+            .apply { isAccessible = true }.get(info))!!
+    }
+
     private fun fixture(
         scope: Scope,
         authorized: Boolean = true,
@@ -296,20 +388,36 @@ class NewActivityFlowTest {
         clearIntents: Boolean = true,
         apiOverride: TestApi? = null,
         restoredState: android.os.Bundle? = null,
+        repositoryOverride: CollieRepository? = null,
+        intentOverride: Intent? = null,
     ): Fixture {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        if (clearIntents) app.getSharedPreferences("collie_launch_intents", Context.MODE_PRIVATE).edit().clear().commit()
-        val connection = Connection(CollieOrigin("https://collie.example/"), "phone", "test-token")
-        val store = TestStore(connection)
-        val api = apiOverride ?: TestApi(authorized, rich)
-        val intents = LaunchIntentStore(app, TestCipher(), Json)
-        val repository = CollieRepository(api, store, OriginValidator(), launchIntentStore = intents, intentJson = Json)
-        val controller = Robolectric.buildActivity(NewActivity::class.java, NewActivity.intent(app, scope))
-        val activity = controller.get()
-        NewActivity::class.java.getDeclaredField("repository").apply { isAccessible = true }.set(activity, repository)
+        if (clearIntents && fixtureOwner != null) {
+            // Independent scenarios retire only their own previous saved fixture, rather than
+            // clearing a global journal or silently retargeting the original immutable helper.
+            legacyActivityFixture.close()
+            legacyActivityFixture = LegacyActivityFixture(app)
+            fixtureOwner = null
+            fixtureApi = null
+        }
+        val api = apiOverride ?: fixtureApi ?: TestApi(authorized, rich)
+        val owner = fixtureOwner ?: run {
+            val connection = Connection(CollieOrigin("https://collie.example/"), "phone", "test-token")
+            val responseRepository = CollieRepository(api, TestStore(connection), OriginValidator())
+            try { legacyActivityFixture.installRepository(responseRepository) }
+            finally { responseRepository.dispose() }
+        }.also { fixtureOwner = it; fixtureApi = api }
+        check(fixtureApi === api) { "A recreated saved owner cannot change its response provider" }
+        repositoryOverride?.let { check(it.connection.value === owner.connection) }
+        val activityIntent = intentOverride?.let(::Intent) ?: owner.envelope(
+            NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope)).putOn(NewActivity.intent(app, scope))
+        val controller = Robolectric.buildActivity(NewActivity::class.java, activityIntent)
         controller.create(restoredState).start().resume()
         idleMain()
-        return Fixture(controller, api, repository)
+        val destination = ActivityServerDestination.retain(controller.get(), app.container)
+        assertEquals(owner.serverId, destination.serverId)
+        assertEquals(owner.credentialIncarnation, destination.credentialIncarnation)
+        return Fixture(controller, api, destination.repository)
     }
 
     private fun idleMain() = shadowOf(Looper.getMainLooper()).idle()

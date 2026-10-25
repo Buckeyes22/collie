@@ -1,5 +1,6 @@
 package com.lateapex.collie.ui
 
+import android.app.Activity
 import android.content.Intent
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -21,20 +22,47 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 
 @RunWith(RobolectricTestRunner::class)
 class SettingsRoutesTest {
     private val application = ApplicationProvider.getApplicationContext<CollieApplication>()
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    private lateinit var owner: SavedFixtureOwner
+    private val activityCleanup = mutableListOf<() -> Unit>()
 
     @Before
-    fun disconnect() {
-        application.getSharedPreferences(EncryptedConnectionStore.PREFERENCES, 0).edit().clear().commit()
-        application.container.connectionStore.clear()
+    fun installControlledDestinationFixture() {
+        assertTrue("Ready fixture starts without saved servers", application.container.serverRegistry.capture().records.isEmpty())
+        legacyActivityFixture = LegacyActivityFixture(application)
+        owner = LegacyFixtureDependencies.captureOwner(application.container,
+            com.lateapex.collie.domain.Connection(com.lateapex.collie.domain.CollieOrigin("https://settings-routes.fixture.invalid/"),
+                "Settings route", "fixture-token"), com.lateapex.collie.network.UnavailableFixtureApi)
+    }
+
+    @org.junit.After
+    fun releaseControlledDestinationFixture() {
+        activityCleanup.asReversed().forEach { runCatching { it() } }
+        activityCleanup.clear()
+        legacyActivityFixture.close()
+    }
+
+    private fun <T : Activity> start(controller: ActivityController<T>): ActivityController<T> {
+        activityCleanup += { controller.destroy() }
+        val activity = controller.get()
+        val kind = when (activity) {
+            is SettingsActivity -> NavigationTargetKind.SERVER_SETTINGS
+            is UpdatesActivity -> NavigationTargetKind.UPDATES
+            is PackActivity -> NavigationTargetKind.CREW
+            else -> error("Unexpected settings route fixture Activity")
+        }
+        owner.envelope(NavigationTarget(kind)).putOn(activity.intent)
+        return controller.create().start().resume()
     }
 
     @Test
     fun settingsLinksToDedicatedUpdateAndPackSurfaces() {
-        val settings = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
+        val settings = start(Robolectric.buildActivity(SettingsActivity::class.java)).get()
 
         settings.findViewById<android.view.View>(R.id.settings_updates_button).performClick()
         assertEquals(UpdatesActivity::class.java.name, shadowOf(settings).nextStartedActivity.component?.className)
@@ -44,12 +72,12 @@ class SettingsRoutesTest {
 
     @Test
     fun settingsHeaderReturnsClearTopToDashboard() {
-        val settings = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
+        val settings = start(Robolectric.buildActivity(SettingsActivity::class.java)).get()
 
         settings.findViewById<android.view.View>(R.id.settings_back_button).performClick()
 
         val intent = shadowOf(settings).nextStartedActivity
-        assertEquals(MainActivity::class.java.name, intent.component?.className)
+        assertEquals(DashboardActivity::class.java.name, intent.component?.className)
         assertTrue(intent.flags and Intent.FLAG_ACTIVITY_CLEAR_TOP != 0)
         assertTrue(intent.flags and Intent.FLAG_ACTIVITY_SINGLE_TOP != 0)
         assertTrue(settings.isFinishing)
@@ -57,7 +85,7 @@ class SettingsRoutesTest {
 
     @Test
     fun androidSystemBackRetainsNormalActivityStackBehavior() {
-        val settings = Robolectric.buildActivity(SettingsActivity::class.java).create().start().resume().get()
+        val settings = start(Robolectric.buildActivity(SettingsActivity::class.java)).get()
 
         settings.onBackPressedDispatcher.onBackPressed()
 
@@ -67,8 +95,8 @@ class SettingsRoutesTest {
 
     @Test
     fun updateAndPackSurfacesAreCapturableAndExposeTheirPrimaryContent() {
-        val updates = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
-        val pack = Robolectric.buildActivity(PackActivity::class.java).create().get()
+        val updates = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
+        val pack = start(Robolectric.buildActivity(PackActivity::class.java)).get()
 
         assertTrue(updates.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
         assertTrue(pack.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
@@ -82,7 +110,7 @@ class SettingsRoutesTest {
 
     @Test
     fun updateHeaderAlwaysReturnsToSettingsEvenWhenOpenedOutsideSettings() {
-        val updates = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val updates = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
 
         updates.findViewById<android.view.View>(R.id.updates_back_button).performClick()
 
@@ -95,11 +123,11 @@ class SettingsRoutesTest {
 
     @Test
     fun packHeaderReturnsHomeLikeTheWebRoute() {
-        val pack = Robolectric.buildActivity(PackActivity::class.java).create().get()
+        val pack = start(Robolectric.buildActivity(PackActivity::class.java)).get()
 
         pack.findViewById<android.view.View>(R.id.pack_back_button).performClick()
 
-        assertEquals(MainActivity::class.java.name, shadowOf(pack).nextStartedActivity.component?.className)
+        assertEquals(DashboardActivity::class.java.name, shadowOf(pack).nextStartedActivity.component?.className)
         assertTrue(pack.isFinishing)
     }
 

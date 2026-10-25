@@ -33,7 +33,7 @@ class CommittedAdmissionBoundaryTest {
         StoreFixture().use { f ->
             f.store.save(f.a)
             val paneReads = AtomicInteger()
-            val api = object : CollieApi by f.app.container.api {
+            val api = object : CollieApi by explicitRepositoryTestApi() {
                 override suspend fun snapshot(connection: Connection, scope: Scope) = snapshotValue(true)
                 override suspend fun pane(connection: Connection, address: PaneAddress, lines: Int, etag: String?, markSeen: Boolean): ApiResult<PaneReadResponse> {
                     paneReads.incrementAndGet()
@@ -96,7 +96,7 @@ class CommittedAdmissionBoundaryTest {
         StoreFixture().use { f ->
             f.store.save(f.a)
             val configCalls = AtomicInteger()
-            val api = object : CollieApi by f.app.container.api {
+            val api = object : CollieApi by explicitRepositoryTestApi() {
                 override suspend fun snapshot(connection: Connection, scope: Scope) = snapshotValue(true)
                 override suspend fun config(connection: Connection, scope: Scope): ApiResult<BridgeConfigResponse> {
                     configCalls.incrementAndGet()

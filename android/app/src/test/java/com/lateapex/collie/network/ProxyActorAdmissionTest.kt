@@ -25,28 +25,34 @@ class ProxyActorAdmissionTest {
         override fun clear() { state.value = null }
     }
     @Test fun actualAppContainerBootstrapReachesExactOwnedHttpsWithoutBorrowingProfileOrPairing() = runBlocking {
-        ProxyHttpsFixture().use { f ->
-            // Keep the actual AppContainer -> repository -> CollieApiClient -> always-installed
-            // interceptor. The test replaces only this API's TLS transport with a generated pinned
-            // socket; production TLS verification and interceptor configuration remain intact.
-            val app = AppContainer(f.context)
-            val client = app.httpClient.newBuilder().sslSocketFactory(f.client.sslSocketFactory, f.client.x509TrustManager!!).build()
-            val field = CollieApiClient::class.java.getDeclaredField("client").apply { isAccessible = true }
-            field.set(app.api, client)
+        ProxyHttpsFixture().use { f -> ExplicitSavedPairingFixture(explicitRepositoryTestApi()).use { isolated ->
+            val cleanClient = f.client
+            val app = AppContainer(isolated.context, isolated.cipher, cleanClient)
+            assertTrue(app.initializeStartupMigration() is StartupMigrationState.Ready)
+            val client = cleanClient.newBuilder().addInterceptor(NativeBootstrapInterceptor()).build()
+            val api = CollieApiClient(client, Json { ignoreUnknownKeys = true })
+            val candidate = Connection(f.connection.origin, "phone", null)
             f.store.clear()
             f.server.enqueue(MockResponse.Builder().body("{\"ok\":true,\"version\":\"fixture\",\"deposed\":false,\"mode\":\"solo\"}").build())
-            assertTrue(app.repository.probe(f.connection.origin.value) is ApiResult.Success)
+            assertTrue(api.health(candidate) is ApiResult.Success)
+            val service = app.serverPairingService
+            fun prepare(): Pair<PreparedServerPairing, ServerPairingInput> {
+                val input = ServerPairingInput(ServerPairingMode.Add(ServerId.random(), "phone"), candidate.origin.value, "phone", "owned-code")
+                return (service.prepare(input, { true }, app.dashboardNavigation.capture().revision) as PairingPrepareResult.Ready).prepared to input
+            }
             f.server.enqueue(MockResponse.Builder().code(400).body("{\"ok\":false,\"error\":\"fixture-code-refused\"}").build())
-            val pair = app.repository.pair(f.connection.origin.value, "phone", "owned-code") as ApiResult.Success
-            assertTrue(pair.value is PairResult.Refused)
+            val first = prepare()
+            assertEquals(PairingNetworkResult.Refused, service.pair(first.first, first.second) { true })
             for (request in listOf(f.server.takeRequest(), f.server.takeRequest())) {
-                assertNull(request.headers["Authorization"]); assertNull(request.headers["Collie-Proxy-Authorization"]); assertNull(request.headers["DPoP"]); assertNull(request.headers["Cookie"])
+                assertNull(request.headers["Authorization"]); assertNull(request.headers["Collie-Proxy-Authorization"])
+                assertNull(request.headers["DPoP"]); assertNull(request.headers["Cookie"])
                 assertTrue(request.target in listOf("/mount/api/health", "/mount/api/pair"))
+                assertNotNull(request.headers["X-Collie-Native-Request-Id"])
             }
             assertEquals(2, f.server.requestCount)
-            // Presence of configured identity custody must still reach the configured gateway's
-            // typed refusal; it cannot borrow or decrypt that custody for a fresh candidate.
-            f.context.getSharedPreferences("collie_proxy_identity_v1", android.content.Context.MODE_PRIVATE).edit().putString("record", "configured-custody-unavailable-to-bootstrap").commit()
+            // Configured private custody is deliberately unavailable to this isolated candidate.
+            isolated.context.getSharedPreferences("collie_proxy_identity_v1", android.content.Context.MODE_PRIVATE).edit()
+                .putString("record", "configured-custody-unavailable-to-bootstrap").commit()
             f.server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val id = request.headers["X-Collie-Native-Request-Id"]!!
@@ -56,17 +62,24 @@ class ProxyActorAdmissionTest {
                         .body("{\"source\":\"native_gateway\",\"factor\":\"identity\",\"code\":\"identity.required\",\"requestId\":\"$id\"}").build()
                 }
             }
-            for (answer in listOf(app.repository.probe(f.connection.origin.value), app.repository.pair(f.connection.origin.value, "phone", "owned-code"))) {
-                val failure = (answer as ApiResult.Failure).error as ApiFailure.Http
-                assertEquals(FailureSource.GATEWAY, failure.source); assertEquals(FailureFactor.IDENTITY, failure.factor); assertEquals("identity.required", failure.code)
-            }
+            val failure = (api.health(candidate) as ApiResult.Failure).error as ApiFailure.Http
+            assertEquals(FailureSource.GATEWAY, failure.source); assertEquals(FailureFactor.IDENTITY, failure.factor)
+            assertEquals("identity.required", failure.code)
+            val second = prepare()
+            assertEquals(PairingNetworkResult.Failed(PairingServiceFailure.UNAVAILABLE), service.pair(second.first, second.second) { true })
+            assertTrue(app.serverRegistry.capture().records.isEmpty())
+            assertTrue(app.serverRuntimeManager.all().isEmpty())
             assertEquals(4, f.server.requestCount)
-            for (request in listOf(f.server.takeRequest(), f.server.takeRequest())) { assertNull(request.headers["Authorization"]); assertNull(request.headers["Collie-Proxy-Authorization"]); assertNull(request.headers["DPoP"]) }
-            val candidate = Connection(f.connection.origin, "candidate", null)
+            for (request in listOf(f.server.takeRequest(), f.server.takeRequest())) {
+                assertNull(request.headers["Authorization"]); assertNull(request.headers["Collie-Proxy-Authorization"])
+                assertNull(request.headers["DPoP"]); assertNull(request.headers["Cookie"])
+            }
             val bad = okhttp3.Request.Builder().url(candidate.origin.value + "api/config").tag(Connection::class.java, candidate)
                 .tag(NativeBootstrapAdmission::class.java, NativeBootstrapAdmission(candidate, "GET", candidate.origin.value + "api/health")).build()
-            assertTrue(runCatching { client.newCall(bad).execute() }.isFailure); assertEquals(4, f.server.requestCount)
-        }
+            assertTrue(runCatching { client.newCall(bad).execute() }.isFailure)
+            assertEquals(4, f.server.requestCount)
+            app.serverRuntimeManager.close()
+        } }
     }
 
     @Test fun canonicalRepositoryOriginalActorAcrossHeldNonceAndQueuedInterceptorMakesZeroRetiredPostsAndFreshOne() = runBlocking {

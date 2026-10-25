@@ -7,7 +7,6 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.TextView
 import androidx.core.content.res.ResourcesCompat
-import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.data.AuthorityRetirement
 import com.lateapex.collie.data.ScopedReadContext
@@ -43,9 +42,11 @@ fun View.applyAppTypeface() {
 internal object PreferredTypeface {
     private data class LoadedOperatorFont(
         val row: OperatorFontRow,
-        val ownerFingerprint: String,
+        val selection: NativePreferences.OperatorTypefaceSelection,
+        val repository: com.lateapex.collie.data.CollieRepository,
         val actor: ScopedReadContext,
         val typeface: Typeface,
+        var retirement: AutoCloseable? = null,
     )
 
     private val roots = java.util.WeakHashMap<View, Boolean>()
@@ -56,9 +57,12 @@ internal object PreferredTypeface {
             current.filter(View::isAttachedToWindow).forEach { it.applyAppTypeface() }
         }
     }
-    @Volatile private var loadedOperator: LoadedOperatorFont? = null
-    @Volatile private var observedRepository: com.lateapex.collie.data.CollieRepository? = null
-    private var retirementObserver: AutoCloseable? = null
+    private val invalidations = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    fun observeInvalidation(listener: () -> Unit): AutoCloseable {
+        invalidations += listener
+        return AutoCloseable { invalidations -= listener }
+    }
+    private val loadedOperator = java.util.concurrent.atomic.AtomicReference<LoadedOperatorFont?>()
 
     fun selected(context: Context): NativePreferences.UiTypeface = NativePreferences(context).uiTypeface
 
@@ -76,53 +80,60 @@ internal object PreferredTypeface {
         }
     }
 
-    fun observe(repository: com.lateapex.collie.data.CollieRepository) {
-        synchronized(this) {
-            if (observedRepository === repository) return
-            retirementObserver?.close()
-            observedRepository = repository
-            retirementObserver = repository.onReadContextRetired(::onActorRetired)
+
+    private fun clear(loaded: LoadedOperatorFont) {
+        if (loadedOperator.compareAndSet(loaded, null)) {
+            loaded.retirement?.close()
+            refreshRoots()
+            invalidations.forEach { it() }
         }
     }
 
-    fun onActorRetired(event: AuthorityRetirement) {
-        val loaded = loadedOperator ?: return
-        if (event.affects(loaded.actor)) { loadedOperator = null; refreshRoots() }
+    fun clearLoadedOperatorFor(repository: com.lateapex.collie.data.CollieRepository) {
+        loadedOperator.get()?.takeIf { it.repository === repository }?.let(::clear)
+    }
+
+    fun clearLoadedOperatorForSelection(selection: NativePreferences.OperatorTypefaceSelection) {
+        loadedOperator.get()?.takeIf { it.selection == selection }?.let(::clear)
     }
 
     fun publishOperator(
         context: Context,
+        repository: com.lateapex.collie.data.CollieRepository,
         row: OperatorFontRow,
         actor: ScopedReadContext,
         typeface: Typeface,
         isCurrentSelection: () -> Boolean = { true },
     ): Boolean {
         if (!row.valid() || !isCurrentSelection()) return false
-        val app = context.applicationContext as? CollieApplication ?: return false
+        if (!repository.isCurrent(actor)) return false
         val ownerFingerprint = actor.custodyOwner.storageIdentity
-        if (!isCurrentSelection() || !app.container.repository.isCurrent(actor)) return false
-        // Fence again immediately before durable selection mutation as well as publication.
-        if (!isCurrentSelection()) return false
-        if (!NativePreferences(context).selectOperatorTypeface(row.family, row.basename, ownerFingerprint)) return false
-        loadedOperator = LoadedOperatorFont(row, ownerFingerprint, actor, typeface)
-        if (!isCurrentSelection() || !app.container.repository.isCurrent(actor)) {
-            if (loadedOperator?.actor === actor) loadedOperator = null
+        if (actor.committedServerId != null && actor.connectionIncarnation == null) return false
+        val selection = NativePreferences.OperatorTypefaceSelection(row.family, row.basename, ownerFingerprint,
+            actor.committedServerId?.value, actor.connectionIncarnation.takeIf { actor.committedServerId != null }, actor.requestScope)
+        val persisted = repository.acknowledgeLocalCustody(actor) {
+            isCurrentSelection() && NativePreferences(context).selectOperatorTypeface(row.family, row.basename, ownerFingerprint,
+                selection.serverId, selection.credentialIncarnation, selection.scope)
+        }
+        if (!persisted || !isCurrentSelection() || !repository.isCurrent(actor)) return false
+        val loaded = LoadedOperatorFont(row, selection, repository, actor, typeface)
+        loaded.retirement = repository.onReadContextRetired { event -> if (event.affects(actor)) clear(loaded) }
+        loadedOperator.getAndSet(loaded)?.retirement?.close()
+        if (!isCurrentSelection() || !repository.isCurrent(actor) || NativePreferences(context).operatorTypefaceSelection != selection) {
+            clear(loaded)
             return false
         }
         refreshRoots()
         return true
     }
 
-    fun clearLoadedOperator() { loadedOperator = null; refreshRoots() }
+    fun clearLoadedOperator() { loadedOperator.get()?.let(::clear) }
 
     private fun currentOperator(context: Context): Typeface? {
         val selection = NativePreferences(context).operatorTypefaceSelection ?: return null
-        val loaded = loadedOperator ?: return null
-        val app = context.applicationContext as? CollieApplication ?: return null
-        if (loaded.row.family != selection.family || loaded.row.basename != selection.basename ||
-            loaded.ownerFingerprint != selection.ownerFingerprint || !app.container.repository.isCurrent(loaded.actor)
-        ) {
-            if (loadedOperator === loaded) loadedOperator = null
+        val loaded = loadedOperator.get() ?: return null
+        if (loaded.selection != selection || !selection.matches(loaded.actor) || !loaded.repository.isCurrent(loaded.actor)) {
+            clear(loaded)
             return null
         }
         return loaded.typeface

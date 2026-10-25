@@ -84,24 +84,47 @@ class FilesActivity : AppCompatActivity() {
     private var pendingAnchor: String? = null
     private var externalDialog: AlertDialog? = null
     private var adapter = FileListAdapter(::onEntry)
-    private val repository get() = (application as CollieApplication).container.repository
-    private val imageLoader get() = (application as CollieApplication).container.imageLoader
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
+    private val imageLoader get() = destination.imageLoader
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val id = intent.getStringExtra(EXTRA_TARGET_ID)?.takeIf { it.isNotBlank() && it.length <= 512 } ?: run { finish(); return }
-        target = when (intent.getStringExtra(EXTRA_TARGET_KIND)) {
+        if (!destination.available) {
+            destination.showUnavailable(this)
+            return
+        }
+        val addressed = destination.target
+        val extraId = intent.getStringExtra(EXTRA_TARGET_ID)?.takeIf { it.isNotBlank() && it.length <= 512 }
+        val id = (addressed?.subjectId ?: addressed?.workspaceId ?: extraId)?.takeIf { it.isNotBlank() && it.length <= 512 } ?: run { finish(); return }
+        target = when (when (addressed?.kind) {
+            NavigationTargetKind.FILES -> if (addressed.subjectId != null) "pane" else "workspace"
+            null -> intent.getStringExtra(EXTRA_TARGET_KIND)
+            else -> "invalid"
+        }) {
             "workspace" -> FilesTarget.Workspace(id)
             "pane" -> FilesTarget.Pane(id)
             else -> { finish(); return }
         }
-        scope = Scope(intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank), intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank))
+        val legacyScope = Scope(intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank), intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank))
+        if (addressed != null && ((extraId != null && extraId != id) ||
+                intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank)?.let { it != addressed.scope.host } == true ||
+                intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank)?.let { it != addressed.scope.session } == true)) {
+            destination.showUnavailable(this)
+            return
+        }
+        scope = addressed?.scope ?: legacyScope
         buildContent()
         val handoffRequired = savedInstanceState?.getBoolean(STATE_HANDOFF_REQUIRED, false) == true ||
             intent.getBooleanExtra(EXTRA_HANDOFF_REQUIRED, false)
         savedHandoffRequired = handoffRequired
         val directory = if (savedInstanceState != null) savedInstanceState.getString(STATE_DIRECTORY).orEmpty() else intent.getStringExtra(EXTRA_DIRECTORY).orEmpty()
-        val path = if (savedInstanceState != null) savedInstanceState.getString(STATE_PATH) else intent.getStringExtra(EXTRA_PATH)
+        val legacyPath = if (savedInstanceState != null) savedInstanceState.getString(STATE_PATH) else intent.getStringExtra(EXTRA_PATH)
+        if (addressed?.resourceId != null && legacyPath != null && legacyPath != addressed.resourceId) {
+            destination.showUnavailable(this)
+            return
+        }
+        val path = addressed?.resourceId ?: legacyPath
         val openReference = if (savedInstanceState == null) intent.getStringExtra(EXTRA_REFERENCE) else null
         returnToOriginOnBack = savedInstanceState?.getBoolean(STATE_REFERENCE_RETURN)
             ?: (intent.getStringExtra(EXTRA_REFERENCE)?.let { RelativeFilePath.parse(it) != null } == true)
@@ -112,7 +135,7 @@ class FilesActivity : AppCompatActivity() {
         pendingAnchor = (if (savedInstanceState != null) savedInstanceState.getString(STATE_ANCHOR) else intent.getStringExtra(EXTRA_ANCHOR))?.take(256)
         showPreview = savedInstanceState?.getBoolean(STATE_PREVIEW) ?: (pendingAnchor != null)
         viewModel = ViewModelProvider(this, FilesViewModel.Factory(application, target, scope, directory, path, ignored, openReference,
-            handoffRequired, intent.getStringExtra(EXTRA_HANDOFF_TOKEN), intent.getStringExtra(EXTRA_PATH)))[FilesViewModel::class.java]
+            handoffRequired, intent.getStringExtra(EXTRA_HANDOFF_TOKEN), intent.getStringExtra(EXTRA_PATH), repository))[FilesViewModel::class.java]
         invalidationSubscription = viewModel.onPageRetired {
             // This subscription survives STOPPED. The VM's custody lock has already been released.
             val clear = Runnable {
@@ -150,7 +173,8 @@ class FilesActivity : AppCompatActivity() {
                 sourceButton.isVisible = false
                 previewButton.isVisible = false
                 progress.isVisible = false
-                fileTitle.text = target.id
+                fileTitle.text = ownerQualifiedTitle(target.id)
+                fileTitle.contentDescription = ownerQualifiedTitle(target.id)
                 breadcrumb.text = ""
                 findViewById<EditText>(R.id.files_find).setText("")
                 findViewById<EditText>(R.id.files_line).setText("")
@@ -204,6 +228,7 @@ class FilesActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        if (!::viewModel.isInitialized) { super.onSaveInstanceState(outState); return }
         outState.putBoolean(STATE_REFERENCE_RETURN, returnToOriginOnBack)
         outState.putBoolean(STATE_HANDOFF_REQUIRED, intent.getBooleanExtra(EXTRA_HANDOFF_REQUIRED, false) ||
             savedHandoffRequired)
@@ -228,7 +253,7 @@ class FilesActivity : AppCompatActivity() {
         previewReads.clear()
         if (::sourceContent.isInitialized) rememberTextCopies(sourceContent, acceptedPageContext)
         wipeCopiedText(all = true)
-        adapter.wipeRetiredCopies(repository::isActorRetired, all = true)
+        if (::viewModel.isInitialized) adapter.wipeRetiredCopies(repository::isActorRetired, all = true)
         dismissOldPreviewDialog()
         super.onDestroy()
     }
@@ -273,7 +298,9 @@ class FilesActivity : AppCompatActivity() {
         previewButton.isVisible = false
         listingControls.isVisible = listing != null
         sourceControls.isVisible = source != null && context != null && !source.binary && !showPreview
-        fileTitle.text = source?.path?.substringAfterLast('/') ?: target.id
+        val fileLabel = source?.path?.substringAfterLast('/') ?: target.id
+        fileTitle.text = ownerQualifiedTitle(fileLabel)
+        fileTitle.contentDescription = ownerQualifiedTitle(source?.path ?: target.id)
         val shownDirectory = source?.path?.substringBeforeLast('/', "") ?: state.directory
         breadcrumb.isVisible = context != null
         if (context != null && state.answer != null) setBreadcrumb(shownDirectory, context, state.answer) else breadcrumb.text = ""
@@ -520,7 +547,13 @@ class FilesActivity : AppCompatActivity() {
                                     currentSource != source || acceptedPageContext !== context || !repository.isCurrent(context) || generation != previewGeneration
                                 ) return@launchPreviewRead
                                 if (link.anchor != null && link.path.value == source.path) scrollToHeading(link.anchor)
-                                else startActivity(FilesActivity.intent(this@FilesActivity, target, scope, path = link.path.value, openReference = true, anchor = link.anchor))
+                                else startActivity(destination.putOn(
+                                    FilesActivity.intent(this@FilesActivity, target, scope, path = link.path.value, openReference = true, anchor = link.anchor),
+                                    NavigationTarget(NavigationTargetKind.FILES, scope,
+                                        subjectId = (target as? FilesTarget.Pane)?.id,
+                                        workspaceId = (target as? FilesTarget.Workspace)?.id,
+                                        resourceId = link.path.value),
+                                ))
                             }
                         }
                     }
@@ -689,6 +722,9 @@ class FilesActivity : AppCompatActivity() {
     }
 
     private fun dismissOldPreviewDialog() { externalDialog?.dismiss(); externalDialog = null }
+
+    private fun ownerQualifiedTitle(value: String): String =
+        listOfNotNull(destination.ownerDisplayName, value.takeIf(String::isNotBlank)).joinToString(" · ")
 
     private fun layoutParams() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()

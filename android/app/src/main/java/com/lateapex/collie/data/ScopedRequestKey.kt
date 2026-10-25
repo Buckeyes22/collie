@@ -11,6 +11,8 @@ data class ScopedRequestKey(
     val host: String?,
     val session: String?,
     val subjectIdentity: String?,
+    /** Live identity only; this key is not a durable recovery envelope. */
+    val laneId: LaneId = legacyReadLane,
 ) {
     val scope: Scope get() = Scope(host, session)
 }

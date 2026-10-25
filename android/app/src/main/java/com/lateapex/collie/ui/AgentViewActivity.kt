@@ -10,9 +10,15 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.withStarted
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
+import com.lateapex.collie.data.ScopedControlReceipt
+import com.lateapex.collie.data.ScopedReadContext
+import com.lateapex.collie.data.ScopedControlReceiptStore
+import com.lateapex.collie.network.validFor
 import com.lateapex.collie.domain.PaneAddress
 import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.AgentViewRequest
@@ -29,11 +35,14 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import java.util.UUID
 
 /** Separates a local preview predicate from the explicit Herdr terminal-view projection. */
 class AgentViewActivity : AppCompatActivity() {
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
     private lateinit var address: PaneAddress
     private lateinit var status: TextView
     private lateinit var filterInput: EditText
@@ -45,21 +54,35 @@ class AgentViewActivity : AppCompatActivity() {
     private var paneRows: List<PaneSummary> = emptyList()
     private var requestContext: com.lateapex.collie.data.ScopedReadContext? = null
     private var reconciliationRequired = false
+    private var retirement: AutoCloseable? = null
+    private var presentationGeneration = 0L
+    private var presentationActive = false
+    private var freshReadReady = false
+    private lateinit var actions: LinearLayout
+    private lateinit var custody: ScopedControlReceiptCustody
+    private val json get() = (application as CollieApplication).container.json
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        reconciliationRequired = savedInstanceState?.getBoolean(STATE_RECONCILIATION_REQUIRED) ?: false
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind != NavigationTargetKind.AGENT) { destination.showUnavailable(this); return }
         window.prepareEdgeToEdgeContent()
-        val pane = intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)?.takeIf(String::isNotBlank) ?: run { finish(); return }
-        val scope = Scope(intent.getStringExtra(PaneActivity.EXTRA_HOST)?.takeIf(String::isNotBlank), intent.getStringExtra(PaneActivity.EXTRA_SESSION)?.takeIf(String::isNotBlank))
+        val pane = (if (addressed != null) addressed.subjectId else intent.getStringExtra(PaneActivity.EXTRA_PANE_ID))
+            ?.takeIf(String::isNotBlank) ?: run { destination.showUnavailable(this); return }
+        val scope = addressed?.scope ?: Scope(intent.getStringExtra(PaneActivity.EXTRA_HOST)?.takeIf(String::isNotBlank), intent.getStringExtra(PaneActivity.EXTRA_SESSION)?.takeIf(String::isNotBlank))
         address = PaneAddress(scope, pane)
-        repository.selectSubject(scope, pane)
         requestContext = repository.readContext(scope, pane)
+        if (requestContext == null || !repository.isCurrent(requestContext!!)) { destination.showUnavailable(this); return }
+        custody = ScopedControlReceiptCustody((application as CollieApplication).container.scopedControlReceiptStore,
+            requestContext!!, ScopedControlReceiptStore.AGENT_VIEW, json, "agentView.receipt", savedInstanceState, STATE_RECONCILIATION_REQUIRED)
+        if (custody.refusedRestoration) { destination.showUnavailable(this); return }
+        syncPending()
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(20), dp(20), dp(20)) }
         val scroll = ScrollView(this).apply { addView(column) }
         setContentView(scroll)
         window.applySafeContentInsets(scroll)
-        column.addView(TextView(this).apply { text = getString(R.string.agent_view_title); textSize = 22f })
+        column.addView(TextView(this).apply { text = destination.ownerDisplayName?.let { "${getString(R.string.agent_view_title)} · $it" } ?: getString(R.string.agent_view_title); textSize = 22f })
         column.addView(TextView(this).apply { text = getString(R.string.agent_view_explainer); textSize = 15f })
         status = TextView(this).also(column::addView)
         filterInput = EditText(this).apply {
@@ -75,34 +98,97 @@ class AgentViewActivity : AppCompatActivity() {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }.also(column::addView)
         labelInput = EditText(this).apply { hint = getString(R.string.agent_view_label_hint); maxLines = 1 }.also(column::addView)
-        column.addView(button(getString(R.string.agent_view_preview_local)) { previewLocally() })
         localResults = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES }
         column.addView(localResults)
-        column.addView(button(getString(R.string.agent_view_apply_terminal)) { applyTerminalView() })
-        column.addView(button(getString(R.string.agent_view_clear_terminal)) { clearTerminalView() })
-        column.addView(button(getString(R.string.agent_view_refresh)) { refresh() })
-        refresh()
+        actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also(column::addView)
+        listOf(filterInput, sortInput, labelInput).forEach { it.isSaveEnabled = false; it.importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO }
+        retirement = repository.onReadContextRetired { event ->
+            if (!event.retiresReadActor) return@onReadContextRetired
+            withRetirementOnMain(event, { requestContext }) {
+                invalidatePresentation()
+                requestContext = null
+                status.text = getString(R.string.agent_view_unavailable)
+            }
+        }
     }
+
+    private fun syncPending() { reconciliationRequired = custody.blocked }
+    private fun presentationCurrent(generation: Long, captured: com.lateapex.collie.data.ScopedReadContext): Boolean =
+        presentationActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && generation == presentationGeneration &&
+            requestContext === captured && repository.isCurrent(captured)
+    private fun launchPresentation(block: suspend (Long, com.lateapex.collie.data.ScopedReadContext) -> Unit): kotlinx.coroutines.Job {
+        val generation = presentationGeneration
+        val captured = requestContext
+        return lifecycleScope.launch {
+            lifecycle.withStarted { Unit }
+            if (captured != null && presentationCurrent(generation, captured)) block(generation, captured)
+        }
+    }
+    private fun buildActions() {
+        wipePluginViews(actions)
+        actions.addView(button(getString(R.string.agent_view_preview_local)) { previewLocally() })
+        actions.addView(button(getString(R.string.agent_view_apply_terminal)) { applyTerminalView() })
+        actions.addView(button(getString(R.string.agent_view_clear_terminal)) { clearTerminalView() })
+        actions.addView(button(getString(R.string.agent_view_refresh)) { refresh() })
+    }
+    private fun invalidatePresentation() {
+        presentationActive = false; presentationGeneration++; freshReadReady = false
+        if (::custody.isInitialized) { custody.markUnknown(); syncPending() }
+        clearPrivateCopies()
+        if (::actions.isInitialized) wipePluginViews(actions)
+        if (::status.isInitialized) status.text = ""
+    }
+
+    private fun clearPrivateCopies() {
+        paneRows = emptyList(); paneFacts = null; currentAgent = null
+        if (::localResults.isInitialized) wipePluginViews(localResults)
+        if (::filterInput.isInitialized) { filterInput.text.clear(); sortInput.text.clear(); labelInput.text.clear() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!::actions.isInitialized || requestContext?.let(repository::isCurrent) != true) return
+        presentationActive = true; freshReadReady = false
+        buildActions(); refresh()
+    }
+    override fun onStop() { invalidatePresentation(); super.onStop() }
+    override fun onDestroy() { retirement?.close(); retirement = null; invalidatePresentation(); super.onDestroy() }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean(STATE_RECONCILIATION_REQUIRED, reconciliationRequired)
+        if (::custody.isInitialized) custody.save(outState)
         super.onSaveInstanceState(outState)
     }
 
-    private fun refresh() = lifecycleScope.launch {
+    private fun refresh() = launchPresentation { presentation, captured ->
         status.text = getString(R.string.agent_view_loading)
-        if (requestContext == null) { status.text = getString(R.string.agent_view_unavailable); return@launch }
-        currentAgent = (repository.paneAgentIdentity(address, requestContext) as? ApiResult.Success)?.value?.takeIf { it.ok && it.paneId == address.paneId }?.agent
-        if (currentAgent == null) { status.text = getString(R.string.agent_view_identity_unavailable); return@launch }
-        val snapshot = (repository.snapshot(address.scope, requestContext) as? ApiResult.Success)?.value
+        freshReadReady = false
+        custody.reload(); syncPending()
+        val pending = custody.pending
+        if (pending != null) {
+            val receipt = repository.agentViewOperation(pending.requestId, captured)
+            if (!presentationCurrent(presentation, captured)) return@launchPresentation
+            val operation = (receipt as? ApiResult.Success)?.value?.operation
+            if (operation != null && operation.validFor(pending.requestId) && operation.capability == "agentViews" &&
+                operation.state in setOf("succeeded", "refused")) custody.acknowledge(repository, pending)
+            syncPending()
+        }
+        val identity = repository.paneAgentIdentity(address, captured)
+        if (!presentationCurrent(presentation, captured)) return@launchPresentation
+        currentAgent = (identity as? ApiResult.Success)?.value?.takeIf { it.ok && it.paneId == address.paneId }?.agent
+        if (currentAgent == null) { status.text = getString(R.string.agent_view_identity_unavailable); return@launchPresentation }
+        val snapshot = (repository.snapshot(address.scope, captured) as? ApiResult.Success)?.value
+        if (!presentationCurrent(presentation, captured)) return@launchPresentation
         paneRows = snapshot?.let { it.agents + it.shellPanes }?.filter {
             it.host == address.scope.host && it.session == address.scope.session
         }.orEmpty()
         paneFacts = paneRows.firstOrNull { it.paneId == address.paneId && it.agent == currentAgent }
-        if (address.scope.host != null) { status.text = getString(R.string.agent_view_lead_only); return@launch }
-        when (val result = repository.agentView(requestContext)) {
+        if (address.scope.host != null) { status.text = getString(R.string.agent_view_lead_only); return@launchPresentation }
+        val result = repository.agentView(captured)
+        if (!presentationCurrent(presentation, captured)) return@launchPresentation
+        when (result) {
             is ApiResult.Success -> {
-                if (result.value.authoritative && !result.value.reconcileRequired) reconciliationRequired = false
+                freshReadReady = paneFacts != null
                 status.text = if (reconciliationRequired) getString(R.string.agent_view_unknown) else if (result.value.view == null) getString(R.string.agent_view_none) else getString(R.string.agent_view_receipt, result.value.view.toString())
             }
             is ApiResult.Failure -> status.text = problem(result.error)
@@ -112,13 +198,15 @@ class AgentViewActivity : AppCompatActivity() {
 
     /** Apply the same closed declarative predicate to a local snapshot list. */
     private fun previewLocally() {
+        val captured = requestContext ?: return
+        if (!freshReadReady || !presentationCurrent(presentationGeneration, captured)) return
         val draft = parseDraft() ?: run { status.text = getString(R.string.agent_view_invalid); return }
         if (paneFacts == null) { status.text = getString(R.string.agent_view_unavailable); return }
         val evaluated = paneRows.map { pane -> pane to (draft.filter?.let { evaluate(it, pane) } ?: true) }
         val matches = evaluated.filter { it.second == true }.map { it.first }
         val unknown = evaluated.count { it.second == null }
         status.text = getString(R.string.agent_view_local_count, matches.size, unknown)
-        localResults.removeAllViews()
+        wipePluginViews(localResults)
         matches.take(64).forEach { pane ->
             localResults.addView(TextView(this).apply {
                 text = getString(R.string.agent_view_local_row, pane.paneLabel?.takeIf(String::isNotBlank) ?: pane.paneId, pane.agent, pane.status.name.lowercase())
@@ -204,35 +292,66 @@ class AgentViewActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyTerminalView() = lifecycleScope.launch {
-        if (reconciliationRequired) { status.text = getString(R.string.agent_view_unknown); return@launch }
-        if (requestContext == null) { status.text = getString(R.string.agent_view_unavailable); return@launch }
-        if (address.scope.host != null) { status.text = getString(R.string.agent_view_lead_only); return@launch }
-        if (currentAgent == null || paneFacts == null) { status.text = getString(R.string.agent_view_identity_unavailable); return@launch }
+    private fun applyTerminalView() = launchPresentation { presentation, captured ->
+        custody.reload(); syncPending()
+        if (reconciliationRequired) { status.text = getString(R.string.agent_view_unknown); return@launchPresentation }
+        if (address.scope.host != null) { status.text = getString(R.string.agent_view_lead_only); return@launchPresentation }
+        if (!freshReadReady || !repository.writesAllowed(address.scope, captured.key.subjectIdentity) || currentAgent == null || paneFacts == null) { status.text = getString(R.string.agent_view_identity_unavailable); return@launchPresentation }
         val draft = parseDraft()
         val label = labelInput.text.toString().trim().takeIf(String::isNotEmpty)
         if (draft == null) {
             status.text = getString(R.string.agent_view_invalid)
-            return@launch
+            return@launchPresentation
         }
         status.text = getString(R.string.agent_view_sending)
-        when (val result = repository.setAgentView(draft.copy(requestId = requestId(), label = label), requestContext)) {
-            is ApiResult.Success -> if (result.value.ok) status.text = getString(R.string.agent_view_applied) else { reconciliationRequired = true; status.text = getString(R.string.agent_view_unknown); refresh() }
-            is ApiResult.Failure -> if (result.error.mutationOutcomeUnknown()) { reconciliationRequired = true; status.text = getString(R.string.agent_view_unknown) } else status.text = problem(result.error)
-            is ApiResult.NotModified -> { reconciliationRequired = true; status.text = getString(R.string.agent_view_unknown) }
+        val request = draft.copy(requestId = requestId(), label = label)
+        dispatchMutation(presentation, captured, request.requestId,
+            json.encodeToString(AgentViewRequest.serializer(), request).encodeToByteArray(), R.string.agent_view_applied) { before ->
+            repository.setAgentView(request, captured, beforeDispatch = before)
         }
     }
 
-    private fun clearTerminalView() = lifecycleScope.launch {
-        if (reconciliationRequired) { status.text = getString(R.string.agent_view_unknown); return@launch }
-        if (requestContext == null) { status.text = getString(R.string.agent_view_unavailable); return@launch }
-        if (address.scope.host != null) { status.text = getString(R.string.agent_view_lead_only); return@launch }
+    private fun clearTerminalView() = launchPresentation { presentation, captured ->
+        custody.reload(); syncPending()
+        if (reconciliationRequired) { status.text = getString(R.string.agent_view_unknown); return@launchPresentation }
+        if (!freshReadReady || !repository.writesAllowed(address.scope, captured.key.subjectIdentity)) { status.text = getString(R.string.agent_view_identity_unavailable); return@launchPresentation }
+        if (address.scope.host != null) { status.text = getString(R.string.agent_view_lead_only); return@launchPresentation }
         status.text = getString(R.string.agent_view_sending)
-        when (val result = repository.clearAgentView(requestId(), requestContext)) {
-            is ApiResult.Success -> if (result.value.ok) status.text = getString(R.string.agent_view_cleared) else { reconciliationRequired = true; status.text = getString(R.string.agent_view_unknown); refresh() }
-            is ApiResult.Failure -> if (result.error.mutationOutcomeUnknown()) { reconciliationRequired = true; status.text = getString(R.string.agent_view_unknown) } else status.text = problem(result.error)
-            is ApiResult.NotModified -> { reconciliationRequired = true; status.text = getString(R.string.agent_view_unknown) }
+        val requestId = requestId()
+        val wire = json.encodeToString(MapSerializer(String.serializer(), String.serializer()), mapOf("requestId" to requestId))
+        dispatchMutation(presentation, captured, requestId, wire.encodeToByteArray(), R.string.agent_view_cleared) { before ->
+            repository.clearAgentView(requestId, captured, beforeDispatch = before)
         }
+    }
+
+    private suspend fun dispatchMutation(presentation: Long, captured: ScopedReadContext, requestId: String, wire: ByteArray,
+        success: Int, dispatch: suspend (() -> Boolean) -> ApiResult<com.lateapex.collie.network.AgentViewRouteResponse>) {
+        var reserved: ScopedControlReceipt? = null
+        val result = custody.dispatch {
+            dispatch {
+                if (!presentationCurrent(presentation, captured) || !repository.writesAllowed(address.scope, captured.key.subjectIdentity)) false
+                else { reserved = custody.reserve(repository, requestId, wire); syncPending(); reserved != null }
+            }
+        }
+        if (!presentationCurrent(presentation, captured)) return
+        val original = reserved ?: run {
+            syncPending()
+            status.text = if (result is ApiResult.Failure) problem(result.error) else getString(R.string.agent_view_unavailable)
+            return
+        }
+        finishMutation(result, original, success)
+    }
+
+    private fun finishMutation(result: ApiResult<com.lateapex.collie.network.AgentViewRouteResponse>, original: ScopedControlReceipt, successMessage: Int) {
+        when (result) {
+            is ApiResult.Success -> if (result.value.ok && result.value.requestId == original.requestId && result.value.receipt &&
+                result.value.source?.startsWith("collie.native.") == true && custody.acknowledge(repository, original)) status.text = getString(successMessage)
+                else { custody.markUnknown(); status.text = getString(R.string.agent_view_unknown) }
+            is ApiResult.Failure -> if (!result.error.definiteScopedControlRefusal()) { custody.markUnknown(); status.text = getString(R.string.agent_view_unknown) }
+                else { custody.acknowledge(repository, original); status.text = problem(result.error) }
+            is ApiResult.NotModified -> { custody.markUnknown(); status.text = getString(R.string.agent_view_unknown) }
+        }
+        syncPending()
     }
 
     private fun requestId() = UUID.randomUUID().toString().replace('-', '_')
@@ -245,7 +364,12 @@ class AgentViewActivity : AppCompatActivity() {
         else -> getString(R.string.agent_view_unavailable)
     }
 
-    private fun button(label: String, action: () -> Unit) = Button(this).apply { text = label; setOnClickListener { action() }; layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT) }
+    private fun button(label: String, action: () -> Unit) = Button(this).apply {
+        val generation = presentationGeneration
+        val captured = requestContext
+        text = label; setOnClickListener { if (captured != null && presentationCurrent(generation, captured)) action() }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {

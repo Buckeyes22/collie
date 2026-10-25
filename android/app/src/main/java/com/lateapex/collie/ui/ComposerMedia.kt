@@ -117,7 +117,7 @@ internal class ComposerMediaActions(
 ) {
     private val transcribeRequest = transcribe
 
-    suspend fun speechAvailability(): SpeechAvailability = when (val result = config()) {
+    suspend fun speechAvailability(readConfig: suspend () -> ApiResult<BridgeConfigResponse> = config): SpeechAvailability = when (val result = readConfig()) {
         is ApiResult.Success -> result.value.stt.toAvailability()
         is ApiResult.Failure -> SpeechAvailability.Hidden
         is ApiResult.NotModified -> SpeechAvailability.Hidden

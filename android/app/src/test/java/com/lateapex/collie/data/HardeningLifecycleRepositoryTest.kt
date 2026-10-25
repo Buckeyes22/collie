@@ -32,7 +32,7 @@ class HardeningLifecycleRepositoryTest {
         val address = PaneAddress(Scope(host = "desk", session = "work"), "w1:p1")
 
         val first = repository.readPane(address) as ApiResult.Success
-        repository.connectReadOnly("https://two.example/", "phone")
+        store.save(Connection(CollieOrigin("https://two.example/"), "phone", "other-token"))
         val second = repository.readPane(address) as ApiResult.Success
 
         assertEquals("https://one.example/", first.value.pane.text)
@@ -53,7 +53,7 @@ class HardeningLifecycleRepositoryTest {
         val address = PaneAddress(paneId = "p1")
         val pending = async { repository.readPane(address) }
         entered.await()
-        repository.disconnect()
+        assertTrue(repository.disconnect(requireNotNull(repository.readContext())))
         store.save(Connection(original.origin, original.label, "new-token"))
         release.complete(Unit)
         assertTrue(pending.await() is ApiResult.Failure)
@@ -98,11 +98,32 @@ class HardeningLifecycleRepositoryTest {
         assertNull("old response must not repopulate its cache", api.etags.last())
     }
 
+    /** Explicit unit-store custody witness; no application or selected-owner lookup. */
     private class FakeStore(initial: Connection) : ConnectionStore {
         private val value = MutableStateFlow<Connection?>(initial)
         override val connection: StateFlow<Connection?> = value
-        override fun save(connection: Connection) { value.value = connection }
-        override fun clear() { value.value = null }
+        private var snapshot = CommittedConnectionSnapshot(1, java.util.UUID.randomUUID().toString(), initial)
+        private val listeners = java.util.concurrent.CopyOnWriteArrayList<(CommittedConnectionSnapshot) -> Unit>()
+        override fun captureCommitted() = snapshot
+        override fun observeCommitted(observer: (CommittedConnectionSnapshot) -> Unit): AutoCloseable {
+            listeners += observer
+            return AutoCloseable { listeners -= observer }
+        }
+        override fun save(connection: Connection) {
+            snapshot = CommittedConnectionSnapshot(snapshot.revision + 1, java.util.UUID.randomUUID().toString(), connection)
+            value.value = connection
+            listeners.forEach { it(snapshot) }
+        }
+        override fun clear() {
+            snapshot = CommittedConnectionSnapshot(snapshot.revision + 1, null, null)
+            value.value = null
+            listeners.forEach { it(snapshot) }
+        }
+        override fun compareAndSet(expected: CommittedConnectionSnapshot, replacement: Connection?): Boolean {
+            if (snapshot !== expected) return false
+            if (replacement == null) clear() else save(replacement)
+            return true
+        }
     }
 
     private class FakeApi : CollieApi {

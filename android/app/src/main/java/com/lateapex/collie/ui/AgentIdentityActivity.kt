@@ -26,7 +26,8 @@ import java.util.concurrent.CountDownLatch
 
 /** Read-only, scoped agent/session provenance. State authority stays unknown unless the owner reports it. */
 class AgentIdentityActivity : AppCompatActivity() {
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
     private lateinit var address: PaneAddress
     private lateinit var content: LinearLayout
     private lateinit var viewModel: AgentIdentityViewModel
@@ -35,19 +36,22 @@ class AgentIdentityActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind != NavigationTargetKind.AGENT) { destination.showUnavailable(this); return }
         window.prepareEdgeToEdgeContent()
-        val paneId = intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty) ?: run {
+        val paneId = (if (addressed != null) addressed.subjectId else intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)?.trim()?.takeIf(String::isNotEmpty)) ?: run {
             finish()
             return
         }
-        address = PaneAddress(
-            Scope(
+        val scope = addressed?.scope ?: Scope(
                 host = intent.getStringExtra(PaneActivity.EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
                 session = intent.getStringExtra(PaneActivity.EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty),
-            ), paneId,
-        )
-        repository.selectSubject(address.scope, address.paneId)
-        viewModel = androidx.lifecycle.ViewModelProvider(this, AgentIdentityViewModel.Factory(application, address))
+            )
+        address = PaneAddress(scope, paneId)
+        val originalActor = repository.readContext(scope, paneId)
+        if (originalActor == null || !repository.isCurrent(originalActor)) { destination.showUnavailable(this); return }
+        viewModel = androidx.lifecycle.ViewModelProvider(this, AgentIdentityViewModel.Factory(application, address, repository, originalActor))
             .get(AgentIdentityViewModel::class.java)
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -85,14 +89,14 @@ class AgentIdentityActivity : AppCompatActivity() {
     private fun clearContentAndAcknowledge(renderCurrentState: Boolean = false) {
         if (!::content.isInitialized) return
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            content.removeAllViews()
+            wipePluginViews(content)
             if (renderCurrentState && ::viewModel.isInitialized) renderState(viewModel.state.value)
             return
         }
         val complete = CountDownLatch(1)
         val posted = Handler(Looper.getMainLooper()).post {
             if (::content.isInitialized) {
-                content.removeAllViews()
+                wipePluginViews(content)
                 if (renderCurrentState && ::viewModel.isInitialized) renderState(viewModel.state.value)
             }
             complete.countDown()
@@ -116,8 +120,8 @@ class AgentIdentityActivity : AppCompatActivity() {
     private fun renderState(state: AgentIdentityUiState) {
         if (!viewModel.isCurrentPresentation(state)) return
         renderedActor = viewModel.originalActorFor(state) ?: renderedActor
-        content.removeAllViews()
-        addText(getString(R.string.agent_identity_title), 20f, bold = true)
+        wipePluginViews(content)
+        addText(destination.ownerDisplayName?.let { "${getString(R.string.agent_identity_title)} · $it" } ?: getString(R.string.agent_identity_title), 20f, bold = true)
         when {
             state.loading -> addText(getString(R.string.agent_identity_loading), 16f)
             state.identity != null -> renderIdentity(state.identity)
@@ -134,7 +138,9 @@ class AgentIdentityActivity : AppCompatActivity() {
         content.addView(Button(this).apply {
             text = getString(R.string.agent_identity_manage_integrations)
             contentDescription = text
-            setOnClickListener { startActivity(Intent(this@AgentIdentityActivity, IntegrationsActivity::class.java)) }
+            setOnClickListener {
+                startActivity(destination.putOn(Intent(this@AgentIdentityActivity, IntegrationsActivity::class.java), NavigationTarget(NavigationTargetKind.INTEGRATIONS, address.scope)))
+            }
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
     }
 

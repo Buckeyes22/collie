@@ -19,11 +19,18 @@ import androidx.test.espresso.action.ViewActions.scrollTo
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.withId
+import androidx.test.espresso.matcher.ViewMatchers.withTagValue
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.domain.Connection
+import com.lateapex.collie.domain.CollieOrigin
+import com.lateapex.collie.domain.PaneAddress
+import com.lateapex.collie.domain.Scope
+import com.lateapex.collie.network.ApiFailure
+import com.lateapex.collie.network.ApiResult
+import com.lateapex.collie.network.CollieApi
 import com.lateapex.collie.network.CrewMember
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -39,51 +46,61 @@ class HardeningUiDeviceTest {
     @Test
     fun paneDraftSurvivesRealOrientationChange() {
         val paneId = "hardening-rotation-fixture"
-        val connectionStore = app.container.connectionStore
-        val previousConnection = connectionStore.connection.value
-        val draftKey = listOf("", "", "", paneId).joinToString("|")
-        val preferences = NativePreferences(app)
-        val intent = Intent(app, PaneActivity::class.java)
-            .putExtra(PaneActivity.EXTRA_PANE_ID, paneId)
-            .putExtra(PaneActivity.EXTRA_AGENT, "shell")
-            .putExtra(PaneActivity.EXTRA_FRESH_PANE, true)
-        var originalOrientation = app.resources.configuration.orientation
+        NativeInstrumentationGuard.requireOwnedHttpsFixture(app)
+        val fixtureOrigin = requireNotNull(InstrumentationRegistry.getArguments().getString("fixtureOrigin"))
+        val connection = Connection(CollieOrigin(fixtureOrigin.trimEnd('/') + "/"), "rotation fixture", "fixture-only")
+        NativeSavedOwnerFixture.create(app, connection, noNetworkApi()).use { fixture ->
+            val address = PaneAddress(Scope(), paneId)
+            var draftCustody: com.lateapex.collie.data.LocalDraftCustody? = null
+            val intent = Intent(app, PaneActivity::class.java)
+                .putExtra(PaneActivity.EXTRA_PANE_ID, paneId)
+                .putExtra(PaneActivity.EXTRA_AGENT, "shell")
+                .putExtra(PaneActivity.EXTRA_FRESH_PANE, true)
+            fixture.envelope(NavigationTarget(NavigationTargetKind.PANE, subjectId = paneId)).putOn(intent)
+            var originalOrientation = app.resources.configuration.orientation
+            try {
+                ActivityScenario.launch<PaneActivity>(intent).use { scenario ->
+                    try {
+                        scenario.onActivity { activity ->
+                            originalOrientation = activity.resources.configuration.orientation
+                            val repository = fixture.repositoryFor(activity)
+                            draftCustody = requireNotNull(repository.localDraftCustody(address))
+                            activity.findViewById<EditText>(R.id.reply_input).setText("rotation-safe local draft")
+                        }
+                        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
 
-        try {
-            connectionStore.clear()
-            ActivityScenario.launch<PaneActivity>(intent).use { scenario ->
-                try {
-                    scenario.onActivity { activity ->
-                        originalOrientation = activity.resources.configuration.orientation
-                        activity.findViewById<EditText>(R.id.reply_input).setText("rotation-safe local draft")
-                    }
-                    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-
-                    val targetOrientation = if (originalOrientation == Configuration.ORIENTATION_LANDSCAPE) {
-                        Configuration.ORIENTATION_PORTRAIT
-                    } else {
-                        Configuration.ORIENTATION_LANDSCAPE
-                    }
-                    scenario.onActivity { activity ->
-                        activity.requestedOrientation = requestedOrientation(targetOrientation)
-                    }
-                    awaitOrientation(scenario, targetOrientation)
-                    scenario.onActivity { activity ->
+                        val targetOrientation = if (originalOrientation == Configuration.ORIENTATION_LANDSCAPE) {
+                            Configuration.ORIENTATION_PORTRAIT
+                        } else {
+                            Configuration.ORIENTATION_LANDSCAPE
+                        }
+                        scenario.onActivity { activity ->
+                            activity.requestedOrientation = requestedOrientation(targetOrientation)
+                        }
+                        awaitOrientation(scenario, targetOrientation)
+                        scenario.onActivity { activity ->
+                            assertEquals(
+                                "rotation-safe local draft",
+                                activity.findViewById<EditText>(R.id.reply_input).text.toString(),
+                            )
+                        }
+                        val custody = requireNotNull(draftCustody)
                         assertEquals(
                             "rotation-safe local draft",
-                            activity.findViewById<EditText>(R.id.reply_input).text.toString(),
+                            NativePreferences(app).paneDraft(custody.key, custody.owner, custody.scope, custody.localIdentity),
                         )
+                    } finally {
+                        scenario.onActivity { activity ->
+                            activity.requestedOrientation = requestedOrientation(originalOrientation)
+                        }
+                        awaitOrientation(scenario, originalOrientation)
                     }
-                } finally {
-                    scenario.onActivity { activity ->
-                        activity.requestedOrientation = requestedOrientation(originalOrientation)
-                    }
-                    awaitOrientation(scenario, originalOrientation)
+                }
+            } finally {
+                draftCustody?.let { custody ->
+                    NativePreferences(app).savePaneDraft(custody.key, "", custody.owner, custody.scope, custody.localIdentity)
                 }
             }
-        } finally {
-            preferences.savePaneDraft(draftKey, "")
-            restoreConnection(previousConnection)
         }
     }
 
@@ -95,13 +112,10 @@ class HardeningUiDeviceTest {
             fontScale >= 1.9f,
         )
 
-        val connectionStore = app.container.connectionStore
-        val previousConnection = connectionStore.connection.value
         val preferences = NativePreferences(app)
         val originalDraftSize = preferences.draftFontSize
         val testDraftSize = 14
         try {
-            connectionStore.clear()
             preferences.draftFontSize = testDraftSize
             ActivityScenario.launch(SettingsActivity::class.java).use {
                 onView(withId(R.id.settings_draft_size_increase))
@@ -117,7 +131,6 @@ class HardeningUiDeviceTest {
             }
         } finally {
             preferences.draftFontSize = originalDraftSize
-            restoreConnection(previousConnection)
         }
     }
 
@@ -129,20 +142,19 @@ class HardeningUiDeviceTest {
             fontScale >= 1.9f,
         )
 
-        val connectionStore = app.container.connectionStore
-        val previousConnection = connectionStore.connection.value
-        try {
-            connectionStore.clear()
-            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        ActivityScenario.launch<ServerPairingActivity>(
+            ServerPairingActivity.addIntent(app, originalNavigationRevision = 1L),
+        ).use { scenario ->
                 val displayWidthDp = scenarioActivityWidthDp(scenario)
-                val labels = listOf(
-                    R.id.pair_button to R.string.pair_and_connect,
-                    R.id.connect_button to R.string.connect_read_only,
+                val actions = listOf(
+                    "submit" to R.string.server_pairing_submit,
+                    "cancel" to R.string.server_pairing_cancel,
                 )
-                labels.forEach { (buttonId, labelId) ->
-                    onView(withId(buttonId)).perform(scrollTo()).check(matches(isDisplayed()))
+                actions.forEach { (tag, labelId) ->
+                    val action = onView(withTagValue(org.hamcrest.Matchers.equalTo(tag)))
+                    action.perform(scrollTo()).check(matches(isDisplayed()))
                     scenario.onActivity { activity ->
-                        val button = activity.findViewById<TextView>(buttonId)
+                        val button = activity.window.decorView.findViewWithTag<TextView>(tag)
                         val textLayout = requireNotNull(button.layout) { "button text must be laid out" }
                         val ellipsisCount = (0 until textLayout.lineCount).sumOf(textLayout::getEllipsisCount)
                         val expectedLabel = activity.getString(labelId)
@@ -163,9 +175,11 @@ class HardeningUiDeviceTest {
                             button.minimumHeight >= 48f * button.resources.displayMetrics.density,
                         )
                         assertTrue("setup action remains enabled and touchable", button.isEnabled && button.isClickable)
-                        if (displayWidthDp <= 360f) {
+                        val textWidthPx = button.paint.measureText(expectedLabel)
+                        val usableWidthPx = button.width - button.compoundPaddingLeft - button.compoundPaddingRight
+                        if (displayWidthDp <= 360f && textWidthPx > usableWidthPx) {
                             assertTrue(
-                                "narrow large-text layout should wrap the complete label",
+                                "a label wider than its usable control width should wrap completely",
                                 textLayout.lineCount >= 2,
                             )
                         }
@@ -178,19 +192,12 @@ class HardeningUiDeviceTest {
                         assertTrue("visible button area must be non-empty", visibleBounds.height() >= button.height)
                     }
                 }
-            }
-        } finally {
-            restoreConnection(previousConnection)
         }
     }
 
     @Test
     fun scaledPackFormationDrawsAndUsesShiftedTouchAndAccessibilityBounds() {
-        val connectionStore = app.container.connectionStore
-        val previousConnection = connectionStore.connection.value
-        connectionStore.clear()
-        try {
-            ActivityScenario.launch(SettingsActivity::class.java).use { scenario ->
+        ActivityScenario.launch(SettingsActivity::class.java).use { scenario ->
                 scenario.onActivity { activity ->
                     val configuration = Configuration(activity.resources.configuration).apply { fontScale = 2f }
                     val context = activity.createConfigurationContext(configuration)
@@ -278,9 +285,6 @@ class HardeningUiDeviceTest {
                     }
                 }
             }
-        } finally {
-            restoreConnection(previousConnection)
-        }
     }
 
     private fun awaitOrientation(scenario: ActivityScenario<PaneActivity>, expected: Int) {
@@ -293,7 +297,7 @@ class HardeningUiDeviceTest {
         assertEquals("activity did not reach requested orientation", expected, actual)
     }
 
-    private fun scenarioActivityWidthDp(scenario: ActivityScenario<MainActivity>): Float {
+    private fun scenarioActivityWidthDp(scenario: ActivityScenario<ServerPairingActivity>): Float {
         var widthDp = 0f
         scenario.onActivity { activity ->
             widthDp = activity.resources.displayMetrics.widthPixels / activity.resources.displayMetrics.density
@@ -308,10 +312,13 @@ class HardeningUiDeviceTest {
             android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
 
-    private fun restoreConnection(connection: Connection?) {
-        app.container.connectionStore.clear()
-        connection?.let(app.container.connectionStore::save)
-    }
+    private fun noNetworkApi(): CollieApi = java.lang.reflect.Proxy.newProxyInstance(
+        CollieApi::class.java.classLoader,
+        arrayOf(CollieApi::class.java),
+    ) { _, method, _ ->
+        if (method.declaringClass == Any::class.java) null
+        else ApiResult.Failure(ApiFailure.Network("instrumentation fixture disables network"))
+    } as CollieApi
 
     private fun member(id: String, lead: Boolean = false) = CrewMember(
         id = id,

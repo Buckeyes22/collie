@@ -115,7 +115,11 @@ class EncryptedConnectionStore(
 ) : ConnectionStore {
     private val preferences: SharedPreferences =
         preferencesOverride ?: context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-    private val persistenceLock = Any()
+    private val persistenceLock = synchronized(migrationLocks) {
+        migrationLocks.getOrPut(preferences) { Any() }
+    }
+    private var committedRaw: String? = preferences.getString(RECORD, null)
+    private var migrationSourceUnreadable = false
     private val current = AtomicReference(read())
     private val committedObservers = java.util.concurrent.CopyOnWriteArrayList<(CommittedConnectionSnapshot) -> Unit>()
     private val notifications = MutableStateFlow(current.get())
@@ -174,7 +178,7 @@ class EncryptedConnectionStore(
         val changed = synchronized(persistenceLock) {
             val actual = current.get()
             if (actual.revision != expected.revision || actual.incarnationId != expected.incarnationId ||
-                actual.connection !== expected.connection) false
+                actual.connection !== expected.connection || preferences.getString(RECORD, null) != committedRaw) false
             else { commitLocked(replacement); true }
         }
         if (changed) schedulePublication()
@@ -183,18 +187,69 @@ class EncryptedConnectionStore(
 
     /** Called only under persistenceLock. No observer or external ACK runs in this transaction. */
     private fun commitLocked(connection: Connection?) {
+        // Unconditional save/clear must not let a stale handle overwrite another handle's commit,
+        // including during rollback after an ambiguous preference ACK.
+        check(preferences.getString(RECORD, null) == committedRaw) { "Encrypted Collie connection source changed" }
         val prior = current.get()
         val revision = Math.addExact(prior.revision, 1L)
         val id = if (connection == null) null
             else prior.incarnationId?.takeIf { prior.connection === connection } ?: java.util.UUID.randomUUID().toString()
-        if (connection == null) {
-            check(preferences.edit().remove(RECORD).commit()) { "Unable to clear encrypted Collie connection" }
-        } else persist(connection, id!!)
+        val priorRaw = committedRaw
+        val intendedRaw = connection?.let { encodeConnection(it, id!!) }
+        try {
+            val editor = preferences.edit()
+            if (intendedRaw == null) editor.remove(RECORD) else editor.putString(RECORD, intendedRaw)
+            check(editor.commit()) { "Unable to persist encrypted Collie connection" }
+            check(preferences.getString(RECORD, null) == intendedRaw) { "Encrypted Collie connection read-back failed" }
+        } catch (failure: Exception) {
+            // A false/throwing commit can already have changed SharedPreferences memory. Restore
+            // only this failed candidate, never an independently changed successor envelope.
+            runCatching {
+                if (preferences.getString(RECORD, null) == intendedRaw && intendedRaw != priorRaw) {
+                    val rollback = preferences.edit()
+                    if (priorRaw == null) rollback.remove(RECORD) else rollback.putString(RECORD, priorRaw)
+                    rollback.commit()
+                }
+            }
+            // No ACK publishes a new snapshot. A deliberate retry still requires a fresh commit;
+            // failed rollback that leaves different bytes remains fenced by the existing raw CAS.
+            throw failure
+        }
         // Failed encryption/persistence leaves the original complete committed witness unchanged.
+        committedRaw = intendedRaw
+        migrationSourceUnreadable = false
         current.set(CommittedConnectionSnapshot(revision, id, connection))
     }
 
-    private fun persist(connection: Connection, incarnationId: String) {
+    /** Exact encrypted source identity survives restart; the process revision/object does not. */
+    internal fun captureForMigration(expected: LegacyMigrationSourceProof? = null): LegacyMigrationCapture = synchronized(persistenceLock) {
+        check(!migrationSourceUnreadable) { "Legacy connection requires storage recovery" }
+        val raw = preferences.getString(RECORD, null)
+        check(raw == committedRaw) { "Legacy connection source changed outside this committed handle" }
+        val snapshot = current.get()
+        val proof = LegacyMigrationSourceProof.of(raw, snapshot)
+        check(expected == null || proof == expected) { "Legacy migration source has changed" }
+        LegacyMigrationCapture(snapshot, proof)
+    }
+
+    /** Reacquire the real current snapshot only after checking durable original-envelope proof. */
+    internal fun clearMigrationSource(expected: LegacyMigrationSourceProof): LegacyMigrationCleanup {
+        val result = synchronized(persistenceLock) {
+            val raw = preferences.getString(RECORD, null)
+            check(!migrationSourceUnreadable && raw == committedRaw) { "Legacy connection requires storage recovery" }
+            if (raw == null && current.get().connection == null) LegacyMigrationCleanup.AlreadyAbsent
+            else if (LegacyMigrationSourceProof.of(raw, current.get()) != expected) LegacyMigrationCleanup.SourceChanged
+            else {
+                commitLocked(null)
+                check(preferences.getString(RECORD, null) == null) { "Legacy cleanup read-back failed" }
+                LegacyMigrationCleanup.Cleared
+            }
+        }
+        if (result == LegacyMigrationCleanup.Cleared) schedulePublication()
+        return result
+    }
+
+    private fun encodeConnection(connection: Connection, incarnationId: String): String {
         require(connection.label.isNotBlank() && connection.label.length <= MAX_LABEL_CHARS)
         val clear = json.encodeToString(
             StoredConnection.serializer(),
@@ -209,9 +264,7 @@ class EncryptedConnectionStore(
                 ciphertext = Base64.encodeToString(envelope.ciphertext, Base64.NO_WRAP),
             ),
         )
-        check(preferences.edit().putString(RECORD, encoded).commit()) {
-            "Unable to persist encrypted Collie connection"
-        }
+        return encoded
     }
 
     override fun clear() {
@@ -237,7 +290,7 @@ class EncryptedConnectionStore(
     }
 
     private fun read(): CommittedConnectionSnapshot {
-        val encoded = preferences.getString(RECORD, null) ?: return CommittedConnectionSnapshot(0, null, null)
+        val encoded = committedRaw ?: return CommittedConnectionSnapshot(0, null, null)
         return try {
             val stored = json.decodeFromString(StoredEnvelope.serializer(), encoded)
             require(stored.version == ENVELOPE_VERSION)
@@ -254,8 +307,9 @@ class EncryptedConnectionStore(
             CommittedConnectionSnapshot(0, record.incarnationId,
                 Connection(originValidator.requireValid(record.origin), record.label, record.token))
         } catch (_: Exception) {
-            // Synchronous removal prevents a repeatedly crashing envelope from surviving process death.
-            preferences.edit().remove(RECORD).commit()
+            // Preserve original bytes for explicit storage recovery. Startup migration must not
+            // mistake an unreadable credential for a genuinely empty installation.
+            migrationSourceUnreadable = true
             CommittedConnectionSnapshot(0, null, null)
         }
     }
@@ -276,6 +330,7 @@ class EncryptedConnectionStore(
     )
 
     companion object {
+        private val migrationLocks = java.util.IdentityHashMap<SharedPreferences, Any>()
         internal const val PREFERENCES = "collie_connection"
         internal const val RECORD = "encrypted_record"
         private const val ENVELOPE_VERSION = 1

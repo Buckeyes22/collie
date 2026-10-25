@@ -1,6 +1,5 @@
 package com.lateapex.collie.ui
 
-import android.content.Context
 import android.content.DialogInterface
 import android.os.Looper
 import android.view.View
@@ -11,11 +10,8 @@ import com.google.android.material.button.MaterialButton
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.data.AuthorityInvalidation
-import com.lateapex.collie.data.CipherEnvelope
 import com.lateapex.collie.data.CollieRepository
 import com.lateapex.collie.data.ConnectionStore
-import com.lateapex.collie.data.LaunchIntentStore
-import com.lateapex.collie.data.SecretCipher
 import com.lateapex.collie.domain.CollieOrigin
 import com.lateapex.collie.domain.Connection
 import com.lateapex.collie.domain.Scope
@@ -53,7 +49,6 @@ class LaunchRecoveryRetirementTest {
     }
 
     private fun exercise(failure: ApiFailure, permanent: Boolean) {
-        app.getSharedPreferences("collie_launch_intents", Context.MODE_PRIVATE).edit().clear().commit()
         val connection = Connection(CollieOrigin("https://identity.fixture/"), "phone", "current-fixture-token")
         val store = object : ConnectionStore {
             private val state = MutableStateFlow<Connection?>(connection)
@@ -63,7 +58,7 @@ class LaunchRecoveryRetirementTest {
         }
         var posts = 0
         var body: String? = null
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(SnapshotResponse("fixture",
                 device = DeviceAuthorization(true, "phone", true), agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1), 200)
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(receiptContextBound = true), 200)
@@ -76,25 +71,36 @@ class LaunchRecoveryRetirementTest {
                 return ApiResult.Failure(failure)
             }
         }
-        val cipher = object : SecretCipher {
-            override fun encrypt(plaintext: ByteArray) = CipherEnvelope(ByteArray(12) { 7 }, plaintext.map { (it.toInt() xor 0x5a).toByte() }.toByteArray())
-            override fun decrypt(envelope: CipherEnvelope) = envelope.ciphertext.map { (it.toInt() xor 0x5a).toByte() }.toByteArray()
-        }
-        val repository = CollieRepository(api, store, app.container.originValidator, launchIntentStore = LaunchIntentStore(app, cipher, Json))
-        val controller = Robolectric.buildActivity(LaunchRecipeActivity::class.java, LaunchRecipeActivity.intent(app, Scope(), LaunchRecipeActivity.MODE_RUN))
-        LaunchRecipeActivity::class.java.getDeclaredField("repository").apply { isAccessible = true }.set(controller.get(), repository)
+        // This source repository contributes only a controlled API response provider. The
+        // Activity below retains the actual Ready saved-owner repository and its real encrypted
+        // launch journal from the production runtime factory.
+        val legacyActivityFixture = LegacyActivityFixture(app)
+        val responseFixture = CollieRepository(api, store, app.container.originValidator)
+        val owner = legacyActivityFixture.installRepository(responseFixture)
+        val scope = Scope()
+        val launchIntent = owner.envelope(NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope))
+            .putOn(LaunchRecipeActivity.intent(app, scope, LaunchRecipeActivity.MODE_RUN))
+        val controller = Robolectric.buildActivity(LaunchRecipeActivity::class.java, launchIntent)
         controller.create().start().resume().visible()
+        val activity = controller.get()
+        val destination = ActivityServerDestination.retain(activity, app.container)
+        assertEquals(owner.serverId, destination.serverId)
+        assertEquals(owner.credentialIncarnation, destination.credentialIncarnation)
+        assertEquals(NavigationTargetKind.NEW_LAUNCH, destination.target?.kind)
+        assertEquals(scope, destination.target?.scope)
+        val repository = destination.repository
+        assertSame("The Activity repository uses the exact committed fixture connection", owner.connection,
+            requireNotNull(repository.readContext(scope)).connection)
         var admissionClosedDuringFailure = false
         var actorPermanentlyRetired = false
-        val captured = repository.readContext()!!
+        val captured = repository.readContext(scope)!!
         val registration = repository.onAuthorityInvalidated { reason ->
             if (reason == AuthorityInvalidation.ACCESS_FROZEN) {
-                admissionClosedDuringFailure = !repository.isCurrent(captured) && repository.readContext() == null && !repository.writesAllowed()
+                admissionClosedDuringFailure = !repository.isCurrent(captured) && repository.readContext(scope) == null && !repository.writesAllowed()
                 actorPermanentlyRetired = repository.isActorRetired(captured)
             }
         }
         try {
-            val activity = controller.get()
             idleUntil { repository.writesAllowed() && buttons(activity.window.decorView).any { it.text == activity.getString(R.string.recipes_reload) && it.isEnabled } }
             views(activity.window.decorView).filterIsInstance<EditText>().first { it.hint == activity.getString(R.string.recipes_run_input) }.setText("printf reviewed-fixture")
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500))
@@ -128,7 +134,9 @@ class LaunchRecoveryRetirementTest {
             assertEquals("settlement never performs an automatic replay", 1, posts)
         } finally {
             registration.close()
-            controller.destroy()
+            controller.pause().stop().destroy()
+            responseFixture.dispose()
+            legacyActivityFixture.close()
         }
     }
 

@@ -5,8 +5,6 @@ import android.content.res.Configuration
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
-import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.SavedStateViewModelFactory
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -45,6 +43,8 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -53,26 +53,30 @@ import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class CacheWatchViewModelTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+
+    @Before fun setUpActivityRouting() {
+        legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext())
+    }
+
+    @After fun tearDownActivityRouting() { legacyActivityFixture.close() }
+
     @Test
-    fun activityRecreationRestoresExactPeerAddressAndRefreshUsesSameScope() {
+    fun activityRecreationRetainsExactCapturedPeerAddressAndRefreshUsesSameScope() {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         val address = PaneAddress(Scope(host = "peer-east", session = "work"), "w2:p7")
         val fake = FakeApi(app, address).apply {
             setResult = ApiResult.Failure(ApiFailure.Http(409, "no session", "cache.no_session"))
         }
-        val repository = repository(fake)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val original = app.container.repository
-        field.set(app.container, repository)
+        val responseFixture = repository(fake)
+        legacyActivityFixture.installRepository(responseFixture)
         val controller = Robolectric.buildActivity(CacheWatchActivity::class.java, CacheWatchActivity.intent(app, address))
             .create().start().resume()
+        val repository = ActivityServerDestination.retain(controller.get(), app.container).repository
         try {
             shadowOf(Looper.getMainLooper()).idle()
             val firstActivity = controller.get()
-            val first = ViewModelProvider(
-                firstActivity,
-                SavedStateViewModelFactory(app, firstActivity, firstActivity.intent.extras),
-            )[CacheWatchViewModel::class.java]
+            val first = explicitViewModel(firstActivity, app, address, repository)
             assertEquals(address, first.address)
             val watchSwitch = findWatchSwitch(firstActivity.window.decorView)!!
             assertFalse(watchSwitch.isChecked)
@@ -91,10 +95,7 @@ class CacheWatchViewModelTest {
             shadowOf(Looper.getMainLooper()).idle()
             val recreatedActivity = controller.get()
             assertNotSame(firstActivity, recreatedActivity)
-            val restored = ViewModelProvider(
-                recreatedActivity,
-                SavedStateViewModelFactory(app, recreatedActivity, recreatedActivity.intent.extras),
-            )[CacheWatchViewModel::class.java]
+            val restored = explicitViewModel(recreatedActivity, app, address, repository)
             assertEquals(address, restored.address)
             restored.refresh()
             shadowOf(Looper.getMainLooper()).idle()
@@ -102,27 +103,24 @@ class CacheWatchViewModelTest {
             assertEquals(listOf(address, address), fake.watchReads)
         } finally {
             controller.pause().stop().destroy()
-            field.set(app.container, original)
         }
     }
 
     @Test
-    fun savedPeerAddressSurvivesRefreshAndViewModelRecreationWithoutLosingScope() = withMainDispatcher { dispatcher ->
+    fun explicitlyCapturedPeerAddressSurvivesRefreshAndViewModelRecreationWithoutLosingScope() = withMainDispatcher { dispatcher ->
         runTest(dispatcher) {
             val app = ApplicationProvider.getApplicationContext<CollieApplication>()
             val scope = Scope(host = "peer-east", session = "work")
             val address = PaneAddress(scope, "w2:p7")
             val fake = FakeApi(app, address)
             val repository = repository(fake)
-            val args = savedArgs(address)
-
-            val first = CacheWatchViewModel(app as Application, SavedStateHandle(args), repository)
+            val first = CacheWatchViewModel(app as Application, address, repository)
             advanceUntilIdle()
             assertEquals(address, first.address)
             first.refresh()
             advanceUntilIdle()
 
-            val recreated = CacheWatchViewModel(app, SavedStateHandle(args), repository)
+            val recreated = CacheWatchViewModel(app, address, repository)
             advanceUntilIdle()
 
             assertEquals(address, recreated.address)
@@ -141,7 +139,7 @@ class CacheWatchViewModelTest {
                 setResult = ApiResult.Failure(ApiFailure.Http(409, "no session", "cache.no_session"))
             }
             val repository = repository(fake)
-            val viewModel = CacheWatchViewModel(app as Application, SavedStateHandle(savedArgs(address)), repository)
+            val viewModel = CacheWatchViewModel(app as Application, address, repository)
             advanceUntilIdle()
             assertTrue(CacheWatchControlState.switchEnabled(viewModel.state.value))
 
@@ -167,7 +165,7 @@ class CacheWatchViewModelTest {
             val pending = CompletableDeferred<ApiResult<CacheWatchResponse>>()
             val fake = FakeApi(app, address).apply { pendingSetResult = pending }
             val repository = repository(fake)
-            val viewModel = CacheWatchViewModel(app as Application, SavedStateHandle(savedArgs(address)), repository)
+            val viewModel = CacheWatchViewModel(app as Application, address, repository)
             advanceUntilIdle()
 
             viewModel.setWatching(true)
@@ -193,7 +191,7 @@ class CacheWatchViewModelTest {
                 watch = CacheWatchResponse(on = true, global = false, watchable = false, warnSeconds = 75)
                 setResult = ApiResult.Success(watch.copy(on = false), 200)
             }
-            val viewModel = CacheWatchViewModel(app as Application, SavedStateHandle(savedArgs(address)), repository(fake))
+            val viewModel = CacheWatchViewModel(app as Application, address, repository(fake))
             advanceUntilIdle()
 
             assertTrue(CacheWatchControlState.switchEnabled(viewModel.state.value))
@@ -217,7 +215,7 @@ class CacheWatchViewModelTest {
                 catalogResult = ApiResult.Success(CacheRulesResponse(listOf(rule)), 200, etag = "old-origin-etag")
             }
             val repository = repository(fake)
-            val vm = CacheWatchViewModel(app, SavedStateHandle(savedArgs(address)), repository)
+            val vm = CacheWatchViewModel(app, address, repository)
             advanceUntilIdle()
             val displayed = vm.state.value
             assertEquals(rule, displayed.rule)
@@ -249,7 +247,7 @@ class CacheWatchViewModelTest {
             val pending = CompletableDeferred<ApiResult<CacheRulesResponse>>()
             val fake = FakeApi(app, address).apply { cache = PaneCacheReading(ruleId = "rule"); pendingCatalog = pending }
             val repository = repository(fake)
-            val vm = CacheWatchViewModel(app, SavedStateHandle(savedArgs(address)), repository)
+            val vm = CacheWatchViewModel(app, address, repository)
             runCurrent()
             val loading = vm.state.value
             assertTrue(loading.loading)
@@ -286,7 +284,7 @@ class CacheWatchViewModelTest {
                 override fun clear() { connection.value = null }
             }
             val repository = CollieRepository(fake, store, OriginValidator())
-            val vm = CacheWatchViewModel(app, SavedStateHandle(savedArgs(address)), repository)
+            val vm = CacheWatchViewModel(app, address, repository)
             runCurrent()
             assertTrue(vm.state.value.loading)
             store.save(Connection(CollieOrigin("https://cache-watch.fixture/"), "same label", "replacement credential"))
@@ -325,7 +323,7 @@ class CacheWatchViewModelTest {
                     "documented", "source", "https://source/", "2026-10-01"))), 200, etag = "catalog")
             }
             val repository = CollieRepository(fake, store, OriginValidator())
-            val vm = CacheWatchViewModel(app, SavedStateHandle(savedArgs(address)), repository)
+            val vm = CacheWatchViewModel(app, address, repository)
             advanceUntilIdle()
             val oldFrame = vm.state.value
             assertNotNull(oldFrame.rule)
@@ -364,18 +362,17 @@ class CacheWatchViewModelTest {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         val address = PaneAddress(Scope(host = "peer-east", session = "work"), "w2:p7")
         val fake = FakeApi(app, address)
-        val repository = repository(fake)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val original = app.container.repository
-        field.set(app.container, repository)
+        val responseFixture = repository(fake)
+        legacyActivityFixture.installRepository(responseFixture)
         val controller = Robolectric.buildActivity(CacheWatchActivity::class.java, CacheWatchActivity.intent(app, address))
             .create().start().resume()
+        val repository = ActivityServerDestination.retain(controller.get(), app.container).repository
         try {
             shadowOf(Looper.getMainLooper()).idle()
             val activity = controller.get()
             val switch = findWatchSwitch(activity.window.decorView)!!
             assertTrue(switch.isEnabled)
-            val vm = ViewModelProvider(activity, SavedStateViewModelFactory(app, activity, activity.intent.extras))[CacheWatchViewModel::class.java]
+            val vm = explicitViewModel(activity, app, address, repository)
             val oldListenerField = android.widget.CompoundButton::class.java.getDeclaredField("mOnCheckedChangeListener").apply { isAccessible = true }
             val queuedOldGesture = oldListenerField.get(switch) as android.widget.CompoundButton.OnCheckedChangeListener
             val finished = java.util.concurrent.CountDownLatch(1)
@@ -411,15 +408,18 @@ class CacheWatchViewModelTest {
             assertTrue(fake.watchWrites.isEmpty())
         } finally {
             controller.destroy()
-            field.set(app.container, original)
         }
     }
 
-    private fun savedArgs(address: PaneAddress) = mapOf(
-        CacheWatchViewModel.KEY_PANE_ID to address.paneId,
-        CacheWatchViewModel.KEY_HOST to address.scope.host,
-        CacheWatchViewModel.KEY_SESSION to address.scope.session,
-    )
+    private fun explicitViewModel(
+        activity: CacheWatchActivity,
+        application: CollieApplication,
+        address: PaneAddress,
+        repository: CollieRepository,
+    ) = ViewModelProvider(activity, object : ViewModelProvider.Factory {
+        override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T =
+            modelClass.cast(CacheWatchViewModel(application, address, repository))
+    })[CacheWatchViewModel::class.java]
 
     private fun repository(api: CollieApi): CollieRepository {
         val initialConnection = Connection(CollieOrigin("https://cache-watch.fixture/"), "fixture", "paired")
@@ -437,7 +437,7 @@ class CacheWatchViewModelTest {
         return null
     }
 
-    private class FakeApi(app: CollieApplication, private val address: PaneAddress) : CollieApi by app.container.api {
+    private class FakeApi(app: CollieApplication, private val address: PaneAddress) : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
         val snapshotScopes = mutableListOf<Scope>()
         val watchReads = mutableListOf<PaneAddress>()
         val watchWrites = mutableListOf<Pair<PaneAddress, Boolean>>()

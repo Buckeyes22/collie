@@ -5,6 +5,8 @@ import androidx.test.core.app.ApplicationProvider
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -17,6 +19,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
+// Standalone store contracts construct their own cipher and journals; no app startup graph.
+@org.robolectric.annotation.Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class PaneLayoutIntentStoreTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
@@ -52,6 +56,87 @@ class PaneLayoutIntentStoreTest {
         assertEquals(PaneLayoutReservation.Reserved, store.reserve(intent("req-1", "{}", "plan-1")))
         assertTrue(store.resolve(owner, "req-1"))
         assertEquals(null, store.unresolved(owner))
+    }
+
+    @Test fun savedServerRoutesPartitionSamePaneRequestAndRetirementTombstoneSurvivesRestart() {
+        val original = ScopedCustodyOwner(owner.origin, owner.origin, owner.deviceIdentity)
+        val routeA = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), "00000000-0000-4000-8000-000000000001", original)
+        val routeB = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), routeA.credentialIncarnation, original)
+        val ownerA = owner.copy(savedServerRoute = routeA, credentialIncarnation = routeA.credentialIncarnation)
+        val ownerB = owner.copy(savedServerRoute = routeB, credentialIncarnation = routeB.credentialIncarnation)
+        val store = PaneLayoutIntentStore(context, cipher, json)
+        val a = intent("same-request", "{\"opaque\":\"A\"}", "same-plan").copy(owner = ownerA)
+        val b = intent("same-request", "{\"opaque\":\"B\"}", "same-plan").copy(owner = ownerB)
+        assertEquals(PaneLayoutReservation.Reserved, store.reserve(a))
+        assertEquals(PaneLayoutReservation.Reserved, store.reserve(b))
+        assertEquals("A", PaneLayoutIntentStore(context, cipher, json).unresolved(ownerA)?.let { json.parseToJsonElement(it.actionJson).jsonObject["opaque"]?.jsonPrimitive?.content })
+        assertEquals("B", PaneLayoutIntentStore(context, cipher, json).unresolved(ownerB)?.let { json.parseToJsonElement(it.actionJson).jsonObject["opaque"]?.jsonPrimitive?.content })
+
+        assertTrue(store.retireSavedServer(routeA))
+        val restarted = PaneLayoutIntentStore(context, cipher, json)
+        assertEquals(null, restarted.unresolved(ownerA))
+        assertEquals("unknown", restarted.unresolved(ownerB)?.state)
+        assertEquals(PaneLayoutReservation.Unavailable, restarted.reserve(a.copy(requestId = "after-retire")))
+        assertTrue(restarted.retireSavedServer(routeA))
+    }
+
+    @Test fun legacyPaneUnknownBlocksRoutedReservationWithoutAdoptionOrCrossRouteSettlement() {
+        val original = ScopedCustodyOwner(owner.origin, owner.origin, owner.deviceIdentity)
+        val route = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), "00000000-0000-4000-8000-000000000001", original)
+        val store = PaneLayoutIntentStore(context, cipher, json)
+        val legacy = intent("legacy-unknown", "{\"unrecognized\":true}", "legacy-plan")
+        assertEquals(PaneLayoutReservation.Reserved, store.reserve(legacy))
+        assertTrue(store.markUnknown(owner, legacy.requestId))
+        val routedOwner = owner.copy(savedServerRoute = route, credentialIncarnation = route.credentialIncarnation)
+        assertEquals(PaneLayoutReservation.UnresolvedIntent, store.reserve(legacy.copy(owner = routedOwner, requestId = "new-routed-id")))
+        assertEquals(null, store.unresolved(routedOwner))
+        assertFalse(store.resolve(routedOwner, legacy.requestId))
+        assertEquals(legacy.requestId, store.unresolved(owner)?.requestId)
+    }
+
+    @Test fun paneTransferRoutesPartitionParentAndRetirementKeepsSiblingTransfer() {
+        val original = ScopedCustodyOwner(owner.origin, owner.origin, owner.deviceIdentity)
+        val routeA = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), "00000000-0000-4000-8000-000000000001", original)
+        val routeB = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), routeA.credentialIncarnation, original)
+        fun parent(route: SavedServerCustodyRoute, id: String) = PaneTransferIntent(
+            PaneTransferOwner(owner.origin, owner.deviceIdentity, owner.host, owner.session, owner.subject, "workspace-1", "tab-1", route, route.credentialIncarnation),
+            1, 2, id, "new_tab", "workspace-2", "moved", null, emptyList(), listOf(PaneTransferMember("pane-1", "a".repeat(64))),
+            sourceLayout = PaneTransferLayout(0, 0, 80, 24, false, "pane-1", listOf(PaneTransferLayoutCell("pane-1", true, 0, 0, 80, 24)), emptyList()),
+        )
+        val a = parent(routeA, "same-transfer")
+        val b = parent(routeB, "same-transfer")
+        val store = PaneLayoutIntentStore(context, cipher, json)
+        assertTrue(store.beginTransfer(a))
+        assertTrue(store.beginTransfer(b))
+        assertTrue(store.retireSavedServer(routeA))
+        val restarted = PaneLayoutIntentStore(context, cipher, json)
+        assertEquals(null, restarted.transfer(a.owner))
+        assertEquals("same-transfer", restarted.transfer(b.owner)?.transferId)
+        assertFalse(restarted.beginTransfer(a.copy(transferId = "late-transfer")))
+    }
+
+    @Test fun canonicalNonRfcIncarnationReservesPaneAndTransferCustody() {
+        // The server registry accepts any canonical UUID spelling for an incarnation. Local
+        // operation custody must preserve that identifier instead of imposing RFC version bits.
+        val incarnation = "11111111-1111-1111-1111-111111111111"
+        val route = SavedServerCustodyRoute(com.lateapex.collie.domain.ServerId.random(), incarnation,
+            ScopedCustodyOwner(owner.origin, owner.origin, owner.deviceIdentity))
+        val routedOwner = owner.copy(savedServerRoute = route, credentialIncarnation = incarnation)
+        val store = PaneLayoutIntentStore(context, cipher, json)
+        assertEquals(PaneLayoutReservation.Reserved,
+            store.reserve(intent("non-rfc-pane", "{\"opaque\":true}", "non-rfc-plan").copy(owner = routedOwner)))
+
+        val transferOwner = PaneTransferOwner(owner.origin, owner.deviceIdentity, owner.host, owner.session, owner.subject,
+            "workspace-1", "tab-1", route, incarnation)
+        val parent = PaneTransferIntent(transferOwner, 1, 2, "non-rfc-transfer", "new_tab", "workspace-2", "moved", null,
+            emptyList(), listOf(PaneTransferMember("pane-1", "a".repeat(64))),
+            sourceLayout = PaneTransferLayout(0, 0, 80, 24, false, "pane-1",
+                listOf(PaneTransferLayoutCell("pane-1", true, 0, 0, 80, 24)), emptyList()))
+        assertTrue(store.beginTransfer(parent))
+        val restarted = PaneLayoutIntentStore(context, cipher, json)
+        assertEquals("unknown", restarted.unresolved(routedOwner)?.state)
+        // This parent has not dispatched a child; restart preserves its ready state.
+        assertEquals("ready", restarted.transfer(transferOwner)?.state)
     }
 
     @Test fun wholeTransferParentAndOneChildAreCommittedTogetherAndRestartNeverReplays() {
@@ -282,7 +367,8 @@ class PaneLayoutIntentStoreTest {
             })
         }
         val action = buildJsonObject { put("kind", JsonPrimitive("move")); put("destination", destination); put("transfer", guard) }
-        return PaneLayoutIntent(owner.copy(paneId = member.originalPaneId), 1, 2, id, "plan-$id", action.toString(), parent.owner.sourceTabId, parent.owner.sourceWorkspaceId)
+        return PaneLayoutIntent(owner.copy(paneId = member.originalPaneId, savedServerRoute = parent.owner.savedServerRoute,
+            credentialIncarnation = parent.owner.credentialIncarnation), 1, 2, id, "plan-$id", action.toString(), parent.owner.sourceTabId, parent.owner.sourceWorkspaceId)
     }
 
     private class TestCipher : SecretCipher {

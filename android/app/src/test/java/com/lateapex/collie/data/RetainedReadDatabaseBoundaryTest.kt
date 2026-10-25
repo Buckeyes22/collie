@@ -138,6 +138,7 @@ class RetainedReadDatabaseBoundaryTest {
                 Cursor.FIELD_TYPE_STRING -> put(row.getColumnName(index), row.getString(index))
                 Cursor.FIELD_TYPE_INTEGER -> put(row.getColumnName(index), row.getLong(index))
                 Cursor.FIELD_TYPE_BLOB -> put(row.getColumnName(index), row.getBlob(index))
+                Cursor.FIELD_TYPE_NULL -> putNull(row.getColumnName(index))
                 else -> error("Unexpected fixture SQL type")
             } }
         } }

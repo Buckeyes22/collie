@@ -52,6 +52,7 @@ internal data class MachinesScreenState(
     val ruleAttempts: List<MachineRuleAttempt> = emptyList(),
     val ruleCustodyAvailable: Boolean = false,
     val ruleReviewReady: Boolean = false,
+    val writeAuthorityAvailable: Boolean = false,
     val actor: ScopedReadContext? = null,
 )
 
@@ -108,6 +109,7 @@ internal class MachinesViewModel(
         polling = null
         readJob?.cancel()
         readJob = null
+        mutableState.value = mutableState.value.copy(writeAuthorityAvailable = false)
     }
 
     fun refresh() {
@@ -123,7 +125,9 @@ internal class MachinesViewModel(
             return
         }
         val request = ++generation
-        mutableState.value = mutableState.value.copy(loading = true, error = null, ruleReviewReady = false)
+        mutableState.value = mutableState.value.copy(
+            loading = true, error = null, ruleReviewReady = false, writeAuthorityAvailable = false,
+        )
         readJob?.cancel()
         readJob = viewModelScope.launch {
             val result = repository.machines(context, spark = 30)
@@ -141,6 +145,18 @@ internal class MachinesViewModel(
                         mutableState.value = mutableState.value.copy(loading = false, response = null, error = MachineScreenError.MALFORMED, ruleReviewReady = false)
                         return@launch
                     }
+                    // Each lane starts with unverified write authority. Revalidate through the
+                    // original read actor before publishing any editable rule controls.
+                    val authority = repository.snapshot(Scope(), context)
+                    if (request != generation) return@launch
+                    if (!repository.isCurrent(context)) {
+                        if (repository.isActorRetired(context)) {
+                            mutableState.value = MachinesScreenState(error = MachineScreenError.UNAVAILABLE, actor = context)
+                        }
+                        return@launch
+                    }
+                    val writeAuthorityAvailable = authority is ApiResult.Success &&
+                        repository.writesAllowed(Scope(), null)
                     val selected = mutableState.value.selectedMachineId
                     val attempts = repository.machineRuleAttempts(context)
                     if (selected != null && response.machines.none { it.id == selected }) {
@@ -148,12 +164,14 @@ internal class MachinesViewModel(
                             response = response, error = null, actor = context,
                             ruleAttempts = attempts.orEmpty(), ruleCustodyAvailable = attempts != null,
                             ruleReviewReady = attempts != null,
+                            writeAuthorityAvailable = writeAuthorityAvailable,
                         )
                     } else {
                         mutableState.value = mutableState.value.copy(
                             loading = false, response = response, error = null, actor = context,
                             ruleAttempts = attempts.orEmpty(), ruleCustodyAvailable = attempts != null,
                             ruleReviewReady = attempts != null,
+                            writeAuthorityAvailable = writeAuthorityAvailable,
                         )
                         if (selected != null && System.currentTimeMillis() - lastHistoryRequestAt >= HISTORY_POLL_INTERVAL_MS) {
                             loadHistory(context, selected, request)
@@ -188,6 +206,7 @@ internal class MachinesViewModel(
         val context = actor ?: return false
         return row.rulesRevision != null && row.machineIncarnation != null &&
             mutableState.value.ruleCustodyAvailable && mutableState.value.ruleAttempts.none { it.machineId == row.id } &&
+            mutableState.value.writeAuthorityAvailable &&
             repository.isCurrent(context) && repository.writesAllowed(Scope(), null)
     }
 

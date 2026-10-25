@@ -10,6 +10,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.whenStarted
 import com.google.android.material.button.MaterialButton
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.data.ScopedReadContext
@@ -25,61 +26,93 @@ import kotlinx.coroutines.launch
 
 /** Manifest-derived action and pane controls for one installed plugin. */
 class PluginDetailsActivity : AppCompatActivity() {
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
     private val pluginId get() = intent.getStringExtra(EXTRA_PLUGIN_ID).orEmpty()
-    private val scope get() = Scope(host = intent.getStringExtra(EXTRA_HOST))
+    private lateinit var scope: Scope
     private lateinit var content: LinearLayout
+    private lateinit var presentation: PluginUiPresentation
     private lateinit var session: PluginActivitySession
     private var busy = false
+    private var writeAuthorityAvailable = false
     private var plugin: HostPlugin? = null
     private val openedPanes = linkedMapOf<String, String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        session = restorePluginActivitySession(lastCustomNonConfigurationInstance, savedInstanceState, repository, scope, PluginReceiptStore(applicationContext))
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        val routeId = (addressed?.subjectId ?: pluginId).takeIf(String::isNotBlank)
+        val resolvedScope = when {
+            addressed == null -> Scope(host = intent.getStringExtra(EXTRA_HOST))
+            addressed.kind == NavigationTargetKind.PLUGIN -> Scope(host = addressed.scope.host)
+            else -> { destination.showUnavailable(this); return }
+        }
+        if (routeId == null || (addressed != null && (addressed.subjectId != pluginId || addressed.resourceId != pluginId)) ||
+            (addressed != null && intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank)?.let { it != resolvedScope.host } == true)) {
+            destination.showUnavailable(this); return
+        }
+        scope = resolvedScope
+        val route = pluginReceiptRoute(destination, repository, scope)
+        if (destination.serverId != null && route == null) { destination.showUnavailable(this); return }
+        session = restorePluginActivitySession(lastCustomNonConfigurationInstance, savedInstanceState, repository, scope, PluginReceiptStore(applicationContext), route)
         window.prepareEdgeToEdgeContent()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(24)) }
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         bar.addView(MaterialButton(this).apply { setText(R.string.host_plugins_back); setOnClickListener { finish() } })
-        bar.addView(TextView(this).apply { setText(R.string.host_plugin_details_title); textSize = 20f; setPadding(dp(12), 0, 0, 0) })
+            bar.addView(TextView(this).apply { text = listOfNotNull(destination.ownerDisplayName, getString(R.string.host_plugin_details_title)).joinToString(" · "); textSize = 20f; setPadding(dp(12), 0, 0, 0) })
         root.addView(bar)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        presentation = PluginUiPresentation(this, repository, session.actor ?: session.receiptContext(repository)) {
+            plugin = null; openedPanes.clear(); busy = false; writeAuthorityAvailable = false; wipePluginViews(content)
+        }
         setContentView(root); root.applyAppTypeface(); window.applySafeContentInsets(root)
     }
 
-    override fun onRetainCustomNonConfigurationInstance(): Any = session
-    override fun onSaveInstanceState(outState: Bundle) { session.save(outState); super.onSaveInstanceState(outState) }
-    override fun onResume() { super.onResume(); load() }
+    override fun onRetainCustomNonConfigurationInstance(): Any? = if (::session.isInitialized) session else null
+    override fun onSaveInstanceState(outState: Bundle) { if (::session.isInitialized) session.save(outState); super.onSaveInstanceState(outState) }
+    override fun onResume() { super.onResume(); if (::session.isInitialized) load() }
+    private fun canWrite(actor: ScopedReadContext? = session.actor): Boolean = actor != null && writeAuthorityAvailable &&
+        isCurrent() && repository.isCurrent(actor) && repository.writesAllowed(session.scope, null)
 
     private fun load() {
         if (busy) return
         if (!isCurrent()) { stale(); return }
         busy = true
-        content.removeAllViews(); message(getString(R.string.host_plugins_loading))
-        lifecycleScope.launch {
-            val actor = session.actor ?: return@launch stale()
+        writeAuthorityAvailable = false
+        wipePluginViews(content); message(getString(R.string.host_plugins_loading))
+        launchPresentation { generation ->
+            val actor = session.actor ?: return@launchPresentation stale()
+            val authority = repository.snapshot(session.scope, actor)
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
+            writeAuthorityAvailable = authority is ApiResult.Success && repository.writesAllowed(session.scope, null)
             val inventory = repository.hostPlugins(session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
-            if (inventory !is ApiResult.Success) { busy = false; content.removeAllViews(); message(getString(R.string.host_plugins_unavailable)); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
+            if (inventory !is ApiResult.Success) { busy = false; wipePluginViews(content); message(getString(R.string.host_plugins_unavailable)); return@launchPresentation }
             val selected = inventory.value.plugins.firstOrNull { it.id == pluginId }
-            if (selected == null) { busy = false; content.removeAllViews(); message(getString(R.string.host_plugin_missing)); return@launch }
+            if (selected == null) { busy = false; wipePluginViews(content); message(getString(R.string.host_plugin_missing)); return@launchPresentation }
             plugin = selected
             val actions = repository.hostPluginActions(pluginId, session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
             val logs = repository.hostPluginLogs(pluginId, session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
-            content.removeAllViews()
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
+            wipePluginViews(content)
             busy = false
             message("${selected.name} · ${selected.version}")
             if (!selected.enabled) message(getString(R.string.host_plugins_disabled))
             selected.description?.takeIf(String::isNotBlank)?.let(::message)
             selected.source.owner?.let { owner -> message(getString(R.string.host_plugin_source, owner, selected.source.repo.orEmpty(), selected.source.requestedRef.orEmpty())) }
             selected.warnings.forEach { message(getString(R.string.host_plugin_warning, it)) }
-            button(if (selected.enabled) R.string.host_plugin_disable else R.string.host_plugin_enable) { confirmEnabled(!selected.enabled) }
-            button(R.string.host_plugin_configuration) { if (isCurrent()) startActivity(PluginConfigActivity.intent(this@PluginDetailsActivity, session.scope, pluginId)) else stale() }
-            button(R.string.plugin_unlink) { confirmUnlink() }
-            button(R.string.plugin_uninstall) { confirmUninstall() }
+            button(if (selected.enabled) R.string.host_plugin_disable else R.string.host_plugin_enable) { confirmEnabled(!selected.enabled) }.isEnabled = canWrite(actor) && !busy
+            button(R.string.host_plugin_configuration) { if (isCurrent()) startActivity(destination.putOn(PluginConfigActivity.intent(this@PluginDetailsActivity, session.scope, pluginId),
+                NavigationTarget(NavigationTargetKind.PLUGIN_CONFIG, session.scope, subjectId = pluginId, resourceId = pluginId))) else stale() }
+            button(R.string.plugin_unlink) { confirmUnlink() }.isEnabled = canWrite(actor) && !busy
+            button(R.string.plugin_uninstall) { confirmUninstall() }.isEnabled = canWrite(actor) && !busy
             when (actions) {
                 is ApiResult.Success -> {
                     message(getString(R.string.host_plugin_actions_heading))
@@ -93,12 +126,12 @@ class PluginDetailsActivity : AppCompatActivity() {
             if (selected.panes.isEmpty()) message(getString(R.string.host_plugin_no_panes))
             selected.panes.forEach { pane ->
                 message("${pane.title} · ${pane.placement}${pane.description?.let { " · $it" }.orEmpty()}")
-                button(getString(R.string.plugin_open_pane, pane.title)) { openPane(pane.id, pane.placement) }
+                button(getString(R.string.plugin_open_pane, pane.title)) { openPane(pane.id, pane.placement) }.isEnabled = canWrite(actor) && !busy
             }
             openedPanes.toMap().forEach { (entrypoint, paneId) ->
                 message(getString(R.string.plugin_pane_opened, paneId))
-                button(getString(R.string.plugin_focus_pane, paneId)) { navigatePane(entrypoint, paneId, close = false) }
-                button(getString(R.string.plugin_close_pane, paneId)) { navigatePane(entrypoint, paneId, close = true) }
+                button(getString(R.string.plugin_focus_pane, paneId)) { navigatePane(entrypoint, paneId, close = false) }.isEnabled = canWrite(actor) && !busy
+                button(getString(R.string.plugin_close_pane, paneId)) { navigatePane(entrypoint, paneId, close = true) }.isEnabled = canWrite(actor) && !busy
             }
             message(getString(R.string.host_plugin_logs_heading))
             renderPendingReceipts()
@@ -122,22 +155,28 @@ class PluginDetailsActivity : AppCompatActivity() {
         }
         if (action.description != null) message("${action.title}: ${action.description}") else message(action.title)
         button(R.string.host_plugin_run_action) {
-            AlertDialog.Builder(this).setTitle(action.title)
+            val dialogEpoch = presentation.generation
+            AlertDialog.Builder(this).setTitle(listOfNotNull(destination.ownerDisplayName, action.title).joinToString(" · "))
                 .setMessage(action.description ?: getString(R.string.host_plugin_action_confirm))
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.host_plugin_action_run) { _, _ -> runAction(action) }
-                .show()
-        }.also { it.isEnabled = reasons.isEmpty() && !busy }
+                .setPositiveButton(R.string.host_plugin_action_run) { _, _ ->
+                    if (!presentation.current(dialogEpoch)) return@setPositiveButton
+                    if (canWrite()) runAction(action) else stale()
+                }
+                .showOwned()
+        }.also { it.isEnabled = reasons.isEmpty() && !busy && canWrite() }
         reasons.forEach(::message)
     }
 
     private fun runAction(action: HostPluginAction) {
-        if (!isCurrent() || busy) { stale(); return }
+        if (!canWrite() || busy) { stale(); return }
         val actor = session.actor ?: return stale()
         busy = true
-        lifecycleScope.launch {
+        launchPresentation { generation ->
+            if (!canWrite(actor)) { stale(); return@launchPresentation }
             val result = repository.invokeHostPluginAction(pluginId, action.actionId, UUID.randomUUID().toString(), session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
             busy = false
             when (result) {
                 is ApiResult.Success -> { message(getString(R.string.host_plugin_action_started, result.value.action.status)); load() }
@@ -148,12 +187,14 @@ class PluginDetailsActivity : AppCompatActivity() {
     }
 
     private fun openPane(entrypoint: String, placement: String) {
-        if (!isCurrent() || busy) { stale(); return }
+        if (!canWrite() || busy) { stale(); return }
         val actor = session.actor ?: return stale()
         busy = true
-        lifecycleScope.launch {
+        launchPresentation { generation ->
+            if (!canWrite(actor)) { stale(); return@launchPresentation }
             val result = repository.openHostPluginPane(pluginId, HostPluginPaneRequest(entrypoint, placement), session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
             busy = false
             when (result) {
                 is ApiResult.Success -> {
@@ -169,12 +210,14 @@ class PluginDetailsActivity : AppCompatActivity() {
     }
 
     private fun navigatePane(entrypoint: String, paneId: String, close: Boolean) {
-        if (!isCurrent() || busy) { stale(); return }
+        if (!canWrite() || busy) { stale(); return }
         val actor = session.actor ?: return stale()
         busy = true
-        lifecycleScope.launch {
+        launchPresentation { generation ->
+            if (!canWrite(actor)) { stale(); return@launchPresentation }
             val result = if (close) repository.closeHostPluginPane(pluginId, paneId, session.scope, actor) else repository.focusHostPluginPane(pluginId, paneId, session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
             busy = false
             when (result) {
                 is ApiResult.Success -> { if (close) openedPanes.remove(entrypoint); load() }
@@ -185,38 +228,51 @@ class PluginDetailsActivity : AppCompatActivity() {
     }
 
     private fun confirmEnabled(enabled: Boolean) {
-        if (busy || !isCurrent()) { stale(); return }
+        if (busy || !canWrite()) { stale(); return }
         val actor = session.actor ?: return stale()
-        AlertDialog.Builder(this).setTitle(if (enabled) R.string.host_plugin_enable else R.string.host_plugin_disable)
+        val dialogEpoch = presentation.generation
+        AlertDialog.Builder(this).setTitle(listOfNotNull(destination.ownerDisplayName, getString(if (enabled) R.string.host_plugin_enable else R.string.host_plugin_disable)).joinToString(" · "))
             .setMessage(if (enabled) R.string.host_plugin_enable_effect else R.string.host_plugin_disable_effect)
             .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.host_plugin_confirm) { _, _ -> if (isCurrent() && repository.isCurrent(actor)) setEnabled(enabled, actor) else stale() }.show()
+            .setPositiveButton(R.string.host_plugin_confirm) { _, _ ->
+                if (!presentation.current(dialogEpoch)) return@setPositiveButton
+                if (canWrite(actor)) setEnabled(enabled, actor) else stale()
+            }.showOwned()
     }
 
     private fun confirmUninstall() {
-        if (busy || !isCurrent()) { stale(); return }
+        if (busy || !canWrite()) { stale(); return }
         val actor = session.actor ?: return stale()
         busy = true
-        lifecycleScope.launch {
+        launchPresentation { generation ->
+            if (!canWrite(actor)) { stale(); return@launchPresentation }
             val result = repository.planHostPluginUninstall(pluginId, session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent() || !canWrite(actor)) { stale(); return@launchPresentation }
             busy = false
-            if (result !is ApiResult.Success) { message((result as? ApiResult.Failure)?.error?.pluginMessage ?: "Plugin removal plan unavailable"); return@launch }
+            if (result !is ApiResult.Success) { message((result as? ApiResult.Failure)?.error?.pluginMessage ?: "Plugin removal plan unavailable"); return@launchPresentation }
             val plan = result.value.plan
+            val reviewEpoch = presentation.generation
                     AlertDialog.Builder(this@PluginDetailsActivity).setTitle(R.string.plugin_review_removal)
-                .setMessage(getString(R.string.plugin_removal_effect, plan.effect))
-                .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_remove) { _, _ -> if (isCurrent() && repository.isCurrent(actor)) uninstall(plan.token, actor) else stale() }.show()
+            .setMessage(listOfNotNull(destination.ownerDisplayName, getString(R.string.plugin_removal_effect, plan.effect)).joinToString("\n"))
+                .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_remove) { _, _ ->
+                    if (!presentation.current(reviewEpoch)) return@setPositiveButton
+                    if (canWrite(actor)) uninstall(plan.token, actor) else stale()
+                }.showOwned()
         }
     }
 
     private fun uninstall(planToken: String, actor: ScopedReadContext) {
-        if (!isCurrent() || busy) { stale(); return }
+        if (!canWrite(actor) || busy) { stale(); return }
         busy = true
-        lifecycleScope.launch {
+        launchPresentation { generation ->
             val requestId = UUID.randomUUID().toString()
-            if (!session.track(requestId, PluginReceiptKind.OWNER_OPERATION)) { message(getString(R.string.plugin_receipt_retain_failed, getString(R.string.plugin_removal))); return@launch }
+            if (!canWrite(actor)) { stale(); return@launchPresentation }
+            if (!session.track(requestId, PluginReceiptKind.OWNER_OPERATION)) { message(getString(R.string.plugin_receipt_retain_failed, getString(R.string.plugin_removal))); return@launchPresentation }
+            if (!canWrite(actor)) { session.reconcile(requestId); stale(); return@launchPresentation }
             val result = repository.applyHostPluginUninstall(pluginId, HostPluginUninstallRequest(requestId, planToken), session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
             busy = false
             if (result is ApiResult.Success) {
                 if (result.value.operation.state == "succeeded") { session.reconcile(requestId); finish() }
@@ -229,11 +285,13 @@ class PluginDetailsActivity : AppCompatActivity() {
     }
 
     private fun setEnabled(enabled: Boolean, actor: ScopedReadContext) {
-        if (!isCurrent()) { stale(); return }
+        if (!canWrite(actor)) { stale(); return }
         busy = true
-        lifecycleScope.launch {
+        launchPresentation { generation ->
+            if (!canWrite(actor)) { stale(); return@launchPresentation }
             val result = repository.setHostPluginEnabled(pluginId, enabled, session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
             busy = false
             when (result) {
                 is ApiResult.Success -> load()
@@ -244,25 +302,31 @@ class PluginDetailsActivity : AppCompatActivity() {
     }
 
     private fun confirmUnlink() {
-        if (busy || !isCurrent()) { stale(); return }
+        if (busy || !canWrite()) { stale(); return }
         val actor = session.actor ?: return stale()
-        AlertDialog.Builder(this).setTitle(R.string.plugin_unlink)
+        val dialogEpoch = presentation.generation
+        AlertDialog.Builder(this).setTitle(listOfNotNull(destination.ownerDisplayName, getString(R.string.plugin_unlink)).joinToString(" · "))
             .setMessage(R.string.plugin_unlink_effect)
             .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.plugin_unlink) { _, _ -> if (isCurrent() && repository.isCurrent(actor)) unlink(actor) else stale() }.show()
+            .setPositiveButton(R.string.plugin_unlink) { _, _ ->
+                if (!presentation.current(dialogEpoch)) return@setPositiveButton
+                if (canWrite(actor)) unlink(actor) else stale()
+            }.showOwned()
     }
 
     private fun unlink(actor: ScopedReadContext) {
-        if (!isCurrent() || busy) { stale(); return }
+        if (!canWrite(actor) || busy) { stale(); return }
         busy = true
-        lifecycleScope.launch {
+        launchPresentation { generation ->
+            if (!canWrite(actor)) { stale(); return@launchPresentation }
             val result = repository.unlinkHostPlugin(pluginId, session.scope, actor)
-            if (!isCurrent()) { stale(); return@launch }
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) { stale(); return@launchPresentation }
             busy = false
             when (result) {
                 is ApiResult.Success -> load()
                 is ApiResult.Failure -> {
-                    content.removeAllViews()
+                    wipePluginViews(content)
                     message(getString(R.string.plugin_unlink_unconfirmed))
                     button(R.string.plugin_refresh_inventory) { load() }
                 }
@@ -273,7 +337,7 @@ class PluginDetailsActivity : AppCompatActivity() {
 
     private fun retainForReceipt(requestId: String, label: String) {
         busy = false
-        content.removeAllViews(); message("$label Check the receipt before taking any further action.")
+        wipePluginViews(content); message("$label Check the receipt before taking any further action.")
         button(getString(R.string.plugin_check_receipt, requestId)) { checkReceipt(requestId) }
     }
 
@@ -287,14 +351,15 @@ class PluginDetailsActivity : AppCompatActivity() {
 
     private fun checkReceipt(requestId: String) {
         val receiptActor = session.receiptContext(repository) ?: run { stale(); return }
-        lifecycleScope.launch {
+        launchPresentation { generation ->
             val receipt = repository.readPluginReceipt(requestId, session.scope, receiptActor, session.kind(requestId) ?: PluginReceiptKind.LEGACY_UNKNOWN)
-            if (session.receiptContext(repository) !== receiptActor) return@launch stale()
+            if (!presentation.current(generation)) return@launchPresentation
+            if (session.receiptContext(repository) !== receiptActor) return@launchPresentation stale()
             when (receipt) {
                 is PluginReceiptRead.Success -> {
                     val state = receipt
                     if (state.state == "succeeded" || state.state == "refused") session.reconcile(requestId)
-                    content.removeAllViews(); message(if (state.code == null) getString(R.string.plugin_details_operation_receipt, state.state) else getString(R.string.plugin_details_operation_receipt_code, state.state, state.code))
+                    wipePluginViews(content); message(if (state.code == null) getString(R.string.plugin_details_operation_receipt, state.state) else getString(R.string.plugin_details_operation_receipt_code, state.state, state.code))
                     if (state.state == "running" || state.state == "pending" || state.state == "unknown") button(getString(R.string.plugin_check_receipt, requestId)) { checkReceipt(requestId) }
                     button(R.string.plugin_refresh_plugin) { load() }
                     if (state.state == "succeeded" && state.removed) finish()
@@ -305,14 +370,20 @@ class PluginDetailsActivity : AppCompatActivity() {
         }
     }
 
-    private fun isCurrent() = session.isWriteCurrent(repository)
+    private fun isCurrent() = presentation.current() && session.isWriteCurrent(repository)
     private fun stale() {
-        busy = false; content.removeAllViews(); message(getString(R.string.host_plugins_stale))
+        if (!presentation.current()) { wipePluginViews(content); return }
+        busy = false; wipePluginViews(content); message(getString(R.string.host_plugins_stale))
         renderPendingReceipts()
     }
     private fun message(value: String) { content.addView(TextView(this).apply { text = value; textSize = 15f; setPadding(0, dp(8), 0, dp(8)) }) }
     private fun button(label: Int, action: () -> Unit): MaterialButton = MaterialButton(this).apply { setText(label); isAllCaps = false; minHeight = dp(48); setOnClickListener { action() } }.also(content::addView)
     private fun button(label: String, action: () -> Unit): MaterialButton = MaterialButton(this).apply { text = label; isAllCaps = false; minHeight = dp(48); setOnClickListener { action() } }.also(content::addView)
+    private fun launchPresentation(block: suspend (Long) -> Unit) {
+        val generation = presentation.generation
+        lifecycleScope.launch { lifecycle.whenStarted { if (presentation.current(generation)) block(generation) } }
+    }
+    private fun AlertDialog.Builder.showOwned(body: android.view.View? = null): AlertDialog = create().also { presentation.show(it, body) }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
     companion object {

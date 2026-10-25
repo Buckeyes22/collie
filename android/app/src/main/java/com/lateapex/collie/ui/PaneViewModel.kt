@@ -103,8 +103,7 @@ class PaneViewModel(
     application: Application,
     private val address: PaneAddress,
     initialAgent: String?,
-    private val repository: CollieRepository =
-        (application as CollieApplication).container.repository,
+    private val repository: CollieRepository,
     private val diagnostics: com.lateapex.collie.diagnostics.DiagnosticsRecorder =
         (application as CollieApplication).container.diagnostics,
     private val queuedSendAttemptStore: QueuedSendAttemptStore =
@@ -1870,10 +1869,10 @@ class PaneViewModel(
         private val application: Application,
         private val address: PaneAddress,
         private val agent: String?,
+        private val repository: CollieRepository,
     ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            PaneViewModel(application, address, agent) as T
+            checkNotNull(modelClass.cast(PaneViewModel(application, address, agent, repository)))
     }
 
     private fun text(@androidx.annotation.StringRes resource: Int, vararg args: Any): String =

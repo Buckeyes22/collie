@@ -49,14 +49,15 @@ class EncryptedConnectionStoreTest {
     }
 
     @Test
-    fun corruptEnvelopeIsDeletedAndTreatedAsUnpaired() {
+    fun corruptEnvelopeIsPreservedAndRefusesMigrationAsEmpty() {
         val prefs = context.getSharedPreferences(EncryptedConnectionStore.PREFERENCES, Context.MODE_PRIVATE)
         prefs.edit().putString(EncryptedConnectionStore.RECORD, "not-json").commit()
 
         val store = EncryptedConnectionStore(context, cipher, json, validator)
 
         assertNull(store.connection.value)
-        assertFalse(prefs.contains(EncryptedConnectionStore.RECORD))
+        assertEquals("not-json", prefs.getString(EncryptedConnectionStore.RECORD, null))
+        assertTrue(runCatching { store.captureForMigration() }.isFailure)
     }
 
     @Test

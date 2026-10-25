@@ -13,28 +13,24 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.BuildConfig
-import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
-import com.lateapex.collie.data.EncryptedConnectionStore
-import com.lateapex.collie.data.CollieRepository
-import com.lateapex.collie.data.ConnectionStore
+import com.lateapex.collie.LegacyCompatibilityTestApplication
 import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.test.resetMain
-import com.lateapex.collie.domain.CollieOrigin
 import com.lateapex.collie.domain.Connection
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -46,9 +42,10 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36, 37])
+@Config(application = LegacyCompatibilityTestApplication::class, sdk = [36, 37])
 class SettingsActivityTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
+    private val fixtures = mutableListOf<SavedSettingsFixture>()
 
     @Before
     fun resetState() {
@@ -56,16 +53,13 @@ class SettingsActivityTest {
             .edit()
             .clear()
             .commit()
-        context.getSharedPreferences(EncryptedConnectionStore.PREFERENCES, Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .commit()
-        (context.applicationContext as CollieApplication).container.connectionStore.clear()
         AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
     }
 
     @After
     fun resetTheme() {
+        fixtures.asReversed().forEach { it.close() }
+        fixtures.clear()
         AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
     }
 
@@ -78,10 +72,9 @@ class SettingsActivityTest {
             activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0,
         )
         assertTrue(activity.findViewById<ScrollView>(R.id.settings_scroll).isVerticalScrollBarEnabled)
-        assertEquals(
-            activity.getString(R.string.settings_not_connected),
-            activity.findViewById<android.widget.TextView>(R.id.connection_access_value).text,
-        )
+        assertEquals("Phone-local Settings does not render any server connection value",
+            View.GONE, activity.findViewById<View>(R.id.settings_server_controls).visibility)
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.settings_connection_card).visibility)
         assertEquals(activity.getString(R.string.settings_parity_unknown), activity.findViewById<android.widget.TextView>(R.id.server_version_value).text)
         assertEquals("Server version", activity.getString(R.string.settings_parity_server_build))
         assertEquals(
@@ -89,7 +82,10 @@ class SettingsActivityTest {
             activity.findViewById<android.widget.TextView>(R.id.settings_build_stamp).text,
         )
         assertEquals("Update Collie", activity.getString(R.string.updates_native_card_title))
-        assertFalse(activity.findViewById<android.view.View>(R.id.disconnect_button).isEnabled)
+        val serverControls = activity.findViewById<View>(R.id.settings_server_controls)
+        val legacyDisconnect = activity.findViewById<View>(R.id.disconnect_button)
+        assertFalse("Phone-local Settings exposes no server-control card", serverControls.isShown)
+        assertFalse("The hidden legacy disconnect view is not reachable by accessibility or touch", legacyDisconnect.isShown)
     }
 
     @Test
@@ -97,7 +93,8 @@ class SettingsActivityTest {
         NativePreferences(context).themeMode = NativePreferences.ThemeMode.DARK
         // The preference listeners are bound during create; forcing Robolectric's synthetic window
         // layout here loops in API 35 ImageView night-mode layout and does not exercise this contract.
-        val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
+        val fixture = openSavedSettings()
+        val activity = fixture.activity
 
         val themes = activity.findViewById<com.google.android.material.button.MaterialButtonToggleGroup>(
             R.id.theme_toggle,
@@ -110,6 +107,8 @@ class SettingsActivityTest {
         assertTrue(haptics.isChecked)
         haptics.performClick()
         assertFalse(NativePreferences(context).hapticsEnabled)
+        assertSame("Changing a phone preference leaves the exact saved credential untouched",
+            fixture.owner.connection, fixture.owner.checkCurrent().activeConnection)
     }
 
     @Test
@@ -138,7 +137,7 @@ class SettingsActivityTest {
 
     @Test
     fun completeLocalAndServerSettingsSurfacesAreReachable() {
-        val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().start().resume().get()
+        val activity = openSavedSettings().activity
         shadowOf(activity.mainLooper).idle()
 
         assertNotNull(activity.findViewById<android.view.View>(R.id.settings_hands_free_switch))
@@ -151,7 +150,7 @@ class SettingsActivityTest {
 
     @Test
     fun cardsFollowCanonicalSettingsOrderAndCapabilityGatesStartClosed() {
-        val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
+        val activity = openSavedSettings().activity
         val content = activity.findViewById<ScrollView>(R.id.settings_scroll).getChildAt(0) as LinearLayout
 
         assertEquals(
@@ -232,9 +231,9 @@ class SettingsActivityTest {
 
     @Test
     fun settingsCardsCarryWebStyleIdentityIconsAndCanonicalHeaderCopy() {
-        val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
+        val activity = openSavedSettings().activity
 
-        assertEquals("Settings", activity.findViewById<TextView>(R.id.settings_header_title).text)
+        assertTrue(activity.findViewById<TextView>(R.id.settings_header_title).text.toString().endsWith("Settings"))
         assertEquals("Back", activity.findViewById<View>(R.id.settings_back_button).contentDescription)
         assertEquals("Updates", activity.getString(R.string.updates_title))
         assertEquals("Crew overview", activity.getString(R.string.settings_pack_title))
@@ -261,7 +260,7 @@ class SettingsActivityTest {
 
     @Test
     fun settingsHeaderAndInteractiveRowsPreserveTheFortyEightDpTapFloor() {
-        val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
+        val activity = openSavedSettings().activity
         val floor = activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target)
         val back = activity.findViewById<View>(R.id.settings_back_button)
 
@@ -283,106 +282,137 @@ class SettingsActivityTest {
 
     @Test
     fun dashboardGearNavigatesToSettingsActivity() {
-        val activity = Robolectric.buildActivity(MainActivity::class.java).create().get()
+        val owner = openSavedSettings()
+        val dashboardIntent = owner.owner.envelope(NavigationTarget(NavigationTargetKind.SERVER_HOME))
+            .putOn(Intent(context, DashboardActivity::class.java))
+        val activity = Robolectric.buildActivity(DashboardActivity::class.java, dashboardIntent).create().get()
 
         activity.findViewById<android.view.View>(R.id.settings_button).performClick()
 
         val intent = shadowOf(activity).nextStartedActivity
         assertNotNull(intent)
         assertEquals(SettingsActivity::class.java.name, intent.component?.className)
+        val destination = (ServerNavigationEnvelope.fromIntent(intent) as NavigationDecodeResult.Valid).envelope
+        assertEquals(owner.owner.serverId, destination.serverId)
+        assertEquals(NavigationTargetKind.SERVER_SETTINGS, destination.target.kind)
     }
 
     @Test
     fun setupGearAlsoNavigatesToSettingsActivity() {
-        val activity = Robolectric.buildActivity(MainActivity::class.java).create().get()
-
-        activity.findViewById<android.view.View>(R.id.setup_settings_button).performClick()
+        // The ownerless local-home screen exposes Settings by its visible label, not by the
+        // server-dashboard setup gear ID. This route must stay phone-local.
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java,
+            Intent(context, DashboardActivity::class.java).putExtra(DashboardActivity.EXTRA_LOCAL_HOME, true))
+            .create().start().resume().visible()
+        val activity = controller.get()
+        val settingsLabel = activity.getString(R.string.startup_storage_recovery_settings)
+        fun findText(view: View): List<View> = when (view) {
+            is TextView -> if (view.text.toString() == settingsLabel) listOf(view) else emptyList()
+            is ViewGroup -> (0 until view.childCount).flatMap { findText(view.getChildAt(it)) }
+            else -> emptyList()
+        }
+        val visibleSettingsAction = findText(activity.window.decorView).singleOrNull { it.isShown }
+        assertNotNull("The ownerless local-home surface exposes its visible phone Settings action", visibleSettingsAction)
+        requireNotNull(visibleSettingsAction).performClick()
 
         val intent = shadowOf(activity).nextStartedActivity
         assertNotNull(intent)
         assertEquals(SettingsActivity::class.java.name, intent.component?.className)
+        assertFalse("Phone Settings receives no saved destination", intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION))
+        assertNull("Phone Settings route has no raw destination URI", intent.data)
+        assertTrue("Phone Settings route carries no owner-bearing extras", intent.extras?.keySet().isNullOrEmpty())
+        val settings = Robolectric.buildActivity(SettingsActivity::class.java, intent).create().start().resume()
+        assertEquals(View.GONE, settings.get().findViewById<View>(R.id.settings_server_controls).visibility)
+        settings.pause().stop().destroy()
+        controller.pause().stop().destroy()
     }
 
     @Test
     fun settingsEntryExtrasAreNormalizedAndConsumedOnlyOnce() {
-        val intent = SettingsActivity.intent(context, pairCode = " ab12-cd34 ", focusDevices = true)
+        val intent = SettingsActivity.intent(context, focusDevices = true)
 
-        assertEquals(SettingsEntryRequest("AB12-CD34", focusDevices = true), SettingsEntryRequest.consume(intent))
-        assertFalse(intent.hasExtra(SettingsActivity.EXTRA_PAIR_CODE))
+        assertEquals(SettingsEntryRequest(focusDevices = true), SettingsEntryRequest.consume(intent))
+        assertEquals(setOf<String>(), intent.extras?.keySet().orEmpty())
         assertFalse(intent.hasExtra(SettingsActivity.EXTRA_FOCUS_DEVICES))
-        assertEquals(SettingsEntryRequest(null, focusDevices = false), SettingsEntryRequest.consume(intent))
+        assertEquals(SettingsEntryRequest(focusDevices = false), SettingsEntryRequest.consume(intent))
     }
 
     @Test
-    fun freshInstallHasNoPrivateOriginAndIgnoresUnconfiguredDeepLinks() {
-        val app = context.applicationContext as CollieApplication
-        val deadline = System.nanoTime() + 1_000_000_000L
-        while (app.container.connectionStore.connection.value != null && System.nanoTime() < deadline) {
-            shadowOf(android.os.Looper.getMainLooper()).idle(); Thread.yield()
-        }
-        assertNull(app.container.connectionStore.connection.value)
-        val ordinary = Robolectric.buildActivity(MainActivity::class.java).create()
-        assertEquals("", ordinary.get().findViewById<android.widget.EditText>(R.id.origin_input).text.toString())
-        ordinary.destroy()
-        val before = app.container.connectionStore.captureCommitted()
-        val controller = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(context, MainActivity::class.java)
-                .setData(Uri.parse("https://collie.example.com/pane/w1:p1/history")),
-        ).create()
-        val activity = controller.get()
-        assertNull(activity.intent.data)
-        assertNull(shadowOf(activity).nextStartedActivity)
+    fun freshInstallHasNoPrivateOriginAndReviewsUnknownLinksWithoutInstallingCredentials() {
+        val app = context.applicationContext as LegacyCompatibilityTestApplication
+        val before = app.container.serverRegistry.capture()
+        assertTrue(before.records.isEmpty())
+        val ordinary = Robolectric.buildActivity(DashboardActivity::class.java).create().get()
+        assertFalse(ActivityServerDestination.retain(ordinary, app.container).hasLane)
+        assertTrue(allText(ordinary.window.decorView).any {
+            it.contains(ordinary.getString(R.string.startup_servers_onboarding)) ||
+                it.contains(ordinary.getString(R.string.startup_servers_choose))
+        })
+        val main = Robolectric.buildActivity(MainActivity::class.java,
+            Intent(context, MainActivity::class.java).setData(Uri.parse("https://collie.example.com/pane/w1:p1/history")))
+            .create()
+        val activity = main.get()
         assertTrue(activity.isFinishing)
-        assertEquals("An unpaired protected link must not configure a private server", before, app.container.connectionStore.captureCommitted())
-        controller.destroy()
+        assertNull(activity.intent.data)
+        val reviewIntent = requireNotNull(shadowOf(activity).nextStartedActivity)
+        assertEquals(LinkImportActivity::class.java.name, reviewIntent.component?.className)
+        val review = Robolectric.buildActivity(LinkImportActivity::class.java, reviewIntent).create().start().resume()
+        val status = review.get().findViewById<TextView>(R.id.link_import_status).text.toString()
+        assertTrue(status.contains("collie.example.com"))
+        assertNull(shadowOf(review.get()).nextStartedActivity)
+        assertEquals(before, app.container.serverRegistry.capture())
+        review.pause().stop().destroy(); main.destroy(); ordinary.finish()
     }
 
     @Test
     fun settingsDeepLinkRejectsAnotherServerAfterConnectionIsConfigured() {
-        seedConnection(paired = false)
-        val app = context.applicationContext as CollieApplication
-        val original = requireNotNull(app.container.connectionStore.captureCommitted()?.connection)
-        val deadline = System.nanoTime() + 1_000_000_000L
-        while (app.container.connectionStore.connection.value !== original && System.nanoTime() < deadline) {
-            shadowOf(android.os.Looper.getMainLooper()).idle(); Thread.yield()
-        }
-        assertTrue(app.container.connectionStore.connection.value === original)
-        val before = app.container.connectionStore.captureCommitted()
-        val controller = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(context, MainActivity::class.java)
-                .setData(Uri.parse("https://other.example.com/settings?pair=ABCD-EF23")),
-        ).create()
-        val activity = controller.get()
-        assertNull(activity.intent.data)
-        assertNull(shadowOf(activity).nextStartedActivity)
+        val saved = openSavedSettings()
+        val app = context.applicationContext as LegacyCompatibilityTestApplication
+        val before = app.container.serverRegistry.capture()
+        val main = Robolectric.buildActivity(MainActivity::class.java,
+            Intent(context, MainActivity::class.java).setData(Uri.parse("https://other.example.com/settings?pair=ABCD-EF23")))
+            .create()
+        val activity = main.get()
         assertTrue(activity.isFinishing)
-        assertEquals("A foreign pairing link must preserve the existing configured owner", before, app.container.connectionStore.captureCommitted())
-        controller.destroy()
+        assertNull(activity.intent.data)
+        val reviewIntent = requireNotNull(shadowOf(activity).nextStartedActivity)
+        assertEquals(LinkImportActivity::class.java.name, reviewIntent.component?.className)
+        val review = Robolectric.buildActivity(LinkImportActivity::class.java, reviewIntent).create().start().resume()
+        val status = review.get().findViewById<TextView>(R.id.link_import_status).text.toString()
+        assertTrue(status.contains("other.example.com"))
+        assertFalse(status.contains("ABCD-EF23"))
+        assertNull(shadowOf(review.get()).nextStartedActivity)
+        assertEquals(before, app.container.serverRegistry.capture())
+        review.get().findViewById<View>(R.id.link_import_continue).performClick()
+        val dashboardIntent = requireNotNull(shadowOf(review.get()).nextStartedActivity)
+        assertEquals(DashboardActivity::class.java.name, dashboardIntent.component?.className)
+        val dashboard = Robolectric.buildActivity(DashboardActivity::class.java, dashboardIntent).create()
+        val pairingIntent = requireNotNull(shadowOf(dashboard.get()).nextStartedActivity)
+        assertEquals(ServerPairingActivity::class.java.name, pairingIntent.component?.className)
+        assertTrue(pairingIntent.hasExtra(ServerPairingActivity.EXTRA_IMPORT_TICKET))
+        assertFalse(pairingIntent.extras!!.keySet().any { it.contains("code", true) || it.contains("uri", true) })
+        val pairingController = Robolectric.buildActivity(ServerPairingActivity::class.java, pairingIntent).create().start().resume()
+        val form = pairingController.get().findViewById<ViewGroup>(android.R.id.content)
+        assertEquals("https://other.example.com/", form.findViewWithTag<android.widget.EditText>("server-origin").text.toString())
+        assertEquals("ABCD-EF23", form.findViewWithTag<android.widget.EditText>("pairing-code").text.toString())
+        assertNull(shadowOf(pairingController.get()).nextStartedActivity)
+        assertEquals(before, app.container.serverRegistry.capture())
+        pairingController.pause().stop().destroy(); dashboard.destroy(); review.pause().stop().destroy(); main.destroy()
     }
 
     @Test
     fun settingsDeepLinkPassesExplicitPairingEntryExtras() {
-        seedConnection(paired = false)
-        val app = context.applicationContext as CollieApplication
-        val original = requireNotNull(app.container.connectionStore.captureCommitted()?.connection)
-        val deadline = System.nanoTime() + 1_000_000_000L
-        while (app.container.connectionStore.connection.value !== original && System.nanoTime() < deadline) {
-            shadowOf(android.os.Looper.getMainLooper()).idle(); Thread.yield()
-        }
-        assertTrue(app.container.connectionStore.connection.value === original)
-        val before = app.container.connectionStore.captureCommitted()
-        val uri = Uri.parse("https://collie.example.com/").buildUpon()
+        val saved = openSavedSettings(paired = false)
+        val app = context.applicationContext as LegacyCompatibilityTestApplication
+        val before = app.container.serverRegistry.capture()
+        val uri = Uri.parse(saved.owner.connection.origin.value).buildUpon()
             .path("/settings")
             .appendQueryParameter("pair", "abcd-ef23")
             .fragment("paired-devices")
             .build()
-        val controller = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(context, MainActivity::class.java).setData(uri),
-        ).create()
-        val activity = controller.get()
+        val main = Robolectric.buildActivity(MainActivity::class.java,
+            Intent(context, MainActivity::class.java).setData(uri)).create()
+        val activity = main.get()
         assertNull(activity.intent.data)
         val previewIntent = requireNotNull(shadowOf(activity).nextStartedActivity)
         assertEquals(LinkImportActivity::class.java.name, previewIntent.component?.className)
@@ -395,36 +425,48 @@ class SettingsActivityTest {
         val confirmedIntent = requireNotNull(shadowOf(preview.get()).nextStartedActivity)
         assertNull(confirmedIntent.data)
         assertEquals(setOf(LinkImportHandoff.EXTRA_ID), confirmedIntent.extras!!.keySet())
-        val confirmedMain = Robolectric.buildActivity(MainActivity::class.java, confirmedIntent).create()
-        val settings = requireNotNull(shadowOf(confirmedMain.get()).nextStartedActivity)
-        assertEquals(SettingsActivity::class.java.name, settings.component?.className)
-        assertNull(settings.data)
-        assertFalse(settings.hasExtra(SettingsActivity.EXTRA_PAIR_CODE))
-        assertTrue(settings.getBooleanExtra(SettingsActivity.EXTRA_FOCUS_DEVICES, false))
-        val imported = requireNotNull(LinkImportHandoff.consumeConfirmed(settings, app))
-        assertEquals("ABCD-EF23", (imported.candidate as LinkImportCoordinator.Candidate.Pairing).code)
-        assertNull(LinkImportHandoff.consumeConfirmed(settings, app))
-        assertEquals("Preview and Continue only fill a guarded pairing form; neither changes credentials", before, app.container.connectionStore.captureCommitted())
-        confirmedMain.destroy(); preview.pause().stop().destroy(); controller.destroy()
+        val confirmedMain = Robolectric.buildActivity(DashboardActivity::class.java, confirmedIntent).create()
+        val pairingIntent = requireNotNull(shadowOf(confirmedMain.get()).nextStartedActivity)
+        assertEquals(ServerPairingActivity::class.java.name, pairingIntent.component?.className)
+        assertTrue(pairingIntent.hasExtra(ServerPairingActivity.EXTRA_IMPORT_TICKET))
+        assertFalse(pairingIntent.extras!!.keySet().any { it.contains("code", true) || it.contains("uri", true) })
+        assertEquals(saved.owner.serverId.value, pairingIntent.getStringExtra(ServerPairingActivity.EXTRA_SERVER_ID))
+        assertEquals(saved.owner.credentialIncarnation,
+            pairingIntent.getStringExtra(ServerPairingActivity.EXTRA_EXPECTED_CREDENTIAL_INCARNATION))
+        val pairingController = Robolectric.buildActivity(ServerPairingActivity::class.java, pairingIntent).create().start().resume()
+        val pairing = pairingController.get()
+        assertEquals("The reviewed code appears only in the native pairing field", "ABCD-EF23",
+            pairing.findViewById<ViewGroup>(android.R.id.content).findViewWithTag<android.widget.EditText>("pairing-code").text.toString())
+        assertNull("Preview and Continue never pair without a Pair tap", shadowOf(pairing).nextStartedActivity)
+        assertEquals(before, app.container.serverRegistry.capture())
+        pairingController.pause().stop().destroy(); confirmedMain.destroy(); preview.pause().stop().destroy(); main.destroy()
     }
 
     @Test
     fun unpairedSettingsLeadsWithThePairingCard() {
-        val activity = launchSettings(paired = false)
+        val fixture = openSavedSettings(paired = false)
+        val activity = fixture.activity
         // A.9: the pairing card is the first card on the screen, above Appearance.
         val host = activity.findViewById<LinearLayout>(R.id.settings_pairing_host)
         assertEquals(R.id.settings_parity_pairing_card, host.getChildAt(0).id)
         val page = host.parent as LinearLayout
         assertEquals(0, page.indexOfChild(host))
-        assertEquals("S25U-native", activity.findViewById<android.widget.EditText>(R.id.settings_pair_label).text.toString())
         assertNull(activity.findViewById<View?>(R.id.settings_parity_push_card))
+        assertTrue("Repair is presented as a saved-owner action", activity.findViewById<View>(R.id.settings_pair_button).isEnabled)
+        activity.findViewById<View>(R.id.settings_pair_button).performClick()
+        val repairIntent = requireNotNull(shadowOf(activity).nextStartedActivity)
+        assertEquals(ServerPairingActivity::class.java.name, repairIntent.component?.className)
+        assertEquals(fixture.owner.serverId.value, repairIntent.getStringExtra(ServerPairingActivity.EXTRA_SERVER_ID))
+        assertEquals(fixture.owner.credentialIncarnation,
+            repairIntent.getStringExtra(ServerPairingActivity.EXTRA_EXPECTED_CREDENTIAL_INCARNATION))
+        assertFalse(repairIntent.extras!!.keySet().any { it.contains("code", true) })
     }
 
     @Test
     fun pairingCardMatchesTheSetupScreenAndKeepsTheCardGap() {
         // S25 Ultra, 2026-09-10: the card sat flush on Appearance and its primary action was an
         // outlined pill where the setup screen uses the filled button for the same action.
-        val activity = launchSettings(paired = false)
+        val activity = openSavedSettings(paired = false).activity
         val submit = activity.findViewById<com.google.android.material.button.MaterialButton>(R.id.settings_pair_button)
         assertEquals(
             androidx.core.content.ContextCompat.getColor(activity, R.color.collie_primary),
@@ -446,41 +488,46 @@ class SettingsActivityTest {
         // Bitwarden offered "Save password?" for the one-time pairing code; its system dialog held
         // focus and blocked 36 device tests on the S25 Ultra (2026-09-11). A single-use code is not
         // a credential to store, so neither pairing form takes part in autofill.
-        val settings = launchSettings(paired = false)
-        assertEquals(
-            View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS,
-            settings.findViewById<View>(R.id.settings_parity_pairing_card).importantForAutofill,
-        )
-        val setup = Robolectric.buildActivity(MainActivity::class.java).create().get()
-        assertEquals(
-            View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS,
-            setup.findViewById<View>(R.id.setup_panel).importantForAutofill,
-        )
-        // Bitwarden ignores the flag and keys on a password-type field, so the one-time code is
-        // plain capitals on both forms, never a password variant.
+        val settings = openSavedSettings(paired = false).activity
+        settings.findViewById<View>(R.id.settings_pair_button).performClick()
+        val repairIntent = requireNotNull(shadowOf(settings).nextStartedActivity)
+        val repair = Robolectric.buildActivity(ServerPairingActivity::class.java, repairIntent).create().start().resume().get()
+        val app = context.applicationContext as LegacyCompatibilityTestApplication
+        val add = Robolectric.buildActivity(ServerPairingActivity::class.java,
+            ServerPairingActivity.addIntent(context, app.container.dashboardNavigation.capture().revision)).create().start().resume().get()
+        assertEquals(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS,
+            repair.findViewById<ViewGroup>(android.R.id.content).getChildAt(0).importantForAutofill)
+        assertEquals(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS,
+            add.findViewById<ViewGroup>(android.R.id.content).getChildAt(0).importantForAutofill)
+        // A single-use code is not a password for autofill to save. It also opts out of IME
+        // personalization, while the host window remains FLAG_SECURE.
         val passwordVariations = setOf(
             android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
             android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
             android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
         )
-        listOf(
-            setup.findViewById<android.widget.EditText>(R.id.pairing_code_input),
-            settings.findViewById<android.widget.EditText>(R.id.settings_pair_code),
-        ).forEach { field ->
+        listOf(repair, add).forEach { pairing ->
+            val field = pairing.findViewById<ViewGroup>(android.R.id.content)
+                .findViewWithTag<android.widget.EditText>("pairing-code")
+            assertEquals(View.IMPORTANT_FOR_AUTOFILL_NO, field.importantForAutofill)
+            assertFalse(field.isSaveEnabled)
             assertFalse(field.inputType and android.text.InputType.TYPE_MASK_VARIATION in passwordVariations)
+            assertTrue(field.imeOptions and android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
+            assertTrue(pairing.window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)
         }
+        repair.finish(); add.finish()
     }
 
     @Test
     fun pairedSettingsHasNoPairingCardAndNoZenCard() {
-        val activity = launchSettings(paired = true)
+        val activity = openSavedSettings(paired = true, devices = listOf(device("S25U-native", true))).activity
         assertNull(activity.findViewById<View?>(R.id.settings_parity_pairing_card))
         assertNull(activity.findViewById<View?>(R.id.settings_parity_zen_card))
     }
 
     @Test
     fun disconnectIsARedFilledButton() {
-        val activity = launchSettings(paired = true)
+        val activity = openSavedSettings(paired = true, devices = listOf(device("S25U-native", true))).activity
         val button = activity.findViewById<com.google.android.material.button.MaterialButton>(R.id.disconnect_button)
         assertEquals(
             androidx.core.content.ContextCompat.getColor(activity, R.color.collie_destructive),
@@ -490,15 +537,22 @@ class SettingsActivityTest {
 
     @Test
     fun ownDeviceRowSaysUnpair() {
-        val activity = launchSettings(paired = true, devices = listOf(device("S25U-native", current = true)))
+        val activity = openSavedSettings(paired = true, devices = listOf(device("S25U-native", current = true))).activity
         val row = activity.findViewById<View>(R.id.settings_device_current_action) as TextView
         assertEquals(activity.getString(R.string.settings_unpair), row.text.toString())
     }
 
     @Test
-    fun pairingFieldIsOutlined() {
-        val activity = launchSettings(paired = false)
-        assertNotNull(activity.findViewById<com.google.android.material.textfield.TextInputLayout>(R.id.settings_pair_input_layout))
+    fun pairingFieldUsesTheIsolatedNativeForm() {
+        val settings = openSavedSettings(paired = false).activity
+        settings.findViewById<View>(R.id.settings_pair_button).performClick()
+        val intent = requireNotNull(shadowOf(settings).nextStartedActivity)
+        val pairing = Robolectric.buildActivity(ServerPairingActivity::class.java, intent).create().start().resume().get()
+        val field = requireNotNull(pairing.findViewById<ViewGroup>(android.R.id.content)
+            .findViewWithTag<android.widget.EditText>("pairing-code"))
+        assertEquals(pairing.getString(R.string.server_pairing_code), field.hint.toString())
+        assertEquals(View.IMPORTANT_FOR_AUTOFILL_NO, field.importantForAutofill)
+        pairing.finish()
     }
 
     @Test
@@ -506,7 +560,7 @@ class SettingsActivityTest {
         // After `collie devices revoke` the phone still holds its old token. The bridge's device
         // list has no current device, and the pre-plan Settings offered the form then; the
         // pairing-first rework keyed only on the local token (NativeInteractionTest caught it).
-        val activity = launchSettings(paired = true, devices = listOf(device("s24u", current = false)))
+        val activity = openSavedSettings(paired = true, devices = listOf(device("s24u", current = false))).activity
         val card = activity.findViewById<View>(R.id.settings_parity_pairing_card)
         assertNotNull(card)
         assertEquals(View.VISIBLE, card.visibility)
@@ -518,12 +572,7 @@ class SettingsActivityTest {
     @Test
     fun operatorRowsAreReadmittedAfterActorRetirementWithoutConnectionOrScopeChange() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val original = Connection(CollieOrigin("https://collie.example.com/"), "phone", "fixture-pairing")
-        val store = object : ConnectionStore {
-            override val connection = MutableStateFlow<Connection?>(original)
-            override fun save(connection: Connection) { this.connection.value = connection }
-            override fun clear() { connection.value = null }
-        }
+        val original = Connection(OriginValidator().requireValid("https://settings-fixture.example.test/"), "phone", "fixture-pairing")
         var rows = listOf(OperatorFontRow("Original Face", "original-face.woff2", "400"))
         var configs = 0
         var timestamp = 1L
@@ -544,8 +593,9 @@ class SettingsActivityTest {
             override suspend fun updateState(connection: Connection): ApiResult<UpdateCheckResponse> = ApiResult.Failure(ApiFailure.Protocol("Not declared"))
             override suspend fun crew(connection: Connection): ApiResult<CrewStatusResponse> = ApiResult.Failure(ApiFailure.Protocol("Not declared"))
         }
-        val repository = CollieRepository(api, store, OriginValidator())
-        val controller = Robolectric.buildActivity(SettingsActivity::class.java).also { it.get().repositoryForTests = repository }
+        val fixture = openSavedSettings(api = api, connection = original, awaitDevices = false)
+        val repository = fixture.repository
+        val controller = fixture.controller
         fun choices(): List<String> {
             controller.get().findViewById<View>(R.id.settings_ui_typeface_value).performClick()
             val dialog = requireNotNull(ShadowDialog.getLatestDialog())
@@ -554,7 +604,6 @@ class SettingsActivityTest {
             return text(dialog.window!!.decorView).also { dialog.dismiss() }
         }
         try {
-            controller.create().start().resume()
             runCurrent()
             assertTrue(choices().contains("Original Face"))
             val admitted = requireNotNull(repository.readContext())
@@ -583,11 +632,11 @@ class SettingsActivityTest {
             val readmitted = configs
             repository.snapshot(); runCurrent()
             assertEquals("Ordinary same-actor snapshot ticks do not refetch the font catalog", readmitted, configs)
-            assertTrue(store.connection.value === original)
+            assertSame(original, fixture.owner.checkCurrent().activeConnection)
             assertEquals(Scope(), repository.selectedScope.value)
         } finally {
             if (controller.get().lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) controller.pause().stop()
-            controller.destroy()
+            fixture.close()
             Dispatchers.resetMain()
         }
     }
@@ -596,12 +645,7 @@ class SettingsActivityTest {
     @Test
     fun anInitialUnadmittedFontCatalogRetriesAfterSettingsReadsSettleOnTheSameActor() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val original = Connection(CollieOrigin("https://collie.example.com/"), "phone", "fixture-pairing")
-        val store = object : ConnectionStore {
-            override val connection = MutableStateFlow<Connection?>(original)
-            override fun save(connection: Connection) { this.connection.value = connection }
-            override fun clear() { connection.value = null }
-        }
+        val original = Connection(OriginValidator().requireValid("https://settings-fixture.example.test/"), "phone", "fixture-pairing")
         val health = kotlinx.coroutines.CompletableDeferred<Unit>()
         var admitConfig = false
         var configs = 0
@@ -622,9 +666,10 @@ class SettingsActivityTest {
             override suspend fun updateState(connection: Connection): ApiResult<UpdateCheckResponse> = ApiResult.Failure(ApiFailure.Protocol("Not declared"))
             override suspend fun crew(connection: Connection): ApiResult<CrewStatusResponse> = ApiResult.Failure(ApiFailure.Protocol("Not declared"))
         }
-        val repository = CollieRepository(api, store, OriginValidator())
+        val fixture = openSavedSettings(api = api, connection = original, awaitDevices = false)
+        val repository = fixture.repository
         val actor = requireNotNull(repository.readContext())
-        val controller = Robolectric.buildActivity(SettingsActivity::class.java).also { it.get().repositoryForTests = repository }
+        val controller = fixture.controller
         fun offered(): Boolean {
             controller.get().findViewById<View>(R.id.settings_ui_typeface_value).performClick()
             val dialog = requireNotNull(ShadowDialog.getLatestDialog())
@@ -633,7 +678,7 @@ class SettingsActivityTest {
             return contains(dialog.window!!.decorView).also { dialog.dismiss() }
         }
         try {
-            controller.create().start().resume(); runCurrent()
+            runCurrent()
             assertTrue(configs > 0)
             assertFalse(offered())
             assertTrue(repository.isCurrent(actor))
@@ -645,10 +690,10 @@ class SettingsActivityTest {
             assertTrue("Only the newly admitted config may offer the real operator row", offered())
             assertTrue(repository.isCurrent(actor))
             assertTrue(repository.readSource.value is ReadSourceState.Unavailable)
-            assertTrue(store.connection.value === original)
+            assertSame(original, fixture.owner.checkCurrent().activeConnection)
         } finally {
             if (controller.get().lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) controller.pause().stop()
-            controller.destroy(); Dispatchers.resetMain()
+            fixture.close(); Dispatchers.resetMain()
         }
     }
 
@@ -656,12 +701,7 @@ class SettingsActivityTest {
     @Test
     fun aHeldRetryCannotPublishAnOperatorRowAfterSettingsStops() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val original = Connection(CollieOrigin("https://collie.example.com/"), "phone", "fixture-pairing")
-        val store = object : ConnectionStore {
-            override val connection = MutableStateFlow<Connection?>(original)
-            override fun save(connection: Connection) { this.connection.value = connection }
-            override fun clear() { connection.value = null }
-        }
+        val original = Connection(OriginValidator().requireValid("https://settings-fixture.example.test/"), "phone", "fixture-pairing")
         val health = kotlinx.coroutines.CompletableDeferred<Unit>()
         val retryResponse = kotlinx.coroutines.CompletableDeferred<Unit>()
         var admitConfig = false
@@ -685,9 +725,10 @@ class SettingsActivityTest {
             override suspend fun updateState(connection: Connection): ApiResult<UpdateCheckResponse> = ApiResult.Failure(ApiFailure.Protocol("Not declared"))
             override suspend fun crew(connection: Connection): ApiResult<CrewStatusResponse> = ApiResult.Failure(ApiFailure.Protocol("Not declared"))
         }
-        val repository = CollieRepository(api, store, OriginValidator())
+        val fixture = openSavedSettings(api = api, connection = original, awaitDevices = false)
+        val repository = fixture.repository
         val actor = requireNotNull(repository.readContext())
-        val controller = Robolectric.buildActivity(SettingsActivity::class.java).also { it.get().repositoryForTests = repository }
+        val controller = fixture.controller
         fun offered(): Boolean {
             controller.get().findViewById<View>(R.id.settings_ui_typeface_value).performClick()
             val dialog = requireNotNull(ShadowDialog.getLatestDialog())
@@ -696,7 +737,7 @@ class SettingsActivityTest {
             return contains(dialog.window!!.decorView).also { dialog.dismiss() }
         }
         try {
-            controller.create().start().resume(); runCurrent()
+            runCurrent()
             assertTrue(configs > 0)
             assertFalse(offered())
             assertTrue(repository.isCurrent(actor))
@@ -715,31 +756,86 @@ class SettingsActivityTest {
             assertFalse("A response received while stopped must not leak its row on resume", offered())
             runCurrent()
             assertFalse(offered())
-            assertTrue(store.connection.value === original)
+            assertSame(original, fixture.owner.checkCurrent().activeConnection)
         } finally {
             if (controller.get().lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) controller.pause().stop()
-            controller.destroy()
+            fixture.close()
             health.complete(Unit); retryResponse.complete(Unit); runCurrent()
             Dispatchers.resetMain()
         }
     }
 
-    private fun launchSettings(paired: Boolean, devices: List<com.lateapex.collie.network.DeviceRecord> = emptyList()): SettingsActivity {
-        seedConnection(paired)
-        val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().get()
-        if (devices.isNotEmpty()) {
-            activity.renderDevicesForTest(
-                com.lateapex.collie.network.ApiResult.Success(
-                    com.lateapex.collie.network.DevicesResponse(
-                        enforced = true,
-                        current = devices.firstOrNull { it.current }?.label,
-                        devices = devices,
-                    ),
-                    status = 200,
-                ),
-            )
+    private inner class SavedSettingsFixture(
+        val app: LegacyCompatibilityTestApplication,
+        val owner: SavedFixtureOwner,
+        val controller: org.robolectric.android.controller.ActivityController<SettingsActivity>,
+    ) : AutoCloseable {
+        private var closed = false
+        val activity get() = controller.get()
+        val repository get() = requireNotNull(LegacyFixtureDependencies.repository(app.container, owner))
+        override fun close() {
+            if (closed) return
+            closed = true
+            runCatching { controller.pause().stop().destroy() }
+            LegacyFixtureDependencies.close(app.container)
         }
-        return activity
+    }
+
+    private fun openSavedSettings(
+        paired: Boolean = true,
+        devices: List<com.lateapex.collie.network.DeviceRecord> =
+            if (paired) listOf(device("S25U-native", current = true)) else emptyList(),
+        api: CollieApi = settingsApi(devices),
+        connection: Connection = Connection(OriginValidator().requireValid("https://settings-fixture.example.test/"),
+            "S25U-native", "fixture-token-settings"),
+        awaitDevices: Boolean = true,
+    ): SavedSettingsFixture {
+        val app = context.applicationContext as LegacyCompatibilityTestApplication
+        LegacyFixtureDependencies.arm(app.container)
+        val owner = LegacyFixtureDependencies.captureOwner(app.container, connection, api)
+        val intent = owner.envelope(NavigationTarget(NavigationTargetKind.SERVER_SETTINGS))
+            .putOn(Intent(context, SettingsActivity::class.java))
+        val controller = Robolectric.buildActivity(SettingsActivity::class.java, intent).create().start().resume()
+        val fixture = SavedSettingsFixture(app, owner, controller)
+        fixtures += fixture
+        if (awaitDevices) {
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while (controller.get().findViewById<View>(R.id.settings_devices_list) == null && System.nanoTime() < deadline) {
+                shadowOf(controller.get().mainLooper).idle()
+                Thread.sleep(5)
+            }
+            check(controller.get().findViewById<View>(R.id.settings_devices_list) != null) {
+                "The real saved Settings lane did not finish its controlled devices response"
+            }
+        }
+        return fixture
+    }
+
+    private fun settingsApi(
+        devices: List<com.lateapex.collie.network.DeviceRecord>,
+        fonts: List<OperatorFontRow> = emptyList(),
+    ): CollieApi = object : CollieApi by CollieApiClient(
+        okhttp3.OkHttpClient(), kotlinx.serialization.json.Json { ignoreUnknownKeys = true },
+    ) {
+        override suspend fun config(connection: Connection, scope: Scope): ApiResult<BridgeConfigResponse> =
+            ApiResult.Success(BridgeConfigResponse(operatorFonts = fonts), 200)
+        override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<SnapshotResponse> = ApiResult.Success(
+            SnapshotResponse("connected", agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(),
+                tabs = emptyList(), ts = 1), 200,
+        )
+        override suspend fun health(connection: Connection): ApiResult<HealthResponse> =
+            ApiResult.Success(HealthResponse(true, "1.21.0", false, "solo"), 200)
+        override suspend fun devices(connection: Connection): ApiResult<DevicesResponse> = ApiResult.Success(
+            DevicesResponse(enforced = true, current = devices.firstOrNull { it.current }?.label, devices = devices), 200,
+        )
+        override suspend fun notificationPreferences(connection: Connection): ApiResult<NotifyPreferences> =
+            ApiResult.Failure(ApiFailure.Protocol("Settings UI fixture did not declare notification preferences"))
+        override suspend fun cacheWatchList(connection: Connection): ApiResult<CacheWatchListResponse> =
+            ApiResult.Failure(ApiFailure.Protocol("Settings UI fixture did not declare cache watch rows"))
+        override suspend fun updateState(connection: Connection): ApiResult<UpdateCheckResponse> =
+            ApiResult.Failure(ApiFailure.Protocol("Settings UI fixture did not declare update state"))
+        override suspend fun crew(connection: Connection): ApiResult<CrewStatusResponse> =
+            ApiResult.Failure(ApiFailure.Protocol("Settings UI fixture did not declare Crew status"))
     }
 
     private fun device(label: String, current: Boolean) = com.lateapex.collie.network.DeviceRecord(
@@ -749,12 +845,10 @@ class SettingsActivityTest {
         current = current,
     )
 
-    private fun seedConnection(paired: Boolean) {
-        saveFixtureConnection(context.applicationContext as CollieApplication, Connection(
-            CollieOrigin("https://collie.example.com/"),
-            "S25U-native",
-            token = if (paired) "pairing-token" else null,
-        ))
+    private fun allText(view: View): List<String> = when (view) {
+        is TextView -> listOf(view.text.toString())
+        is ViewGroup -> (0 until view.childCount).flatMap { allText(view.getChildAt(it)) }
+        else -> emptyList()
     }
 
     private fun firstImage(view: View): ImageView? {

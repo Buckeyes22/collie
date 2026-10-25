@@ -1,6 +1,7 @@
 package com.lateapex.collie.ui
 
 import android.content.Context
+import android.content.Intent
 import android.app.Activity
 import android.os.SystemClock
 import android.util.Log
@@ -35,6 +36,8 @@ import java.util.UUID
 /** Opt-in live acceptance using the installed pairing; durable mutations require a disposable pane. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalLiveReadAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     /** Starts one real upstream starter through the native New workflow and reports only its ID. */
     @Test
     fun nativeNewTriageStarterCreatesOneActualDurablePane() {
@@ -45,10 +48,11 @@ class PhysicalLiveReadAcceptanceTest {
         val expectedOrigin = com.lateapex.collie.network.OriginValidator().requireValid(requireNotNull(originInput))
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("New triage acceptance requires the isolated completion app", app.packageName.endsWith(".completiontest"))
-        val connection = app.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("New triage requires the already-paired durable origin", connection?.isPaired == true)
         assertEquals("The existing connection must match the exact supplied durable origin", expectedOrigin, connection?.origin)
-        val repository = app.container.repository
+        val owner = PhysicalFixturePaths.captureOwner(app, expectedOrigin.value)
+        val repository = PhysicalFixturePaths.repository(app)
         val scope = Scope(
             host = args.getString("liveHost")?.trim()?.takeIf(String::isNotEmpty),
             session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
@@ -56,18 +60,24 @@ class PhysicalLiveReadAcceptanceTest {
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         try {
-            ActivityScenario.launch<MainActivity>(MainActivity::class.java).use { scenario ->
+            ActivityScenario.launch<DashboardActivity>(PhysicalFixturePaths.ownedIntent(
+                Intent(app, DashboardActivity::class.java), owner, NavigationTarget(NavigationTargetKind.SERVER_HOME, scope))).use { scenario ->
                 awaitMain(scenario, "live dashboard and native New workflow are available") { activity ->
-                    val viewModel = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java]
+                    val viewModel = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
                     val state = viewModel.state.value
                     state.snapshot != null && state.savedCopy == null && state.writeAuthorized &&
                         viewModel.currentScope == scope &&
                         activity.findViewById<View>(R.id.new_workflow_button)?.isShown == true &&
                         activity.findViewById<View>(R.id.new_workflow_button)?.isEnabled == true
                 }
+                scenario.onActivity { activity ->
+                    val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
+                    PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                        NavigationTarget(NavigationTargetKind.SERVER_HOME, scope), model.state.value.originalReadContext)
+                }
                 var beforePaneIds = emptySet<String>()
                 scenario.onActivity { activity ->
-                    val viewModel = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java]
+                    val viewModel = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
                     assertEquals("New triage must use the exact supplied host/session scope", scope, viewModel.currentScope)
                     val state = viewModel.state.value
                     assertNotNull("New triage must start from a real live dashboard snapshot", state.snapshot)
@@ -78,10 +88,15 @@ class PhysicalLiveReadAcceptanceTest {
                 }
 
                 val newActivity = awaitResumedNewActivity("native New workflow opens")
+                PhysicalFixturePaths.assertActivityOwner(newActivity, owner,
+                    NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope), null)
                 awaitNew(newActivity, "actual New triage choice and Start control are ready") { activity ->
                     radioChoices(activity).any { it.text.toString() == NEW_TRIAGE_LABEL && it.isEnabled } &&
                         buttons(activity.findViewById(android.R.id.content), activity.getString(R.string.new_start)).singleOrNull()?.isEnabled == true
                 }
+                PhysicalFixturePaths.assertActivityOwner(newActivity, owner,
+                    NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope),
+                    requireNotNull(PhysicalFixturePaths.existingAcceptedActor(newActivity, "contextKey")))
                 InstrumentationRegistry.getInstrumentation().runOnMainSync {
                     assertEquals("Native New workflow must retain the requested scope", scope, newActivity.intentScope())
                     val choice = radioChoices(newActivity).single { it.text.toString() == NEW_TRIAGE_LABEL && it.isEnabled }
@@ -119,7 +134,7 @@ class PhysicalLiveReadAcceptanceTest {
                 repository.selectSubject(priorScope, priorSubject)
             }
         }
-        assertTrue("New triage must preserve the same installed pairing", app.container.connectionStore.connection.value === connection)
+        assertTrue("New triage must preserve the same installed pairing", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
     }
 
     /**
@@ -135,9 +150,10 @@ class PhysicalLiveReadAcceptanceTest {
         assertTrue("Supplied liveDurableOrigin must not be blank", !originInput.isNullOrBlank())
         val expectedOrigin = com.lateapex.collie.network.OriginValidator().requireValid(requireNotNull(originInput))
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
-        val connection = app.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("Diagnostic requires the existing paired connection", connection?.isPaired == true)
         assertEquals("Diagnostic must use the exact currently paired durable origin", expectedOrigin, connection?.origin)
+        val owner = PhysicalFixturePaths.captureOwner(app, expectedOrigin.value)
         val paneId = args.getString("livePaneId")?.trim()
         assertTrue("Diagnostic requires the already-used live pane/conversation identifier", !paneId.isNullOrEmpty())
         assertTrue("The supplied current pane identifier must be bounded", requireNotNull(paneId).matches(Regex("[A-Za-z0-9:._-]{1,128}")))
@@ -145,17 +161,23 @@ class PhysicalLiveReadAcceptanceTest {
             host = args.getString("liveHost")?.trim()?.takeIf(String::isNotEmpty),
             session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
         ), requireNotNull(paneId))
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
 
         // This real read provides the precise upstream value to compare with the rendered native
         // context. It is intentionally separate from the UI's own independent poll.
         val page = requireLiveChat(app, address)
         val prompt = page.lastPrompt
         val latestUserText = page.upserts.lastOrNull { it.role == "user" }?.let(::textOf)
-        assertTrue("The original pair must still be current after the real chat read", app.container.connectionStore.connection.value === connection)
+        assertTrue("The original pair must still be current after the real chat read", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
 
-        val intent = DurableChatActivity.intent(app, address, "Current durable conversation diagnostic")
+        val intent = PhysicalFixturePaths.ownedIntent(
+            DurableChatActivity.intent(app, address, "Current durable conversation diagnostic"),
+            owner,
+            NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId),
+        )
         ActivityScenario.launch<DurableChatActivity>(intent).use { scenario ->
+            scenario.onActivity { PhysicalFixturePaths.assertActivityOwner(it, owner,
+                NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId), null) }
             val uiDeadline = SystemClock.uptimeMillis() + DIAGNOSTIC_UI_WAIT_MS
             var evidenceReady = false
             while (!evidenceReady && SystemClock.uptimeMillis() < uiDeadline) {
@@ -167,6 +189,8 @@ class PhysicalLiveReadAcceptanceTest {
                 }
                 if (!evidenceReady) SystemClock.sleep(100)
             }
+            scenario.onActivity { PhysicalFixturePaths.assertDurableActivityOwner(it, owner,
+                NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)) }
             var composerEmpty = false
             var contextMatchesUpstream = false
             var visibleUserCount = 0
@@ -184,10 +208,14 @@ class PhysicalLiveReadAcceptanceTest {
                     "latestUserPresent=${latestUserText != null} latestUserLength=$latestUserLength promptEqualsLatestUser=$promptIsLatestUser " +
                     "composerEmpty=$composerEmpty promptContextExact=$contextMatchesUpstream exactVisibleLatestUserCount=$visibleUserCount")
             assertTrue("Current server chat has a nonempty upstream lastPrompt", prompt != null && prompt.text.isNotEmpty())
-            assertTrue("Diagnostic is read-only and must preserve the existing pairing", app.container.connectionStore.connection.value === connection)
-            val uiActor = repository.readContext(address.scope, address.paneId)
-            assertNotNull("Durable UI must retain a current read actor", uiActor)
-            assertTrue("Durable UI read actor must remain current", repository.isCurrent(requireNotNull(uiActor)))
+            assertTrue("Diagnostic is read-only and must preserve the existing pairing", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
+            scenario.onActivity { activity ->
+                val uiActor = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(activity, "originalActor"))
+                assertTrue("Durable UI accepted actor must remain current in its own lane",
+                    PhysicalFixturePaths.isCurrentActivityActor(activity, uiActor))
+                PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId), uiActor)
+            }
             assertTrue("Current durable composer must remain empty", composerEmpty)
             assertTrue("Native prompt context must display the upstream lastPrompt exactly", contextMatchesUpstream)
             assertTrue("The server's latest user turn must be visibly rendered", visibleUserCount >= 1)
@@ -208,23 +236,31 @@ class PhysicalLiveReadAcceptanceTest {
         assumeTrue("liveDurableOrigin instrumentation argument was not supplied", origin != null)
         assertTrue("Supplied liveDurableOrigin must not be blank", !origin.isNullOrBlank())
         val application = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
-        val connection = application.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(application).connection.value
         assertTrue("Supplied liveDurableOrigin requires its already-paired installed connection", connection?.isPaired == true)
         val expected = com.lateapex.collie.network.OriginValidator().requireValid(requireNotNull(origin))
         assertEquals("Installed pairing must match the supplied exact durable origin", expected, connection?.origin)
+        val owner = PhysicalFixturePaths.captureOwner(application, expected.value)
         val paneId = args.getString("livePaneId")?.trim()?.takeIf(String::isNotEmpty)
         assertNotNull("Supplied liveDurableOrigin requires a disposable livePaneId", paneId)
         val address = PaneAddress(Scope(
             host = args.getString("liveHost")?.trim()?.takeIf(String::isNotEmpty),
             session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
         ), requireNotNull(paneId))
-        val repository = application.container.repository
+        val repository = PhysicalFixturePaths.repository(application)
         val priorScope = repository.selectedScope.value
         val priorSubject = repository.readContext()?.key?.subjectIdentity
         val message = "Physical durable acceptance ${UUID.randomUUID()} 漢字 e\u0301 👨‍💻"
         var launchedHistory: HistoryActivity? = null
         try {
-            ActivityScenario.launch<DurableChatActivity>(DurableChatActivity.intent(application, address, "Disposable scripted ticket")).use { scenario ->
+            val intent = PhysicalFixturePaths.ownedIntent(
+                DurableChatActivity.intent(application, address, "Disposable scripted ticket"),
+                owner,
+                NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId),
+            )
+            ActivityScenario.launch<DurableChatActivity>(intent).use { scenario ->
+                scenario.onActivity { PhysicalFixturePaths.assertActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId), null) }
                 awaitDurable(scenario, "one harmless scripted write_note ask") { activity ->
                     val root = activity.findViewById<View>(android.R.id.content)
                     val labels = visibleText(root)
@@ -232,6 +268,8 @@ class PhysicalLiveReadAcceptanceTest {
                     allow.size == 1 && allow.single().isEnabled && buttons(root, "Deny").size == 1 &&
                         labels.any { "write_note" in it && "Ticket 412" in it }
                 }
+                scenario.onActivity { PhysicalFixturePaths.assertDurableActivityOwner(it, owner,
+                    NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)) }
                 scenario.onActivity { activity ->
                     assertScreenless(activity)
                     val allow = buttons(activity.findViewById(android.R.id.content), "Allow").single()
@@ -290,6 +328,10 @@ class PhysicalLiveReadAcceptanceTest {
                     if (!historyHasMessage) Thread.sleep(200)
                 }
                 assertTrue("Actual HistoryActivity must show the live durable Unicode user turn", historyHasMessage)
+                val history = requireNotNull(launchedHistory)
+                val historyActor = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(history, "custodyActor"))
+                PhysicalFixturePaths.assertActivityOwner(history, owner,
+                    NavigationTarget(NavigationTargetKind.HISTORY, address.scope, subjectId = address.paneId), historyActor)
                 InstrumentationRegistry.getInstrumentation().runOnMainSync { launchedHistory?.finish() }
                 launchedHistory = null
             }
@@ -299,7 +341,7 @@ class PhysicalLiveReadAcceptanceTest {
                 repository.selectSubject(priorScope, priorSubject)
             }
         }
-        assertTrue("Live acceptance must preserve the installed paired connection", application.container.connectionStore.connection.value == connection)
+        assertTrue("Live acceptance must preserve the installed paired connection", PhysicalFixturePaths.connectionStore(application).connection.value == connection)
     }
 
     private fun awaitDurable(scenario: ActivityScenario<DurableChatActivity>, checkpoint: String, ready: (DurableChatActivity) -> Boolean) {
@@ -312,7 +354,7 @@ class PhysicalLiveReadAcceptanceTest {
         assertTrue("Live durable UI did not reach: $checkpoint", observed)
     }
 
-    private fun awaitMain(scenario: ActivityScenario<MainActivity>, checkpoint: String, ready: (MainActivity) -> Boolean) {
+    private fun awaitMain(scenario: ActivityScenario<DashboardActivity>, checkpoint: String, ready: (DashboardActivity) -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + LIVE_TIMEOUT_MS
         var observed = false
         while (!observed && SystemClock.uptimeMillis() < deadline) {
@@ -418,7 +460,7 @@ class PhysicalLiveReadAcceptanceTest {
     }
 
     private fun requireLiveChat(application: CollieApplication, address: PaneAddress): PaneChatResponse {
-        val repository = application.container.repository
+        val repository = PhysicalFixturePaths.repository(application)
         val actor = requireNotNull(repository.readContext(address.scope, address.paneId)) { "Live Chat needs its original current actor" }
         val result = runBlocking { repository.chat(address, limit = 200, expectedContext = actor) }
         assertTrue("Real Collie HTTP Chat read must succeed", result is ApiResult.Success)
@@ -437,14 +479,21 @@ class PhysicalLiveReadAcceptanceTest {
         assumeTrue("liveOrigin instrumentation argument was not supplied", !origin.isNullOrBlank())
         val context = ApplicationProvider.getApplicationContext<Context>()
         val application = context.applicationContext as CollieApplication
-        val connection = application.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(application).connection.value
         assumeTrue("A paired connection for liveOrigin is required", connection?.isPaired == true)
         val expected = com.lateapex.collie.network.OriginValidator().requireValid(origin!!)
         assumeTrue("The installed pairing must match liveOrigin", connection?.origin == expected)
+        val owner = PhysicalFixturePaths.captureOwner(application, expected.value)
 
         var paneCount = 0
         var error = ""
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        ActivityScenario.launch<DashboardActivity>(PhysicalFixturePaths.ownedIntent(
+            Intent(application, DashboardActivity::class.java), owner, NavigationTarget(NavigationTargetKind.SERVER_HOME))).use { scenario ->
+            scenario.onActivity { activity ->
+                val model = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
+                PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                    NavigationTarget(NavigationTargetKind.SERVER_HOME, Scope()), model.state.value.originalReadContext)
+            }
             val deadline = System.currentTimeMillis() + 25_000L
             while (System.currentTimeMillis() < deadline && paneCount == 0 && error.isEmpty()) {
                 Thread.sleep(250)

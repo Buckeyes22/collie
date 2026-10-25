@@ -12,7 +12,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
-import com.lateapex.collie.data.CollieRepository
+import com.lateapex.collie.data.*
 import com.lateapex.collie.domain.CollieOrigin
 import com.lateapex.collie.domain.Connection
 import com.lateapex.collie.domain.Scope
@@ -41,6 +41,12 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class WorktreeUiAuthorityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(androidx.test.core.app.ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Before fun bindCurrentAndroidMainLooper() {
         // PAUSED Robolectric replaces its main Looper between method sandboxes. The
         // coroutine Main dispatcher is otherwise cached for the previous Handler.
@@ -49,6 +55,194 @@ class WorktreeUiAuthorityTest {
     }
 
     @After fun restoreMainDispatcher() { Dispatchers.resetMain() }
+
+    // These actual shown-dialog cases use Android's native matrix backend. The SDK 37 legacy
+    // graphics backend kept Looper.idle() traversing the sheet indefinitely (run 18 thread dumps).
+    // Keep the real Main Handler, lifecycle, callbacks and journal checks unchanged.
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun plainSpaceHeldFoldersCannotRepaintStoppedOriginalForm(): Unit = runBlocking {
+        withMain(holdFolders = true) { f ->
+            showPlainSpace(f)
+            val dialog = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val body = dialog.window!!.decorView
+            val input = texts(body).filterIsInstance<EditText>().first()
+            input.setText("/private-original-folder")
+            val create = texts(body).single { it.text.toString() == f.activity.getString(R.string.action_create) }
+            val queuedCreate = capturedClick(create)
+            assertEquals(1, f.plain.folderCalls)
+            f.controller.pause().stop()
+            assertEquals("", input.text.toString())
+            assertFalse(dialog.isShowing)
+            f.controller.start().resume()
+            awaitCurrentRoot(f)
+            f.plain.folderReply.complete(FoldersResponse(listOf("/held-original-favourite"), emptyList(), "/held-original-home"))
+            shadowOf(Looper.getMainLooper()).idle()
+            queuedCreate.onClick(create)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(texts(body).any { it.text.contains("held-original") })
+            assertFalse(dialog.isShowing)
+            assertEquals(0, f.plain.creates)
+            assertEquals(0, f.plain.stars)
+            assertTrue(f.app.container.launchIntentStore.all(f.launchRoute).isEmpty())
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun plainSpaceQueuedCreateStarAndSelectionExpireAtStopWhileFreshFormStillWorks(): Unit = runBlocking {
+        withMain { f ->
+            showPlainSpace(f)
+            val old = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val input = texts(old.window!!.decorView).filterIsInstance<EditText>().first()
+            input.setText("/old-private-cwd")
+            val create = texts(old.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.action_create) }
+            val star = texts(old.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.folder_star) }
+            val select = texts(old.window!!.decorView).single { it.text.toString() == "/original-recent" }
+            val queuedCreate = capturedClick(create)
+            val queuedStar = capturedClick(star)
+            val queuedSelect = capturedClick(select)
+            f.controller.pause().stop()
+            f.controller.start().resume()
+            awaitCurrentRoot(f)
+            queuedCreate.onClick(create); queuedStar.onClick(star); queuedSelect.onClick(select)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("", input.text.toString())
+            assertEquals(0, f.plain.creates)
+            assertEquals(0, f.plain.stars)
+            showPlainSpace(f)
+            val fresh = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            texts(fresh.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.folder_star) }.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, f.plain.stars)
+            texts(fresh.window!!.decorView).filterIsInstance<EditText>().first().setText("/fresh-cwd")
+            texts(fresh.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.action_create) }.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, f.plain.creates)
+            assertEquals("/fresh-cwd", f.plain.createdCwd)
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun unknownQueuedRetryAndAbandonCannotReadDispatchOrAcknowledgeAfterStopResume(): Unit = runBlocking {
+        withMain { f ->
+            val record = seedUnknownLaunch(f)
+            showUnknownLaunch(f, record)
+            val original = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val retry = texts(original.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.launch_retry_same_request) }
+            val abandon = texts(original.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.launch_abandon_request) }
+            val queuedRetry = capturedClick(retry)
+            val queuedAbandon = capturedClick(abandon)
+            abandon.performClick()
+            val confirmation = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+            val queuedPositive = capturedPositive(confirmation)
+            f.controller.pause().stop()
+            assertFalse(original.isShowing)
+            assertFalse(confirmation.isShowing)
+            assertTrue(texts(original.window!!.decorView).none { it.text.contains(record.intent.requestId) })
+            f.controller.start().resume()
+            awaitCurrentRoot(f)
+            val reads = f.counters[3]
+            queuedRetry.onClick(retry)
+            queuedAbandon.onClick(abandon)
+            queuedPositive.onClick(confirmation, androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(reads, f.counters[3])
+            assertEquals(0, f.plain.launches)
+            assertEquals(record, f.app.container.launchIntentStore.get(f.launchRoute, record.intent.requestId))
+            assertFalse(ShadowDialog.getLatestDialog().isShowing)
+            // A fresh deliberate review can still acknowledge this exact unchanged receipt.
+            showUnknownLaunch(f, record)
+            val fresh = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            texts(fresh.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.launch_abandon_request) }.performClick()
+            (ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog).getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(f.app.container.launchIntentStore.get(f.launchRoute, record.intent.requestId))
+            assertEquals(0, f.plain.launches)
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun mainLauncherQueuedNoPromptsConfirmationCannotReserveOrDispatchAfterStopResume(): Unit = runBlocking {
+        withMain { f ->
+            val launcher = Launcher(command = "codex --dangerously-bypass-approvals-and-sandbox", label = "private-launch", cwd = "/private-launch-cwd", noPrompts = true)
+            DashboardActivity::class.java.getDeclaredMethod("launch", Launcher::class.java).apply { isAccessible = true }.invoke(f.activity, launcher)
+            shadowOf(Looper.getMainLooper()).idle()
+            val dialog = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val start = texts(dialog.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.launch_no_prompts_start) }
+            val queued = capturedClick(start)
+            f.controller.pause().stop()
+            assertFalse(dialog.isShowing)
+            assertTrue(texts(dialog.window!!.decorView).none { it.text.contains("private-launch") })
+            f.controller.start().resume()
+            awaitCurrentRoot(f)
+            queued.onClick(start)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(0, f.plain.launches)
+            assertTrue(f.app.container.launchIntentStore.all(f.launchRoute).isEmpty())
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun dispatchedMainLaunchStoppedBeforeLostReplyKeepsOriginalUnknownWithoutReopeningRecovery(): Unit = runBlocking {
+        withMain(holdLaunch = true) { f ->
+            val previousDialog = ShadowDialog.getLatestDialog()
+            val launcher = Launcher(command = "codex", label = "original-launch", cwd = "/original-cwd")
+            DashboardActivity::class.java.getDeclaredMethod("launch", Launcher::class.java).apply { isAccessible = true }.invoke(f.activity, launcher)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(f.plain.launchEntered.isCompleted)
+            val pending = f.app.container.launchIntentStore.all(f.launchRoute).single()
+            assertEquals(com.lateapex.collie.data.LaunchIntentState.pending, pending.state)
+            assertTrue(pending.intent.canonicalBody.contains("/original-cwd"))
+            f.controller.pause().stop()
+            f.controller.start().resume()
+            awaitCurrentRoot(f)
+            f.plain.launchReply.complete(ApiResult.Failure(ApiFailure.Network("controlled original reply lost")))
+            shadowOf(Looper.getMainLooper()).idle()
+            val unknown = f.app.container.launchIntentStore.get(f.launchRoute, pending.intent.requestId)!!
+            assertEquals(pending.intent, unknown.intent)
+            assertEquals(com.lateapex.collie.data.LaunchIntentState.unknown, unknown.state)
+            assertEquals(1, f.plain.launches)
+            assertSame(previousDialog, ShadowDialog.getLatestDialog())
+        }
+    }
+
+    private fun capturedClick(view: View): View.OnClickListener =
+        org.robolectric.shadows.ShadowView::class.java.getMethod("getOnClickListener").invoke(shadowOf(view)) as View.OnClickListener
+
+    private fun capturedPositive(dialog: androidx.appcompat.app.AlertDialog): android.content.DialogInterface.OnClickListener {
+        val controller = androidx.appcompat.app.AlertDialog::class.java.getDeclaredField("mAlert").apply { isAccessible = true }.get(dialog)
+        val message = controller.javaClass.getDeclaredField("mButtonPositiveMessage").apply { isAccessible = true }.get(controller) as android.os.Message
+        return message.obj as android.content.DialogInterface.OnClickListener
+    }
+
+    private fun showPlainSpace(f: Fixture) {
+        DashboardActivity::class.java.getDeclaredMethod("showPlainSpaceDialog", Scope::class.java).apply { isAccessible = true }.invoke(f.activity, Scope())
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun showUnknownLaunch(f: Fixture, record: com.lateapex.collie.data.StoredLaunchIntent) {
+        DashboardActivity::class.java.getDeclaredMethod("showUnknownLaunchIntent", com.lateapex.collie.data.StoredLaunchIntent::class.java)
+            .apply { isAccessible = true }.invoke(f.activity, record)
+    }
+
+    private fun seedUnknownLaunch(f: Fixture): com.lateapex.collie.data.StoredLaunchIntent {
+        val store = f.app.container.launchIntentStore
+        val context = f.repository.readContext(Scope())!!
+        val intent = com.lateapex.collie.data.FrozenLaunchIntent(
+            requestId = "34343434-3434-4343-8343-343434343434", origin = context.key.origin, mount = context.key.origin,
+            connectionGeneration = context.key.connectionGeneration, pairedDeviceIdentity = context.key.pairedDeviceIdentity,
+            leadEpoch = context.key.leadEpoch, host = context.key.host, session = context.key.session,
+            subjectIdentity = context.key.subjectIdentity, operation = "launch", confirmedNoPrompts = false,
+            canonicalBody = """{"requestId":"34343434-3434-4343-8343-343434343434","shell":true}""",
+            credentialIncarnation = context.connectionIncarnation, savedServerRoute = context.savedServerCustodyRoute(),
+        )
+        assertTrue(store.reserve(f.launchRoute, intent) is com.lateapex.collie.data.ReserveIntentResult.Reserved)
+        val record = store.transition(f.launchRoute, intent.requestId, intent.bodySha256, com.lateapex.collie.data.LaunchIntentState.unknown)!!
+        val model = DashboardActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }.get(f.activity) as MainViewModel
+        model.refreshLaunchIntentState(Scope())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(record, model.state.value.unknownLaunchIntents.single())
+        return record
+    }
 
     @Test fun stoppedActualMainFormWipesRetainedInputsAndOldClickCannotPlanButFreshFormCanRead(): Unit = runBlocking {
         withMain { fixture ->
@@ -77,7 +271,7 @@ class WorktreeUiAuthorityTest {
     @Test fun actualEmptyRepositoryChoiceRefusesWithoutConstructingAFormOrPlanning(): Unit = runBlocking {
         withMain { fixture ->
             val activity = fixture.activity
-            val method = MainActivity::class.java.getDeclaredMethod("chooseWorktreeRepo", List::class.java, Scope::class.java).apply { isAccessible = true }
+            val method = DashboardActivity::class.java.getDeclaredMethod("chooseWorktreeRepo", List::class.java, Scope::class.java).apply { isAccessible = true }
             val previous = ShadowDialog.getLatestDialog()
             method.invoke(activity, emptyList<WorkspaceSummary>(), Scope())
             shadowOf(Looper.getMainLooper()).idle()
@@ -89,36 +283,37 @@ class WorktreeUiAuthorityTest {
     }
 
     @Test fun offMainSameObjectRecommitAfterClearAcknowledgesCopiedFormRetirementAndNeverBorrowsFreshOwner(): Unit = runBlocking {
-        withMain { fixture ->
-            val originalState = MainActivity::class.java.getDeclaredField("latestShellState").apply { isAccessible = true }
-                .get(fixture.activity) as MainUiState
-            val onePollMs = DashboardHostHealthModel.pollMs(requireNotNull(originalState.snapshot))
-            val snapshotsBeforeReplacement = fixture.counters[3]
-            fixture.activity.startWorktreeFlowForTest()
+        withMain { f ->
+            val snapshotsBeforeReplacement = f.counters[3]
+            f.activity.startWorktreeFlowForTest()
             val old = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
             val input = old.findViewById<EditText>(R.id.worktree_branch_input)!!
             input.setText("retired-secret")
-            val create = texts(old.window!!.decorView).single { it.text.toString() == fixture.activity.getString(R.string.action_create) }
+            val create = texts(old.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.action_create) }
+            val original = f.repository.readContext()!!
             val pool = Executors.newSingleThreadExecutor()
             try {
-                val replaced = pool.submit { fixture.app.container.connectionStore.clear(); fixture.app.container.connectionStore.save(fixture.connection) }
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                while (!replaced.isDone && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
-                replaced.get(1, TimeUnit.SECONDS)
-                assertFalse(old.isShowing)
-                assertEquals("", input.text.toString())
-                create.performClick()
-                shadowOf(Looper.getMainLooper()).idle()
-                assertEquals(0, fixture.plans)
-                assertNotNull(fixture.repository.readContext())
-                // The replacement needs its actual next scheduled snapshot. PAUSED Robolectric
-                // does not advance Handler delay when wall time passes: supply one ordinary poll
-                // cadence while retaining the unchanged five-second execution/ACK bound.
-                awaitCurrentRoot(fixture, advanceOnePollMs = onePollMs)
-                assertTrue("The successor form must have a real new snapshot, never just the retired copy",
-                    fixture.counters[3] > snapshotsBeforeReplacement)
-                fixture.activity.startWorktreeFlowForTest()
-                assertTrue((ShadowDialog.getLatestDialog() as CollieBottomSheetDialog).isShowing)
+                val replaced = pool.submit<SavedFixtureOwner> {
+                    assertTrue(runBlocking { f.repository.disconnect(original) })
+                    val cleared = f.app.container.serverRegistry.find(f.owner.serverId)!!
+                    assertNull(cleared.activeConnection)
+                    val witness = ServerConnectionWitness(cleared.serverId, cleared.credentialRevision, cleared.credentialIncarnationId, null)
+                    val result = f.app.container.serverRemovalCoordinator.replaceCredential(witness, f.connection)
+                    f.captureSuccessor(result, f.connection)
+                }
+                val successor = awaitFutureOnMain(replaced)
+                joinAuthorityFrontier(f)
+                assertFalse(old.isShowing); assertEquals("", input.text.toString())
+                create.performClick(); shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(0, f.plans)
+                assertNull("Original task cannot attach even the same Connection object under a fresh incarnation", f.repository.readContext())
+                assertNotEquals(f.owner.credentialIncarnation, successor.credentialIncarnation)
+                withDashboard(f, successor) { fresh ->
+                    awaitCurrentRoot(fresh)
+                    assertTrue("Successor needs its own accepted snapshot", f.counters[3] > snapshotsBeforeReplacement)
+                    fresh.activity.startWorktreeFlowForTest()
+                    assertTrue((ShadowDialog.getLatestDialog() as CollieBottomSheetDialog).isShowing)
+                }
             } finally { pool.shutdownNow() }
         }
     }
@@ -127,104 +322,80 @@ class WorktreeUiAuthorityTest {
         withMain { f ->
             val actor = f.repository.readContext()!!
             val lease = WorktreeUiLease(f.activity, f.repository, actor)
-            val entry = MainActivity::class.java.declaredMethods.single { it.name == "confirmRemoveWorktree" }.apply { isAccessible = true }
-            entry.invoke(f.activity, "linked", "topic", "/repo/topic", Scope(), lease)
+            DashboardActivity::class.java.declaredMethods.single { it.name == "confirmRemoveWorktree" }.apply { isAccessible = true }
+                .invoke(f.activity, "linked", "topic", "/repo/topic", Scope(), lease)
             shadowOf(Looper.getMainLooper()).idle()
             val force = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
             assertTrue(force.isShowing)
             val button = force.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
             assertEquals(f.activity.getString(R.string.worktree_force_review), button.text.toString())
-            button.performClick()
-            shadowOf(Looper.getMainLooper()).idle()
+            button.performClick(); shadowOf(Looper.getMainLooper()).idle()
             assertTrue(f.forcedEntered.isCompleted)
-            f.app.container.connectionStore.clear()
-            f.app.container.connectionStore.save(Connection(f.connection.origin, "replacement", "replacement-fixture"))
+            val (successor, _) = f.successor(Connection(f.connection.origin, "replacement", "replacement-fixture"))
             assertFalse(force.isShowing)
             f.forcedReply.complete(WorktreeRemovePlanResponse(true, 1, "linked", "topic", "/repo/topic", "/repo", "topic", 1, true, 0, "force-plan", System.currentTimeMillis() + 60_000, false))
             shadowOf(Looper.getMainLooper()).idle()
-            assertFalse(ShadowDialog.getLatestDialog().isShowing)
-            assertEquals(0, f.removals[0])
-            assertFalse(f.repository.isCurrent(actor))
-            assertNotNull(f.repository.readContext())
-            assertTrue(f.repository.folders(Scope(), f.repository.readContext()) is ApiResult.Success)
+            assertFalse(force.isShowing)
+            assertEquals(0, f.removals[0]); assertFalse(f.repository.isCurrent(actor))
+            assertNull(f.repository.readContext())
+            withDashboard(f, successor) { fresh ->
+                val b = fresh.repository.readContext()!!
+                assertTrue(fresh.repository.folders(Scope(), b) is ApiResult.Success)
+                assertEquals(successor.serverId, b.committedServerId)
+                assertEquals(successor.credentialIncarnation, b.connectionIncarnation)
+            }
         }
     }
 
     @Test fun delayedOldNewFormCleanupWipesItsActualReviewButPreservesFreshOwnerFormAndGesture(): Unit = runBlocking {
         withMain { f ->
-            val controller = Robolectric.buildActivity(NewActivity::class.java, NewActivity.intent(f.app, Scope()))
-            val activity = controller.get()
-            NewActivity::class.java.getDeclaredField("repository").apply { isAccessible = true }.set(activity, f.repository)
-            controller.create().start().resume()
-            shadowOf(Looper.getMainLooper()).idle()
-            val entered = java.util.concurrent.CountDownLatch(1)
-            val release = java.util.concurrent.CountDownLatch(1)
-            val finished = java.util.concurrent.CountDownLatch(1)
-            val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
-            // This public callback precedes the form lease's listener. It holds only the old
-            // cleanup delivery; the committed replacement and successor actor remain real.
-            val blocker = f.repository.onReadContextInvalidated { reason ->
-                if (reason == com.lateapex.collie.data.AuthorityInvalidation.CONNECTION_CHANGED) {
-                    entered.countDown()
-                    try { assertTrue(release.await(5, TimeUnit.SECONDS)) } catch (error: Throwable) { failure.set(error) }
-                    finally { finished.countDown() }
+            val old = newFormScreen(f)
+            val entered = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
+            val pool = Executors.newSingleThreadExecutor()
+            val blocker = old.repository.onReadContextInvalidated { reason ->
+                if (reason == AuthorityInvalidation.CONNECTION_CHANGED) {
+                    entered.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS))
                 }
             }
-            fun input(name: String) = NewActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity) as EditText
-            val launch = NewActivity::class.java.getDeclaredField("launchButton").apply { isAccessible = true }.get(activity) as com.google.android.material.button.MaterialButton
-            val toggle = NewActivity::class.java.getDeclaredField("worktreeToggle").apply { isAccessible = true }.get(activity) as com.google.android.material.switchmaterial.SwitchMaterial
+            var fresh: NewFormScreen? = null
             try {
-                input("cwd").setText("/repo")
-                input("worktreeBranch").setText("old-topic")
-                toggle.isChecked = true
-                assertEquals("Manual repository choice survives the actual worktree toggle", "/repo", input("cwd").text.toString())
-                assertTrue(launch.isEnabled)
-                launch.performClick()
-                shadowOf(Looper.getMainLooper()).idle()
-                assertNotNull("Actual worktree review after the deliberate click: plans=${f.plans}, " +
-                    "launchEnabled=${launch.isEnabled}, " +
-                    "status=${(NewActivity::class.java.getDeclaredField("status").apply { isAccessible = true }.get(activity) as TextView).text}", ShadowDialog.getLatestDialog())
+                old.input("cwd").setText("/repo"); old.input("worktreeBranch").setText("old-topic"); old.toggle.isChecked = true
+                assertEquals("Manual repository survives actual toggle", "/repo", old.input("cwd").text.toString())
+                assertTrue(old.launch.isEnabled); old.launch.performClick(); shadowOf(Looper.getMainLooper()).idle()
                 val oldReview = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
                 assertTrue(oldReview.isShowing)
                 val retainedBody = texts(oldReview.window!!.decorView).first { it.text.toString().contains("old-topic") }
                 val oldCreate = oldReview.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
                 assertEquals(1, f.plans)
-                val a = f.repository.readContext()!!
-                f.app.container.connectionStore.save(Connection(f.connection.origin, "fresh-owner", "fresh-owner-token"))
-                assertTrue(entered.await(5, TimeUnit.SECONDS))
-                shadowOf(Looper.getMainLooper()).idle()
-                NewActivity::class.java.getDeclaredMethod("loadCatalog").apply { isAccessible = true }.invoke(activity)
-                shadowOf(Looper.getMainLooper()).idle()
-                val b = f.repository.readContext()!!
-                assertFalse(f.repository.isCurrent(a))
-                assertTrue(f.repository.isCurrent(b))
-                input("cwd").setText("/repo")
-                input("worktreeBranch").setText("fresh-topic")
-                texts(activity.window.decorView).filterIsInstance<android.widget.RadioButton>().first { it.isEnabled }.performClick()
-                assertEquals("Fresh owner's manual repository survives its deliberate target choice", "/repo", input("cwd").text.toString())
-                assertTrue(launch.isEnabled)
-                release.countDown()
-                assertTrue(finished.await(5, TimeUnit.SECONDS))
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                while (oldReview.isShowing && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
-                assertNull(failure.get())
-                assertFalse(oldReview.isShowing)
-                assertEquals("", retainedBody.text.toString())
-                assertEquals("/repo", input("cwd").text.toString())
-                assertEquals("fresh-topic", input("worktreeBranch").text.toString())
-                assertTrue(launch.isEnabled)
-                oldCreate.performClick()
-                shadowOf(Looper.getMainLooper()).idle()
-                assertEquals(0, f.creates[0])
-                launch.performClick()
-                shadowOf(Looper.getMainLooper()).idle()
+                val original = old.repository.readContext()!!
+                val (successor, result) = f.successor(Connection(f.connection.origin, "fresh-owner", "fresh-owner-token"), interrupted = true)
+                val retirement = requireNotNull(result.retirement)
+                assertFalse(retirement.complete)
+                val delivery = pool.submit { f.app.container.serverRemovalCoordinator.retry(retirement.operationId) }
+                awaitLatchOnMain(entered)
+                val bScreen = newFormScreen(f, successor).also { fresh = it }
+                val b = bScreen.repository.readContext()!!
+                assertFalse(old.repository.isCurrent(original)); assertNull(old.repository.readContext())
+                assertTrue(bScreen.repository.isCurrent(b))
+                bScreen.input("cwd").setText("/repo"); bScreen.input("worktreeBranch").setText("fresh-topic")
+                bScreen.toggle.isChecked = true // B deliberately chooses worktree mode in its own form.
+                texts(bScreen.activity.window.decorView).filterIsInstance<android.widget.RadioButton>().first { it.isEnabled }.performClick()
+                assertEquals("Fresh owner's manual repository survives target choice", "/repo", bScreen.input("cwd").text.toString())
+                assertTrue(bScreen.launch.isEnabled)
+                release.countDown(); awaitFutureOnMain(delivery); joinAuthorityFrontier(f)
+                assertFalse(oldReview.isShowing); assertEquals("", retainedBody.text.toString())
+                assertEquals("/repo", bScreen.input("cwd").text.toString()); assertEquals("fresh-topic", bScreen.input("worktreeBranch").text.toString())
+                assertTrue(bScreen.launch.isEnabled)
+                oldCreate.performClick(); shadowOf(Looper.getMainLooper()).idle(); assertEquals(0, f.creates[0])
+                bScreen.launch.performClick(); shadowOf(Looper.getMainLooper()).idle()
                 val freshReview = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
-                assertNotSame(oldReview, freshReview)
-                assertTrue(freshReview.isShowing)
+                assertNotSame(oldReview, freshReview); assertTrue(freshReview.isShowing)
                 assertTrue(texts(freshReview.window!!.decorView).any { it.text.toString().contains("fresh-topic") })
-                assertEquals(2, f.plans)
-                assertEquals(0, f.creates[0])
-            } finally { release.countDown(); blocker.close(); controller.pause().stop().destroy() }
+                assertEquals(2, f.plans); assertEquals(0, f.creates[0])
+            } finally {
+                release.countDown(); blocker.close(); pool.shutdownNow()
+                fresh?.controller?.pause()?.stop()?.destroy(); old.controller.pause().stop().destroy()
+            }
         }
     }
 
@@ -259,8 +430,8 @@ class WorktreeUiAuthorityTest {
             val actor = f.repository.readContext()!!
             var opens = 0
             f.activity.worktreeOpener = { _, _, _ -> opens++; ApiResult.Failure(ApiFailure.Network("controlled uncertain open")) }
-            val method = MainActivity::class.java.declaredMethods.single { it.name == "confirmOpenWorktree" }.apply { isAccessible = true }
-            val root = (MainActivity::class.java.getDeclaredField("latestShellState").apply { isAccessible = true }.get(f.activity) as MainUiState).snapshot!!.workspaces.single { it.workspaceId == "root" }
+            val method = DashboardActivity::class.java.declaredMethods.single { it.name == "confirmOpenWorktree" }.apply { isAccessible = true }
+            val root = (DashboardActivity::class.java.getDeclaredField("latestShellState").apply { isAccessible = true }.get(f.activity) as MainUiState).snapshot!!.workspaces.single { it.workspaceId == "root" }
             val worktree = Worktree(path = "/repo/topic", branch = "topic", openWorkspaceId = null, linked = true, prunable = false)
             fun review(): android.widget.TextView {
                 val lease = WorktreeUiLease(f.activity, f.repository, actor)
@@ -285,9 +456,8 @@ class WorktreeUiAuthorityTest {
 
     @Test fun actualNewInvalidAndCancelledReviewsReleaseLeaseWhileCurrentTypedFormRemainsUsable(): Unit = runBlocking {
         withMain { f ->
-            val controller = Robolectric.buildActivity(NewActivity::class.java, NewActivity.intent(f.app, Scope()))
+            val controller = Robolectric.buildActivity(NewActivity::class.java, f.owner.envelope(NavigationTarget(NavigationTargetKind.NEW_LAUNCH)).putOn(NewActivity.intent(f.app, Scope())))
             val activity = controller.get()
-            NewActivity::class.java.getDeclaredField("repository").apply { isAccessible = true }.set(activity, f.repository)
             controller.create().start().resume(); shadowOf(Looper.getMainLooper()).idle()
             fun input(name: String) = NewActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity) as EditText
             val launch = NewActivity::class.java.getDeclaredField("launchButton").apply { isAccessible = true }.get(activity) as com.google.android.material.button.MaterialButton
@@ -324,24 +494,9 @@ class WorktreeUiAuthorityTest {
 
     @Test fun retainedCancelledInvalidAndRefusedNewFormsRetireWithTheirSavedCopiesAfterActualDisconnectOrPairRefusal(): Unit = runBlocking {
         for (mode in listOf("cancelled", "invalid", "refused")) for (pairing in listOf(false, true)) withMain { f ->
-            // Robolectric has no hardware Android Keystore. Replace only crypto in this same
-            // actual AppContainer journal; retirement/persistence/authority and assertions stay real.
-            com.lateapex.collie.data.LaunchIntentStore::class.java.getDeclaredField("cipher").apply {
-                isAccessible = true
-                set(f.app.container.launchIntentStore, com.lateapex.collie.data.AuthenticatedLaunchIntentFixtureCipher())
-            }
-            val base = CollieRepository::class.java.getDeclaredField("api").apply { isAccessible = true }.get(f.repository) as CollieApi
-            var pairExpired = false
-            val api = object : CollieApi by base {
-                override suspend fun planWorktree(connection: Connection, scope: Scope, cwd: String, branch: String?, parent: String?): ApiResult<WorktreePlanResponse> {
-                    val result = base.planWorktree(connection, scope, cwd, branch, parent)
-                    return if (mode == "refused" && result is ApiResult.Success) ApiResult.Success(result.value.copy(branchValid = false), 200) else result
-                }
-                override suspend fun pane(connection: Connection, address: PaneAddress, lines: Int, etag: String?, markSeen: Boolean): ApiResult<PaneReadResponse> =
-                    if (pairExpired) ApiResult.Failure(ApiFailure.Http(401, "controlled authoritative refusal", "pairing.expired", source = FailureSource.COLLIE, factor = FailureFactor.PAIRING)) else base.pane(connection, address, lines, etag, markSeen)
-            }
-            val repo = CollieRepository(api, f.app.container.connectionStore, f.app.container.originValidator, launchIntentStore = f.app.container.launchIntentStore)
-            val screen = newFormScreen(f, repo)
+            f.plain.refusedPlan = mode == "refused"
+            val screen = newFormScreen(f)
+            val repo = screen.repository
             try {
                 screen.input("cwd").setText(if (mode == "invalid") "" else "/repo")
                 screen.input("worktreeBranch").setText("private-original-topic")
@@ -358,11 +513,12 @@ class WorktreeUiAuthorityTest {
                 screen.input("worktreeParent").setText("/private-original-parent")
                 val saved = android.os.Bundle(); screen.controller.saveInstanceState(saved)
                 assertEquals("/private-original-folder", saved.getString("new.cwd"))
+                val originalActor = repo.readContext(Scope(), "p")!!
                 val pool = Executors.newSingleThreadExecutor()
                 try {
                     val retired = pool.submit {
-                        if (pairing) { pairExpired = true; runBlocking { assertTrue(repo.readPane(com.lateapex.collie.domain.PaneAddress(paneId = "p")) is ApiResult.Failure) } }
-                        else runBlocking { repo.disconnect() }
+                        if (pairing) { f.plain.pairExpired = true; runBlocking { assertTrue(repo.readPane(PaneAddress(paneId = "p"), expectedContext = originalActor) is ApiResult.Failure) } }
+                        else runBlocking { assertTrue(repo.disconnect(originalActor)) }
                     }
                     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
                     while (!retired.isDone && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
@@ -372,133 +528,207 @@ class WorktreeUiAuthorityTest {
                 for (key in listOf("new.cwd", "new.worktreeBranch", "new.worktreeBase", "new.worktreeParent")) assertEquals("", saved.getString(key).orEmpty())
                 assertFalse(saved.getBoolean("new.folderSelected")); assertNull(saved.getString("new.formOwner"))
                 screen.launch.performClick(); shadowOf(Looper.getMainLooper()).idle(); assertEquals(0, f.creates[0])
-                assertTrue(f.app.container.launchIntentStore.all().isEmpty())
+                assertTrue(f.app.container.launchIntentStore.all(f.launchRoute).isEmpty())
             } finally { screen.controller.pause().stop().destroy() }
         }
     }
 
     @Test fun currentCancelledFormRotationPreservesManualInputsButReplacementCannotAdoptTheSameSavedStrings(): Unit = runBlocking {
         withMain { f ->
-            var screen = newFormScreen(f, f.repository)
-            val saved = android.os.Bundle()
-            val delivered = java.util.concurrent.CountDownLatch(1)
-            val successorWitness = java.util.concurrent.atomic.AtomicReference<com.lateapex.collie.data.CommittedConnectionSnapshot?>()
-            var publicationTail: AutoCloseable? = null
+            var screen = newFormScreen(f)
+            var saved = android.os.Bundle()
             try {
                 screen.input("cwd").setText("/repo"); screen.input("worktreeBranch").setText("current-topic"); screen.toggle.isChecked = true
                 screen.launch.performClick(); shadowOf(Looper.getMainLooper()).idle()
-                val review = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
-                review.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE).performClick(); shadowOf(Looper.getMainLooper()).idle()
+                (ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog).getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+                shadowOf(Looper.getMainLooper()).idle()
                 screen.input("worktreeBaseRef").setText("current-ref"); screen.input("worktreeParent").setText("/current-parent")
                 screen.controller.saveInstanceState(saved)
                 assertNotNull(saved.getString("new.formOwner")); assertNotNull(saved.getString("new.formIncarnation"))
+                assertEquals("/repo", saved.getString("new.cwd"))
+                assertEquals("current-topic", saved.getString("new.worktreeBranch"))
                 assertFalse(saved.toString().contains(f.connection.token!!))
-                screen.controller.pause().stop().destroy()
-                screen = newFormScreen(f, f.repository, saved)
+                saved = frameworkStateCopy(saved)
+                screen.close()
+                assertEquals("The framework-owned original saved copy survives old screen destruction", "/repo", saved.getString("new.cwd"))
+                assertEquals(f.owner.serverId.value, saved.getString("new.formServerId"))
+                assertEquals(f.owner.credentialIncarnation, saved.getString("new.formIncarnation"))
+                val expectedSavedOwner = saved.getString("new.formOwner")
+                screen = newFormScreen(f, saved = saved)
+                val restoredActor = requireNotNull(screen.repository.readContext(Scope()))
+                val restoredScope = NewActivity::class.java.getDeclaredField("scope").apply { isAccessible = true }.get(screen.activity) as Scope
+                val restoredCopy = NewActivity::class.java.getDeclaredField("editableFormContext").apply { isAccessible = true }.get(screen.activity) as? ScopedReadContext
+                assertEquals("Restoration must retain the same original owner digest", expectedSavedOwner, restoredActor.custodyOwner.storageIdentity)
+                assertEquals("Restoration must adopt only the original scope", Scope(), restoredScope)
+                assertTrue("Original local copy remains current after restored inventory/catalog", restoredCopy?.let(screen.repository::isCurrent) == true)
                 assertEquals("/repo", screen.input("cwd").text.toString()); assertEquals("current-topic", screen.input("worktreeBranch").text.toString())
                 assertEquals("current-ref", screen.input("worktreeBaseRef").text.toString()); assertEquals("/current-parent", screen.input("worktreeParent").text.toString())
                 assertEquals(0, WorktreeUiLease.activeCountForTesting(screen.activity)); assertEquals(0, f.creates[0])
-                val successorSaved = android.os.Bundle(); screen.controller.saveInstanceState(successorSaved)
-                screen.controller.pause().stop().destroy()
-                // This NEW rotation fixture also owns an asynchronous publication. Register
-                // before replacement, and keep its exact real Main ACKs inside this sandbox.
-                publicationTail = f.app.container.connectionStore.observeCommitted { committed ->
-                    val expected = successorWitness.get()
-                    if (expected != null && committed.revision == expected.revision &&
-                        committed.incarnationId == expected.incarnationId && committed.connection === expected.connection) delivered.countDown()
-                }
-                val successor = Connection(f.connection.origin, "replacement", "replacement-form-token")
-                f.app.container.connectionStore.save(successor)
-                val committedSuccessor = checkNotNull(f.app.container.connectionStore.captureCommitted())
-                assertSame(successor, committedSuccessor.connection)
-                successorWitness.set(committedSuccessor)
-                screen = newFormScreen(f, f.repository, successorSaved)
-                for (name in listOf("cwd", "worktreeBranch", "worktreeBaseRef", "worktreeParent")) assertEquals("", screen.input(name).text.toString())
-                assertEquals(0, f.creates[0])
+                var successorSaved = android.os.Bundle(); screen.controller.saveInstanceState(successorSaved)
+                successorSaved = frameworkStateCopy(successorSaved)
+                screen.close()
+                assertEquals("The independent framework copy must still contain the original manual cwd before replacement", "/repo", successorSaved.getString("new.cwd"))
+                assertEquals("current-topic", successorSaved.getString("new.worktreeBranch"))
+                val successorConnection = Connection(f.connection.origin, "replacement", "replacement-form-token")
+                val (successor, result) = f.successor(successorConnection)
+                val exact = (result.mutation as RegistryMutationResult.Committed).capture.find(f.owner.serverId)!!
+                assertSame(successorConnection, exact.connection)
+                joinAuthorityFrontier(f)
+                screen = newFormScreen(f, saved = successorSaved)
+                assertTrue("Restored original owner refuses replacement", texts(screen.activity.window.decorView)
+                    .any { it.text.toString().contains("destination is unavailable") })
+                for (key in listOf("new.cwd", "new.worktreeBranch", "new.worktreeBase", "new.worktreeParent"))
+                    assertEquals("", successorSaved.getString(key).orEmpty())
+                assertEquals(0, f.creates[0]); screen.close()
+                screen = newFormScreen(f, successor)
                 screen.input("cwd").setText("/fresh-repository"); screen.input("worktreeBranch").setText("fresh-topic")
                 assertEquals("/fresh-repository", screen.input("cwd").text.toString())
-                val publicationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                while (delivered.count != 0L && System.nanoTime() < publicationDeadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
-                assertEquals("Actual replacement publication and Main custody ACK complete before fixture teardown", 0L, delivered.count)
-            } finally { publicationTail?.close(); screen.controller.pause().stop().destroy() }
+                assertEquals(successor.credentialIncarnation, screen.repository.readContext()!!.connectionIncarnation)
+                assertEquals(exact.credentialRevision, f.projection.captureServerCommitted().credentialRevision)
+            } finally { screen.close() }
         }
     }
 
     @Test fun delayedOriginalRetirementAfterCancelledReviewPreservesAdmittedSuccessorEditableForm(): Unit = runBlocking {
         withMain { f ->
-            val screen = newFormScreen(f, f.repository)
+            val old = newFormScreen(f)
             val entered = java.util.concurrent.CountDownLatch(1); val release = java.util.concurrent.CountDownLatch(1)
-            val blocker = f.repository.onReadContextInvalidated { reason ->
-                if (reason == com.lateapex.collie.data.AuthorityInvalidation.CONNECTION_CHANGED) { entered.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)) }
+            val blocker = old.repository.onReadContextInvalidated { reason ->
+                if (reason == AuthorityInvalidation.CONNECTION_CHANGED) { entered.countDown(); assertTrue(release.await(5, TimeUnit.SECONDS)) }
             }
             val pool = Executors.newSingleThreadExecutor()
-            val delivered = java.util.concurrent.CountDownLatch(1)
-            val successorWitness = java.util.concurrent.atomic.AtomicReference<com.lateapex.collie.data.CommittedConnectionSnapshot?>()
-            // Register before the save can start the publisher's observer snapshot. This is a
-            // real delivery tail, after repository retirement and Activity Main custody ACKs.
-            val publicationTail = f.app.container.connectionStore.observeCommitted { committed ->
-                val expected = successorWitness.get()
-                if (expected != null && committed.revision == expected.revision &&
-                    committed.incarnationId == expected.incarnationId && committed.connection === expected.connection) delivered.countDown()
-            }
+            var fresh: NewFormScreen? = null
             try {
-                screen.input("cwd").setText("/repo"); screen.input("worktreeBranch").setText("original-topic"); screen.toggle.isChecked = true
-                screen.launch.performClick(); shadowOf(Looper.getMainLooper()).idle()
-                (ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog).getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE).performClick(); shadowOf(Looper.getMainLooper()).idle()
-                assertEquals(0, WorktreeUiLease.activeCountForTesting(screen.activity))
-                val successor = Connection(f.connection.origin, "successor", "successor-retained-form-token")
-                val replacement = pool.submit { f.app.container.connectionStore.save(successor) }
-                assertTrue(entered.await(5, TimeUnit.SECONDS))
-                val committedSuccessor = checkNotNull(f.app.container.connectionStore.captureCommitted())
-                assertSame(successor, committedSuccessor.connection)
-                successorWitness.set(committedSuccessor)
-                NewActivity::class.java.getDeclaredMethod("loadCatalog").apply { isAccessible = true }.invoke(screen.activity)
-                shadowOf(Looper.getMainLooper()).idle()
-                val current = f.repository.readContext()!!; assertTrue(f.repository.isCurrent(current))
-                screen.input("cwd").setText("/current-B-repository"); screen.input("worktreeBranch").setText("current-B-topic")
-                screen.input("worktreeBaseRef").setText("current-B-ref"); screen.input("worktreeParent").setText("/current-B-parent")
-                release.countDown()
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                while (!replacement.isDone && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
-                replacement.get(1, TimeUnit.SECONDS)
-                // save() returns after queuing publication. Join its actual tail before this
-                // sandbox destroys Main; a completed save Future is not retirement completion.
-                val publicationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                while (delivered.count != 0L && System.nanoTime() < publicationDeadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
-                assertEquals("Original retirement and real Main ACK precede fixture teardown", 0L, delivered.count)
-                assertEquals("/current-B-repository", screen.input("cwd").text.toString()); assertEquals("current-B-topic", screen.input("worktreeBranch").text.toString())
-                assertEquals("current-B-ref", screen.input("worktreeBaseRef").text.toString()); assertEquals("/current-B-parent", screen.input("worktreeParent").text.toString())
-                assertTrue(f.repository.isCurrent(current)); assertEquals(0, f.creates[0])
-            } finally { release.countDown(); blocker.close(); publicationTail.close(); pool.shutdownNow(); screen.controller.pause().stop().destroy() }
+                old.input("cwd").setText("/repo"); old.input("worktreeBranch").setText("original-topic"); old.toggle.isChecked = true
+                old.launch.performClick(); shadowOf(Looper.getMainLooper()).idle()
+                (ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog).getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+                shadowOf(Looper.getMainLooper()).idle(); assertEquals(0, WorktreeUiLease.activeCountForTesting(old.activity))
+                val (successor, result) = f.successor(Connection(f.connection.origin, "successor", "successor-retained-form-token"), interrupted = true)
+                val delivery = pool.submit { f.app.container.serverRemovalCoordinator.retry(result.retirement!!.operationId) }
+                awaitLatchOnMain(entered)
+                val bScreen = newFormScreen(f, successor).also { fresh = it }
+                val current = bScreen.repository.readContext()!!; assertTrue(bScreen.repository.isCurrent(current))
+                bScreen.input("cwd").setText("/current-B-repository"); bScreen.input("worktreeBranch").setText("current-B-topic")
+                bScreen.input("worktreeBaseRef").setText("current-B-ref"); bScreen.input("worktreeParent").setText("/current-B-parent")
+                release.countDown(); awaitFutureOnMain(delivery); joinAuthorityFrontier(f)
+                assertEquals("/current-B-repository", bScreen.input("cwd").text.toString()); assertEquals("current-B-topic", bScreen.input("worktreeBranch").text.toString())
+                assertEquals("current-B-ref", bScreen.input("worktreeBaseRef").text.toString()); assertEquals("/current-B-parent", bScreen.input("worktreeParent").text.toString())
+                assertTrue(bScreen.repository.isCurrent(current)); assertNull(old.repository.readContext()); assertEquals(0, f.creates[0])
+                assertEquals("", old.input("cwd").text.toString()); assertEquals("", old.input("worktreeBranch").text.toString())
+            } finally {
+                release.countDown(); blocker.close(); pool.shutdownNow()
+                fresh?.controller?.pause()?.stop()?.destroy(); old.controller.pause().stop().destroy()
+            }
         }
     }
 
     private class NewFormScreen(val controller: org.robolectric.android.controller.ActivityController<NewActivity>) {
         val activity get() = controller.get()
+        val repository get() = ActivityServerDestination.retain(activity, (activity.application as CollieApplication).container).repository
         fun input(name: String) = NewActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity) as EditText
         val launch get() = NewActivity::class.java.getDeclaredField("launchButton").apply { isAccessible = true }.get(activity) as com.google.android.material.button.MaterialButton
         val toggle get() = NewActivity::class.java.getDeclaredField("worktreeToggle").apply { isAccessible = true }.get(activity) as com.google.android.material.switchmaterial.SwitchMaterial
+        fun close() {
+            if (activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED) return
+            if (activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) controller.pause()
+            if (activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) controller.stop()
+            controller.destroy()
+        }
     }
-    private fun newFormScreen(f: Fixture, repository: CollieRepository, saved: android.os.Bundle? = null): NewFormScreen {
-        val controller = Robolectric.buildActivity(NewActivity::class.java, NewActivity.intent(f.app, Scope()))
-        NewActivity::class.java.getDeclaredField("repository").apply { isAccessible = true }.set(controller.get(), repository)
-        controller.create(saved).start().resume(); shadowOf(Looper.getMainLooper()).idle()
-        return NewFormScreen(controller)
+    /** Android retains an independent parcelled state snapshot, not the live producer Bundle. */
+    private fun frameworkStateCopy(original: android.os.Bundle): android.os.Bundle {
+        val parcel = android.os.Parcel.obtain()
+        try {
+            parcel.writeBundle(original)
+            parcel.setDataPosition(0)
+            val loader = NewActivity::class.java.classLoader
+            return requireNotNull(parcel.readBundle(loader)).apply { classLoader = loader }
+        } finally { parcel.recycle() }
     }
 
-    private suspend fun withMain(action: suspend (Fixture) -> Unit) {
+    private fun newFormScreen(f: Fixture, owner: SavedFixtureOwner = f.owner, saved: android.os.Bundle? = null): NewFormScreen {
+        // A restored entry keeps its captured address even after the credential changes.
+        val intent = ServerNavigationEnvelope(owner.serverId, NavigationTarget(NavigationTargetKind.NEW_LAUNCH, Scope()),
+            owner.credentialIncarnation).putOn(NewActivity.intent(f.app, Scope()))
+        val controller = Robolectric.buildActivity(NewActivity::class.java, intent)
+        try {
+        controller.create(saved).start().resume()
+        shadowOf(Looper.getMainLooper()).idle()
+        val destination = ActivityServerDestination.retain(controller.get(), f.app.container)
+        if (destination.hasLane) {
+            assertEquals(owner.serverId, destination.serverId)
+            assertEquals(owner.credentialIncarnation, destination.credentialIncarnation)
+            assertSame("New uses its actual captured production destination", destination.repository,
+                NewActivity::class.java.getDeclaredField("repository").apply { isAccessible = true }.get(controller.get()))
+            val screen = NewFormScreen(controller)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            fun ready(): Boolean {
+                val copied = NewActivity::class.java.getDeclaredField("editableFormContext").apply { isAccessible = true }.get(screen.activity) as? ScopedReadContext
+                val scoped = NewActivity::class.java.getDeclaredField("scopedSnapshotReady").apply { isAccessible = true }.getBoolean(screen.activity)
+                val progress = NewActivity::class.java.getDeclaredField("progress").apply { isAccessible = true }.get(screen.activity) as View
+                return copied != null && copied.committedServerId == owner.serverId &&
+                    copied.connectionIncarnation == owner.credentialIncarnation && screen.repository.isCurrent(copied) &&
+                    scoped && progress.visibility != View.VISIBLE
+            }
+            while (!ready() && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
+            assertTrue("The actual created New lane must finish its original scoped form adoption", ready())
+        }
+        return NewFormScreen(controller)
+        } catch (failure: Throwable) {
+            // Construction/readiness assertions own this newly created private copy even when
+            // the caller's assignment never completes. Preserve the real admission failure.
+            runCatching { NewFormScreen(controller).close() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+    }
+
+    private fun <T> awaitFutureOnMain(future: java.util.concurrent.Future<T>): T {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!future.isDone && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
+        return try { future.get(1, TimeUnit.SECONDS) }
+        catch (timeout: java.util.concurrent.TimeoutException) {
+            val frontiers = Thread.getAllStackTraces().entries.filter { it.key.name.startsWith("collie-") }.take(8)
+                .joinToString("; ") { (thread, frames) -> thread.name + ":" + thread.state + ":" +
+                    frames.take(24).joinToString(",") { it.className + "." + it.methodName + ":" + it.lineNumber } }
+            throw AssertionError("Exact original authority frontier did not ACK within the unchanged bound; $frontiers", timeout)
+        }
+    }
+
+    private fun awaitLatchOnMain(latch: java.util.concurrent.CountDownLatch) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (latch.count != 0L && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.yield() }
+        assertEquals("Original callback reached after preceding real Main custody ACKs", 0L, latch.count)
+    }
+
+    private fun joinAuthorityFrontier(f: Fixture) {
+        val worker = Executors.newSingleThreadExecutor()
+        try { awaitFutureOnMain(worker.submit {
+            f.app.container.serverRuntimeManager.awaitQueuedReconciliationForTesting()
+            f.projection.awaitPublicationForTesting()
+        }) } finally { worker.shutdownNow() }
+    }
+
+    private suspend fun withDashboard(f: Fixture, owner: SavedFixtureOwner, action: suspend (Fixture) -> Unit) {
+        val intent = owner.envelope(NavigationTarget(NavigationTargetKind.SERVER_HOME)).putOn(Intent(f.app, DashboardActivity::class.java))
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java, intent).create().start().resume()
+        val repository = ActivityServerDestination.retain(controller.get(), f.app.container).repository
+        val fresh = Fixture(f.app, owner.connection, owner, f.api, f.projection, repository, controller,
+            f.counters, f.removals, f.creates, f.forcedEntered, f.forcedReply, f.plain)
+        try { awaitCurrentRoot(fresh); action(fresh) } finally { controller.pause().stop().destroy() }
+    }
+
+    private suspend fun withMain(holdFolders: Boolean = false, holdLaunch: Boolean = false, action: suspend (Fixture) -> Unit) {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        val original = app.container.repository
         val connection = Connection(CollieOrigin("https://worktree-authority.fixture/"), "phone", "paired-fixture")
-        saveFixtureConnection(app, connection)
         val snapshot = SnapshotResponse("collie", device = DeviceAuthorization(true, "phone", true), agents = emptyList(), shellPanes = emptyList(),
             workspaces = listOf(WorkspaceSummary("root", 1, "root", false, "tab", 1, 0, repoRoot = "/repo", isWorktree = false, folder = "/repo")), tabs = emptyList(), ts = 1)
         val counters = IntArray(4)
+        val plain = PlainSpaceControl(holdFolders, holdLaunch)
         val removals = IntArray(1)
         val creates = IntArray(1)
         val forcedEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
         val forcedReply = kotlinx.coroutines.CompletableDeferred<WorktreeRemovePlanResponse>()
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<SnapshotResponse> { counters[3]++; return ApiResult.Success(snapshot, 200) }
             // Main starts with an explicit refresh before its accepted snapshot. Delegating
             // that call to the real client would contact this deliberately non-routable origin
@@ -506,7 +736,30 @@ class WorktreeUiAuthorityTest {
             override suspend fun refresh(connection: Connection, scope: Scope): ApiResult<ActionResponse> { counters[2]++; return ApiResult.Success(ActionResponse(true), 200) }
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(receiptContextBound = true, control = ControlCapabilityResponse(mapOf("worktreeRemove" to true)), mux = MuxConfigResponse(capabilities = mapOf("removeWorktree" to true))), 200)
             override suspend fun launchers(connection: Connection, scope: Scope) = ApiResult.Success(LaunchersResponse(emptyList(), "/home/op", items = listOf(LauncherItem("agent:codex", StartTarget(harness = "codex"), "agents", "Codex", "harness", false, true, true, harness = "codex"))), 200)
-            override suspend fun folders(connection: Connection, scope: Scope) = ApiResult.Success(FoldersResponse(emptyList(), emptyList(), "/home/op"), 200)
+            override suspend fun folders(connection: Connection, scope: Scope): ApiResult<FoldersResponse> {
+                plain.folderCalls++
+                val response = if (plain.holdFolders) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { plain.folderReply.await() }
+                    else FoldersResponse(recent = listOf("/original-recent"), favourites = emptyList(), home = "/home/op")
+                return ApiResult.Success(response, 200)
+            }
+            override suspend fun starFolder(connection: Connection, scope: Scope, folder: String, starred: Boolean): ApiResult<FoldersResponse> {
+                plain.stars++
+                return ApiResult.Success(FoldersResponse(listOf(folder), emptyList(), "/home/op"), 200)
+            }
+            override suspend fun createWorkspace(connection: Connection, scope: Scope, label: String?, cwd: String?): ApiResult<CreateResponse> {
+                plain.creates++; plain.createdCwd = cwd
+                return ApiResult.Success(CreateResponse(ok = false, error = "fixture deliberately remains on Main"), 200)
+            }
+            override suspend fun startLaunchFrozen(connection: Connection, scope: Scope, canonicalBody: String): ApiResult<CreateResponse> {
+                plain.launches++
+                plain.launchEntered.complete(Unit)
+                return if (plain.holdLaunch) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { plain.launchReply.await() }
+                    else ApiResult.Failure(ApiFailure.Network("fixture deliberate unknown outcome"))
+            }
+            override suspend fun launch(connection: Connection, scope: Scope, command: String, besidePaneId: String?): ApiResult<CreateResponse> {
+                plain.launches++
+                return ApiResult.Failure(ApiFailure.Network("fixture legacy outcome"))
+            }
             override suspend fun planWorktreeRemoval(connection: Connection, scope: Scope, workspaceId: String, force: Boolean): ApiResult<WorktreeRemovePlanResponse> {
                 if (!force) return ApiResult.Failure(ApiFailure.Http(409, "Review force separately", "worktree.dirty_worktree_requires_force"))
                 forcedEntered.complete(Unit)
@@ -514,35 +767,56 @@ class WorktreeUiAuthorityTest {
             }
             override suspend fun removeWorktree(connection: Connection, scope: Scope, workspaceId: String, request: WorktreeRemoveRequest): ApiResult<WorktreeRemoveResponse> { removals[0]++; return ApiResult.Failure(ApiFailure.Network("not dispatched by this fixture")) }
             override suspend fun listWorktrees(connection: Connection, scope: Scope, workspaceId: String): ApiResult<WorktreeListResponse> { counters[0]++; return ApiResult.Success(WorktreeListResponse(true), 200) }
-            override suspend fun planWorktree(connection: Connection, scope: Scope, cwd: String, branch: String?, parent: String?): ApiResult<WorktreePlanResponse> { counters[1]++; return ApiResult.Success(WorktreePlanResponse(true, repoRoot = "/repo", defaultBranch = "main", branchValid = true, defaultTarget = WorktreeDefaultTarget("/repo-" + branch, false)), 200) }
+            override suspend fun planWorktree(connection: Connection, scope: Scope, cwd: String, branch: String?, parent: String?): ApiResult<WorktreePlanResponse> { counters[1]++; return ApiResult.Success(WorktreePlanResponse(true, repoRoot = "/repo", defaultBranch = "main", branchValid = !plain.refusedPlan, defaultTarget = WorktreeDefaultTarget("/repo-" + branch, false)), 200) }
+            override suspend fun pane(connection: Connection, address: PaneAddress, lines: Int, etag: String?, markSeen: Boolean): ApiResult<PaneReadResponse> =
+                if (plain.pairExpired) ApiResult.Failure(ApiFailure.Http(401, "controlled authoritative refusal", "pairing.expired", source = FailureSource.COLLIE, factor = FailureFactor.PAIRING))
+                else ApiResult.Success(PaneReadResponse(address.paneId, "fixture pane", false, 1), 200)
             override suspend fun createWorktreeAtFrozen(connection: Connection, scope: Scope, canonicalBody: String): ApiResult<WorktreeOpenResponse> { creates[0]++; return ApiResult.Failure(ApiFailure.Network("fixture dispatch must remain deliberate")) }
         }
-        val repository = CollieRepository(api, app.container.connectionStore, app.container.originValidator, launchIntentStore = app.container.launchIntentStore)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        field.set(app.container, repository)
-        val controller = Robolectric.buildActivity(MainActivity::class.java, Intent(app, MainActivity::class.java))
+        val owner = LegacyFixtureDependencies.captureOwner(app.container, connection, api)
+        val projection = RegistryServerConnectionStore(app.container.serverRegistry, owner.serverId)
+        val intent = owner.envelope(NavigationTarget(NavigationTargetKind.SERVER_HOME)).putOn(Intent(app, DashboardActivity::class.java))
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java, intent)
         assertSame("The Activity uses this sandbox's actual Application", app, controller.get().application)
-        // AndroidViewModelFactory.getInstance caches its first Application across these
-        // Robolectric sandboxes. Bind the actual production VM to this original repository
-        // through its public factory seam; Main still owns/collects/polls its lifecycle.
-        val factory = object : ViewModelProvider.Factory {
-            override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                require(modelClass == MainViewModel::class.java)
-                return modelClass.cast(MainViewModel(app, repository))
-            }
-        }
-        val model = ViewModelProvider(controller.get(), factory)[MainViewModel::class.java]
         controller.create().start().resume()
+        val repository = ActivityServerDestination.retain(controller.get(), app.container).repository
+        val model = DashboardActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }.get(controller.get()) as MainViewModel
+        val fixture = Fixture(app, connection, owner, api, projection, repository, controller, counters, removals, creates, forcedEntered, forcedReply, plain)
+        var primaryFailure: Throwable? = null
         try {
-            assertSame(model, MainActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }.get(controller.get()))
             assertSame(app, model.getApplication<CollieApplication>())
             assertSame(repository, MainViewModel::class.java.getDeclaredField("repository").apply { isAccessible = true }.get(model))
-            val fixture = Fixture(app, connection, repository, controller, counters, removals, creates, forcedEntered, forcedReply)
             awaitCurrentRoot(fixture)
             assertTrue("Actual Main startup refresh reaches the supported API", counters[2] > 0)
             assertTrue("Actual Main snapshot reaches the supported API", counters[3] > 0)
             action(fixture)
-        } finally { controller.pause().stop().destroy(); field.set(app.container, original) }
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
+        } finally {
+            val cleanupFailures = mutableListOf<Throwable>()
+            fun cleanup(action: () -> Unit) { runCatching(action).exceptionOrNull()?.let(cleanupFailures::add) }
+            plain.folderReply.complete(FoldersResponse(emptyList(), emptyList(), "/home/op"))
+            plain.launchReply.complete(ApiResult.Failure(ApiFailure.Network("fixture released at teardown")))
+            forcedReply.cancel()
+            cleanup { controller.pause().stop().destroy() }
+            // Retire only this fixture's explicitly captured rows; no selected-owner cleanup.
+            cleanup { fixture.owners.asReversed().forEach { captured ->
+                // A successful actor-qualified disconnect/authoritative refusal can leave only
+                // the same ID's inert metadata at exactly the next credential revision.
+                val row = app.container.serverRegistry.find(captured.serverId)
+                if (row != null && row.activeConnection == null && row.credentialIncarnationId == null &&
+                    row.credentialRevision == captured.credentialRevision + 1 && row.normalizedBaseUrl == captured.connection.origin)
+                    app.container.serverRemovalCoordinator.remove(row)
+                else runCatching { captured.remove() }
+            } }
+            cleanup { joinAuthorityFrontier(fixture) }
+            cleanup { projection.close() }
+            cleanupFailures.firstOrNull()?.let { cleanupFailure ->
+                cleanupFailures.drop(1).forEach(cleanupFailure::addSuppressed)
+                primaryFailure?.addSuppressed(cleanupFailure) ?: throw cleanupFailure
+            }
+        }
     }
 
     private fun awaitCurrentRoot(fixture: Fixture, advanceOnePollMs: Long? = null) {
@@ -556,13 +830,13 @@ class WorktreeUiAuthorityTest {
                 pollOpportunity = null
                 shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(milliseconds))
             }
-            val state = MainActivity::class.java.getDeclaredField("latestShellState").apply { isAccessible = true }.get(fixture.activity) as MainUiState
+            val state = DashboardActivity::class.java.getDeclaredField("latestShellState").apply { isAccessible = true }.get(fixture.activity) as MainUiState
             if (fixture.repository.writesAllowed() && state.writeAuthorized &&
                 state.originalReadContext?.let(fixture.repository::isCurrent) == true &&
                 state.snapshot?.workspaces?.any { it.repoRoot != null && it.isWorktree == false } == true) return
             Thread.yield()
         } while (System.nanoTime() < deadline)
-        val state = MainActivity::class.java.getDeclaredField("latestShellState").apply { isAccessible = true }.get(fixture.activity) as MainUiState
+        val state = DashboardActivity::class.java.getDeclaredField("latestShellState").apply { isAccessible = true }.get(fixture.activity) as MainUiState
         val failure = fixture.repository.accessFailure
         throw AssertionError("Current repository snapshot supplies the real worktree form before the unchanged five-second bound; " +
             "refreshCalls=${fixture.counters[2]}, snapshotCalls=${fixture.counters[3]}, " +
@@ -571,12 +845,43 @@ class WorktreeUiAuthorityTest {
             "workspaces=${state.snapshot?.workspaces?.size}, failureType=${failure?.javaClass?.simpleName}")
     }
 
-    private data class Fixture(val app: CollieApplication, val connection: Connection, val repository: CollieRepository,
-        val controller: org.robolectric.android.controller.ActivityController<MainActivity>, val counters: IntArray, val removals: IntArray, val creates: IntArray,
-        val forcedEntered: kotlinx.coroutines.CompletableDeferred<Unit>, val forcedReply: kotlinx.coroutines.CompletableDeferred<WorktreeRemovePlanResponse>) {
+    private class PlainSpaceControl(val holdFolders: Boolean, val holdLaunch: Boolean) {
+        val launchEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val launchReply = kotlinx.coroutines.CompletableDeferred<ApiResult<CreateResponse>>()
+        val folderReply = kotlinx.coroutines.CompletableDeferred<FoldersResponse>()
+        var folderCalls = 0
+        var stars = 0
+        var creates = 0
+        var createdCwd: String? = null
+        var launches = 0
+        var refusedPlan = false
+        var pairExpired = false
+    }
+
+    private class Fixture(val app: CollieApplication, val connection: Connection, val owner: SavedFixtureOwner, val api: CollieApi,
+        val projection: RegistryServerConnectionStore, val repository: CollieRepository,
+        val controller: org.robolectric.android.controller.ActivityController<DashboardActivity>, val counters: IntArray, val removals: IntArray, val creates: IntArray,
+        val forcedEntered: kotlinx.coroutines.CompletableDeferred<Unit>, val forcedReply: kotlinx.coroutines.CompletableDeferred<WorktreeRemovePlanResponse>, val plain: PlainSpaceControl) {
+        // Freeze the local custody route from this actual lane at fixture entry. Async
+        // completion and stopped/retired assertions never sample a replacement actor.
+        val launchRoute = requireNotNull(repository.readContext(Scope())?.savedServerCustodyRoute()).also {
+            check(it.serverId == owner.serverId && it.credentialIncarnation == owner.credentialIncarnation)
+        }
         val activity get() = controller.get()
         val lists get() = counters[0]
         val plans get() = counters[1]
+        val owners = mutableListOf(owner)
+        fun captureSuccessor(result: SavedCredentialReplacementResult, replacement: Connection): SavedFixtureOwner =
+            LegacyFixtureDependencies.captureCommittedSuccessor(app.container, owner, result, replacement, api).also { owners += it }
+        fun successor(replacement: Connection, interrupted: Boolean = false): Pair<SavedFixtureOwner, SavedCredentialReplacementResult> {
+            if (interrupted) app.container.serverRemovalCoordinator.beforeCleanupForTesting = { step ->
+                if (step == "original-admission") error("Controlled interruption after durable replacement")
+            }
+            val result = try { owner.replaceCredential(replacement) }
+                finally { app.container.serverRemovalCoordinator.beforeCleanupForTesting = {} }
+            val successor = captureSuccessor(result, replacement)
+            return successor to result
+        }
     }
     private fun texts(view: View): List<TextView> = when (view) {
         is TextView -> listOf(view)

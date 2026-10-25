@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -33,16 +35,20 @@ import org.robolectric.Shadows.shadowOf
 class PaneProcessesActivityTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val app: CollieApplication get() = context.applicationContext as CollieApplication
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+
+    @Before fun setUpActivityRouting() { legacyActivityFixture = LegacyActivityFixture(app) }
+    @After fun tearDownActivityRouting() { legacyActivityFixture.close() }
 
     @Test
     fun successfulDetailsRenderAndVisibleSensitiveTextClearsWhenAuthorityRetires() {
-        val original = app.container.repository
         val api = processApi(
             configResult = positiveConfig(),
             result = ApiResult.Success(processDetails("/private/fixture/path", "KnownCredentialForActivity"), 200),
         )
-        val repository = install(api)
+        val owner = install(api)
         val controller = Robolectric.buildActivity(PaneProcessesActivity::class.java, activityIntent()).create().start().resume()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
         try {
             val activity = controller.get()
             shadowOf(activity.mainLooper).idle()
@@ -58,13 +64,11 @@ class PaneProcessesActivityTest {
             assertFalse(after.contains("KnownCredentialForActivity"))
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun nullForegroundProcessGroupDoesNotRenderItsLabel() {
-        val original = app.container.repository
         install(processApi(
             configResult = positiveConfig(),
             result = ApiResult.Success(processDetails("/private/no-group", "NoGroupCredential", null), 200),
@@ -76,13 +80,11 @@ class PaneProcessesActivityTest {
             assertFalse(visibleText(activity).contains("Foreground process group:"))
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun unsupportedCapabilityHasAnExplicitExplanation() {
-        val original = app.container.repository
         var processReads = 0
         val api = processApi(configResult = ApiResult.Success(
             BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("paneProcesses" to false))), 200,
@@ -101,21 +103,20 @@ class PaneProcessesActivityTest {
             assertEquals(0, processReads)
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun retiredScopeDiscardsDelayedProcessResponse() {
-        val original = app.container.repository
         val pending = CompletableDeferred<ApiResult<PaneProcessesResponse>>()
         val dispatched = CompletableDeferred<Unit>()
         val api = processApi(configResult = positiveConfig(), delayed = {
             dispatched.complete(Unit)
             pending.await()
         })
-        val repository = install(api)
+        val owner = install(api)
         val controller = Robolectric.buildActivity(PaneProcessesActivity::class.java, activityIntent()).create().start().resume()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
         try {
             val activity = controller.get()
             shadowOf(activity.mainLooper).idle()
@@ -129,16 +130,14 @@ class PaneProcessesActivityTest {
 
         } finally {
             controller.destroy()
-            restoreRepository(original)
         }
     }
 
     @Test
     fun recreationStateDoesNotContainSensitiveProcessText() {
-        val original = app.container.repository
         val pendingResponse = CompletableDeferred<ApiResult<PaneProcessesResponse>>()
         var requestCount = 0
-        install(processApi(
+        val owner = install(processApi(
             configResult = positiveConfig(),
             delayed = {
                 if (requestCount++ == 0) {
@@ -148,7 +147,9 @@ class PaneProcessesActivityTest {
                 }
             },
         ))
-        val controller = Robolectric.buildActivity(PaneProcessesActivity::class.java, activityIntent()).create().start().resume()
+        val intent = activityIntent()
+        owner.envelope(NavigationTarget(NavigationTargetKind.PANE_PROCESSES, Scope(), subjectId = "w1:p1")).putOn(intent)
+        val controller = Robolectric.buildActivity(PaneProcessesActivity::class.java, intent).create().start().resume()
         var originalDestroyed = false
         try {
             val activity = controller.get()
@@ -160,9 +161,12 @@ class PaneProcessesActivityTest {
             assertFalse(state.toString().contains("/private/recreate/path"))
             controller.pause().stop().destroy()
             originalDestroyed = true
-            val recreated = Robolectric.buildActivity(PaneProcessesActivity::class.java, activityIntent()).create(state).start().resume()
+            val recreated = Robolectric.buildActivity(PaneProcessesActivity::class.java, intent).create(state).start().resume()
             try {
                 val replacement = recreated.get()
+                val destination = ActivityServerDestination.retain(replacement, app.container)
+                assertEquals(owner.serverId, destination.serverId)
+                assertEquals(owner.credentialIncarnation, destination.credentialIncarnation)
                 assertFalse(visibleText(replacement).contains("RecreationCredential"))
                 shadowOf(replacement.mainLooper).idle()
                 assertFalse(visibleText(replacement).contains("RecreationCredential"))
@@ -174,29 +178,27 @@ class PaneProcessesActivityTest {
             }
         } finally {
             if (!originalDestroyed) controller.destroy()
-            restoreRepository(original)
         }
     }
 
-    private fun install(api: CollieApi): CollieRepository {
+    private fun install(api: CollieApi): SavedFixtureOwner {
         val initialConnection = Connection(CollieOrigin("https://process.fixture/"), "fixture", "token")
         val store = object : ConnectionStore {
             override val connection: StateFlow<Connection?> = MutableStateFlow(initialConnection)
             override fun save(connection: Connection) = Unit
             override fun clear() = Unit
         }
-        return CollieRepository(api, store, app.container.originValidator).also { restoreRepository(it) }
-    }
-
-    private fun restoreRepository(repository: CollieRepository) {
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }.set(app.container, repository)
+        val responseFixture = CollieRepository(api, store, app.container.originValidator)
+        val owner = legacyActivityFixture.installRepository(responseFixture)
+        responseFixture.dispose()
+        return owner
     }
 
     private fun processApi(
         configResult: ApiResult<BridgeConfigResponse>,
         result: ApiResult<PaneProcessesResponse>? = null,
         delayed: (suspend () -> ApiResult<PaneProcessesResponse>)? = null,
-    ): CollieApi = object : CollieApi by app.container.api {
+    ): CollieApi = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
         override suspend fun config(connection: Connection, scope: Scope) = configResult
         override suspend fun paneProcesses(connection: Connection, address: PaneAddress): ApiResult<PaneProcessesResponse> =
             delayed?.invoke() ?: result ?: error("process result not configured")

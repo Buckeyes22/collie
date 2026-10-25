@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso
 import androidx.test.espresso.NoMatchingViewException
@@ -44,6 +45,8 @@ import kotlin.math.abs
 /** Exercises the paired production font route only when the exact opt-in origin is supplied. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalOperatorTypefaceAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     @Test
     fun actualSettingsSelectionLoadsPersistsAndRestoresTheAdmittedOperatorFont() {
         val args = InstrumentationRegistry.getArguments()
@@ -53,7 +56,7 @@ class PhysicalOperatorTypefaceAcceptanceTest {
         assertTrue("A supplied liveOrigin must not be blank", liveOrigin.isNotBlank())
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Acceptance requires the isolated completion app", app.packageName.endsWith(".completiontest"))
-        val paired = app.container.connectionStore.connection.value
+        val paired = PhysicalFixturePaths.connectionStore(app).connection.value
         assertNotNull("Acceptance requires the already-paired production connection", paired)
         val connection = requireNotNull(paired)
         assertTrue("The installed pair must be paired", connection.isPaired)
@@ -61,8 +64,12 @@ class PhysicalOperatorTypefaceAcceptanceTest {
         assertEquals("The supplied origin must be the fixed completion mount", expectedOrigin, OriginValidator().requireValid(liveOrigin))
         assertEquals("The installed pairing must match the supplied exact HTTPS mount", expectedOrigin, connection.origin)
 
-        val repository = app.container.repository
-        val scope = repository.selectedScope.value
+        val owner = PhysicalFixturePaths.captureOwner(app, expectedOrigin.value)
+        val scope = Scope(
+            host = args.getString("liveHost")?.trim()?.takeIf(String::isNotEmpty),
+            session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
+        )
+        val repository = PhysicalFixturePaths.repository(app)
         val actor = repository.readContext(scope)
         assertNotNull("The original paired profile must admit a read actor", actor)
         val originalActor = requireNotNull(actor)
@@ -92,7 +99,7 @@ class PhysicalOperatorTypefaceAcceptanceTest {
         var settings: ActivityScenario<SettingsActivity>? = null
         var pane: ActivityScenario<PaneActivity>? = null
         try {
-            val firstSettings = ActivityScenario.launch(SettingsActivity::class.java)
+            val firstSettings = settingsScenario(app, owner, scope)
             settings = firstSettings
             awaitInitialOperatorChoice(firstSettings, app, originalActor, connection)
             // Establish a visibly different shipped baseline so the downloaded Space Grotesk
@@ -119,7 +126,7 @@ class PhysicalOperatorTypefaceAcceptanceTest {
             // A second real Settings instance proves the persisted choice and visible face survive
             // replacing Settings in the same process. Process-death/font-reload restoration is a
             // separate acceptance path because the process cache remains alive here.
-            val reopenedSettings = ActivityScenario.launch(SettingsActivity::class.java)
+            val reopenedSettings = settingsScenario(app, owner, scope)
             settings = reopenedSettings
             awaitPublishedFace(reopenedSettings, preferences, originalActor, row, expectedFace)
             assertTrue("The captured read actor remains current after restore", repository.isCurrent(originalActor))
@@ -135,11 +142,17 @@ class PhysicalOperatorTypefaceAcceptanceTest {
                     ),
                     optionalPaneId,
                 )
-                val livePane = ActivityScenario.launch<PaneActivity>(Intent(app, PaneActivity::class.java).apply {
-                    putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
-                    putExtra(PaneActivity.EXTRA_HOST, address.scope.host)
-                    putExtra(PaneActivity.EXTRA_SESSION, address.scope.session)
-                })
+                val livePane = ActivityScenario.launch<PaneActivity>(PhysicalFixturePaths.ownedIntent(
+                    Intent(app, PaneActivity::class.java).apply {
+                        putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
+                        putExtra(PaneActivity.EXTRA_HOST, address.scope.host)
+                        putExtra(PaneActivity.EXTRA_SESSION, address.scope.session)
+                    }, owner, NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId),
+                )).also { scenario -> scenario.onActivity { activity ->
+                    val accepted = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext
+                    PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                        NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId), accepted)
+                } }
                 pane = livePane
                 awaitPaneTypography(livePane, expectedFace)
                 livePane.close()
@@ -149,7 +162,7 @@ class PhysicalOperatorTypefaceAcceptanceTest {
             pane?.close()
             settings?.close()
             // Restore the original choice through the same native picker used by an operator.
-            val restoringSettings = ActivityScenario.launch(SettingsActivity::class.java)
+            val restoringSettings = settingsScenario(app, owner, scope)
             settings = restoringSettings
             try {
                 val restoreLabel = originalOperatorChoice?.family ?: shippedLabel(app, originalUiChoice)
@@ -158,11 +171,32 @@ class PhysicalOperatorTypefaceAcceptanceTest {
             } finally {
                 restoringSettings.close()
             }
-            assertSame("Acceptance must preserve the original paired connection", connection, app.container.connectionStore.connection.value)
+            assertSame("Acceptance must preserve the original paired connection", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
         }
     }
 
     /** Observe the actual admitted picker before any preference write; never select the operator row here. */
+    private fun settingsScenario(app: CollieApplication, owner: PhysicalFixturePaths.Owner, scope: Scope): ActivityScenario<SettingsActivity> =
+        ActivityScenario.launch<SettingsActivity>(PhysicalFixturePaths.ownedIntent(
+            Intent(app, SettingsActivity::class.java), owner,
+            NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, scope),
+        )).also { scenario ->
+            val deadline = SystemClock.uptimeMillis() + 20_000
+            var admitted = false
+            while (!admitted && SystemClock.uptimeMillis() < deadline) {
+                scenario.onActivity { activity ->
+                    val accepted = PhysicalFixturePaths.existingAcceptedActor(activity, "operatorFontActor")
+                    if (accepted != null) {
+                        PhysicalFixturePaths.assertActivityOwner(activity, owner,
+                            NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, scope), accepted)
+                        admitted = true
+                    }
+                }
+                if (!admitted) SystemClock.sleep(100)
+            }
+            assertTrue("Settings must retain its actual current accepted owner actor", admitted)
+        }
+
     private fun awaitInitialOperatorChoice(
         scenario: ActivityScenario<SettingsActivity>,
         app: CollieApplication,
@@ -196,9 +230,9 @@ class PhysicalOperatorTypefaceAcceptanceTest {
             val publicLabels = NativePreferences.UiTypeface.entries.map { shippedLabel(activity, it) } + TARGET_FAMILY
             label = shown.takeIf { it in publicLabels } ?: "other"
         }
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         return "actorCurrent=${repository.isCurrent(actor)}, readSource=${repository.readSource.value.javaClass.simpleName}, " +
-            "sameConnection=${app.container.connectionStore.connection.value === connection}, statusLabel=$label"
+            "sameConnection=${PhysicalFixturePaths.connectionStore(app).connection.value === connection}, statusLabel=$label"
     }
 
     private fun chooseUsingSettings(scenario: ActivityScenario<SettingsActivity>, label: String) {

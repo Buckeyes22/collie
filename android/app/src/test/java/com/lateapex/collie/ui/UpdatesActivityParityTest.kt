@@ -1,5 +1,6 @@
 package com.lateapex.collie.ui
 
+import android.app.Activity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
@@ -10,25 +11,46 @@ import com.lateapex.collie.data.EncryptedConnectionStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.android.controller.ActivityController
 
 @RunWith(RobolectricTestRunner::class)
 class UpdatesActivityParityTest {
     private val application = ApplicationProvider.getApplicationContext<CollieApplication>()
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    private lateinit var owner: SavedFixtureOwner
+    private val activityCleanup = mutableListOf<() -> Unit>()
 
     @Before
-    fun disconnect() {
-        application.getSharedPreferences(EncryptedConnectionStore.PREFERENCES, 0).edit().clear().commit()
-        application.container.connectionStore.clear()
+    fun installControlledDestinationFixture() {
+        assertTrue("Ready fixture starts without saved servers", application.container.serverRegistry.capture().records.isEmpty())
+        legacyActivityFixture = LegacyActivityFixture(application)
+        owner = LegacyFixtureDependencies.captureOwner(application.container,
+            com.lateapex.collie.domain.Connection(com.lateapex.collie.domain.CollieOrigin("https://updates-parity.fixture.invalid/"),
+                "Updates parity", "fixture-token"), com.lateapex.collie.network.UnavailableFixtureApi)
+    }
+
+    @After
+    fun releaseControlledDestinationFixture() {
+        activityCleanup.asReversed().forEach { runCatching { it() } }
+        activityCleanup.clear()
+        legacyActivityFixture.close()
+    }
+
+    private fun <T : Activity> start(controller: ActivityController<T>): ActivityController<T> {
+        activityCleanup += { controller.destroy() }
+        owner.envelope(NavigationTarget(NavigationTargetKind.UPDATES)).putOn(controller.get().intent)
+        return controller.create().start().resume()
     }
 
     @Test
     fun confirmationReplacesActionsInsideTheCardAndRequiresASecondTap() {
-        val activity = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
         var started = false
 
         activity.showConfirmation(
@@ -45,7 +67,7 @@ class UpdatesActivityParityTest {
             activity.findViewById<TextView>(R.id.updates_native_confirmation_title).text,
         )
         assertEquals(
-            "Your terminal session stays alive. The phone view drops for up to 30 seconds.",
+            "Updates parity · https://updates-parity.fixture.invalid/\nYour terminal session stays alive. The phone view drops for up to 30 seconds.",
             activity.findViewById<TextView>(R.id.updates_native_confirmation_body).text,
         )
 
@@ -61,7 +83,7 @@ class UpdatesActivityParityTest {
 
     @Test
     fun cancelLeavesTheUpdateUntouchedAndRestoresTheActionArea() {
-        val activity = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
         var started = false
         activity.showConfirmation("Retry the crew update?", "Only peers run.", "Yes, retry") {
             started = true
@@ -99,7 +121,7 @@ class UpdatesActivityParityTest {
 
     @Test
     fun dismissalAcknowledgementIsServerBackedVersionAndScopeSpecific() {
-        val activity = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
         activity.renderForTest(updateState(latest = "1.8.0", dismissedOffer = "1.8.0", dismissedCrew = "1.8.0"))
         assertEquals(View.GONE, activity.findViewById<View>(R.id.updates_native_offer_dismiss_button).visibility)
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.updates_snooze_button).visibility)
@@ -118,7 +140,7 @@ class UpdatesActivityParityTest {
 
     @Test
     fun crewDismissalIsIndependentAndOnlyForSettledFailedCrewNotice() {
-        val activity = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
         activity.renderForTest(updateState(crewTarget = "1.8.0", dismissedCrew = "1.8.0"))
         assertEquals(View.GONE, activity.findViewById<View>(R.id.updates_native_crew_dismiss_button).visibility)
         assertTrue(activity.findViewById<TextView>(R.id.updates_native_error).text.contains("Crew notice for 1.8.0"))
@@ -134,7 +156,7 @@ class UpdatesActivityParityTest {
 
     @Test
     fun offerAndCrewAcknowledgementsNeverHideTheOtherScope() {
-        val activity = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
         activity.renderForTest(updateState(latest = "1.8.0", crewTarget = "1.8.0", dismissedOffer = "1.8.0"))
         assertEquals(View.GONE, activity.findViewById<View>(R.id.updates_native_offer_dismiss_button).visibility)
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.updates_native_crew_dismiss_button).visibility)
@@ -146,7 +168,7 @@ class UpdatesActivityParityTest {
 
     @Test
     fun digestReminderDoesNotLocallyDismissTheOffer() {
-        val activity = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
         activity.renderForTest(updateState(latest = "1.8.0"))
         activity.findViewById<View>(R.id.updates_snooze_button).performClick()
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.updates_native_offer_dismiss_button).visibility)
@@ -155,7 +177,7 @@ class UpdatesActivityParityTest {
 
     @Test
     fun refusalRetainsNoticeAndOnlyExactServerAcknowledgementHidesIt() {
-        val activity = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
         val current = updateState(latest = "1.8.0")
         val refused = UpdateNativePresentation.reconcileDismissal(
             current,
@@ -227,7 +249,7 @@ class UpdatesActivityParityTest {
         preflightRed: Int = 0,
         remedy: (Int) -> String = { index -> "collie doctor --fix --step $index" },
     ): UpdatesActivity {
-        val activity = Robolectric.buildActivity(UpdatesActivity::class.java).create().get()
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
         val checks = (0 until preflightRed).map { index ->
             com.lateapex.collie.network.PreflightCheck(
                 id = "check-$index",

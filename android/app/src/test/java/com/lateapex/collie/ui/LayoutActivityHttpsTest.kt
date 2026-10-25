@@ -8,19 +8,19 @@ import android.view.ViewGroup
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.test.core.app.ApplicationProvider
+import com.lateapex.collie.AppContainer
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.data.*
 import com.lateapex.collie.domain.*
 import com.lateapex.collie.network.*
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
-import mockwebserver3.*
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
+import mockwebserver3.*
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,13 +30,28 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowDialog
 import java.util.concurrent.CopyOnWriteArrayList
 
+class LayoutHttpsFixtureApplication : CollieApplication() {
+    internal val serverCertificate: HeldCertificate by lazy {
+        HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
+    }
+    private val cleanHttpsClient: OkHttpClient by lazy {
+        val trusted = HandshakeCertificates.Builder().addTrustedCertificate(serverCertificate.certificate).build()
+        OkHttpClient.Builder().sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build()
+    }
+
+    override fun createContainer(): AppContainer = AppContainer(this, AgentFixtureCipher(), cleanHttpsClient)
+}
+
 /** Actual mounted HTTPS through API/repository and visible form/confirmation actions. */
 @RunWith(RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(application = LayoutHttpsFixtureApplication::class)
 class LayoutActivityHttpsTest {
     @Test fun moveInitialReplyCorrelatesEverySourceAliasBeforeCleanupAndNavigation() {
         for (variant in listOf("valid", "wrong-tab", "wrong-space")) {
             Fixture(variant).use { f ->
-                val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create().start().resume()
+                val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+                f.bind(controller.get())
+                controller.start().resume()
                 val activity = controller.get()
                 try {
                     awaitUi { descendants(activity.window.decorView).any { it is TextView && it.text == activity.getString(R.string.pane_layout_move_new_workspace) } }
@@ -72,7 +87,9 @@ class LayoutActivityHttpsTest {
 
     @Test fun readOnlyPaneEntryOpensRealInspectionWithoutPlanningOrWriting() {
         Fixture("valid", authorized = false).use { f ->
-            val paneController = Robolectric.buildActivity(PaneActivity::class.java, Intent(f.app, PaneActivity::class.java).putExtra(PaneActivity.EXTRA_PANE_ID, "pane-1")).create()
+            val paneIntent = Intent(f.app, PaneActivity::class.java).putExtra(PaneActivity.EXTRA_PANE_ID, "pane-1")
+            f.savedOwner.envelope(NavigationTarget(NavigationTargetKind.PANE, Scope(), subjectId = "pane-1")).putOn(paneIntent)
+            val paneController = Robolectric.buildActivity(PaneActivity::class.java, paneIntent).create()
             val activity = paneController.get()
             val render = PaneActivity::class.java.getDeclaredMethod("render", PaneUiState::class.java).apply { isAccessible = true }
             render.invoke(activity, PaneUiState(loading = false, canWrite = false, mux = f.mux,
@@ -85,7 +102,9 @@ class LayoutActivityHttpsTest {
             entry.performClick()
             val target = shadowOf(activity).nextStartedActivity
             assertEquals(LayoutActivity::class.java.name, target.component?.className)
-            val controller = Robolectric.buildActivity(LayoutActivity::class.java, target).create().start().resume()
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, target).create()
+            f.bind(controller.get())
+            controller.start().resume()
             try {
                 awaitUi(diagnostic = {
                     "paths=${f.requests.map { it.url!!.encodedPath }}; " +
@@ -105,7 +124,9 @@ class LayoutActivityHttpsTest {
 
     @Test fun lateRetiredPlanDoesNotClearTheCurrentConfirmationOrBusyAttempt() {
         Fixture("valid", holdFirstPlan = true).use { f ->
-            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create().start().resume()
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+                f.bind(controller.get())
+                controller.start().resume()
             val activity = controller.get()
             try {
                 awaitUi { descendants(activity.window.decorView).any { it is TextView && it.text == activity.getString(R.string.pane_layout_move_new_workspace) } }
@@ -134,7 +155,9 @@ class LayoutActivityHttpsTest {
 
     @Test fun stoppedEnvFormIsWipedBeforeOffMainAuthorityRetirementReturns() {
         Fixture("valid").use { f ->
-            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create().start().resume()
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+                f.bind(controller.get())
+                controller.start().resume()
             val activity = controller.get()
             try {
                 awaitUi { descendants(activity.window.decorView).any { it is TextView && it.text == activity.getString(R.string.pane_layout_split_right) } }
@@ -180,7 +203,9 @@ class LayoutActivityHttpsTest {
 
     @Test fun retirementBetweenActorCheckAndDialogPublicationWipesTheUnshownFormBeforeAcknowledgement() {
         Fixture("valid").use { f ->
-            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create().start().resume()
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+                f.bind(controller.get())
+                controller.start().resume()
             val activity = controller.get()
             var worker: Thread? = null
             try {
@@ -251,7 +276,9 @@ class LayoutActivityHttpsTest {
 
     @Test fun unshownExplicitSwapChoicesAreWipedWhenPublicationLosesAuthority() {
         Fixture("valid", withSwapTarget = true).use { f ->
-            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create().start().resume()
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+                f.bind(controller.get())
+                controller.start().resume()
             val activity = controller.get()
             var worker: Thread? = null
             try {
@@ -296,7 +323,9 @@ class LayoutActivityHttpsTest {
 
     @Test fun rejectedPostAndDisposalNeverPretendTheRetirementWipeWasAcknowledged() {
         for (mode in listOf("rejected", "dispose")) Fixture("valid").use { f ->
-            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create().start().resume()
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+                f.bind(controller.get())
+                controller.start().resume()
             val activity = controller.get()
             var destroyed = false
             try {
@@ -341,7 +370,9 @@ class LayoutActivityHttpsTest {
 
     @Test fun lateRetiredLayoutFailureCannotOverwriteTheReplacementActorView() {
         Fixture("valid", holdFirstLayout = true).use { f ->
-            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create().start().resume()
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+                f.bind(controller.get())
+                controller.start().resume()
             val activity = controller.get()
             try {
                 awaitUi { f.oldLayoutEntered.count == 0L }
@@ -361,11 +392,7 @@ class LayoutActivityHttpsTest {
     private class Fixture(private val variant: String, private val authorized: Boolean = true,
         private val holdFirstLayout: Boolean = false, private val holdFirstPlan: Boolean = false,
         private val withSwapTarget: Boolean = false) : AutoCloseable {
-        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
-        private val oldRepository = app.container.repository
-        private val oldJournal = app.container.paneLayoutIntentStore
-        private val repoField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        private val storeField = app.container.javaClass.getDeclaredField("paneLayoutIntentStore").apply { isAccessible = true }
+        val app = ApplicationProvider.getApplicationContext<LayoutHttpsFixtureApplication>()
         val oldLayoutEntered = java.util.concurrent.CountDownLatch(1)
         val releaseOldLayout = java.util.concurrent.CountDownLatch(1)
         val oldLayoutReturned = java.util.concurrent.CountDownLatch(1)
@@ -385,12 +412,12 @@ class LayoutActivityHttpsTest {
             if (withSwapTarget) listOf(LayoutPane("pane-1", true, LayoutRect(0, 0, 40, 24)), LayoutPane("pane-2", false, LayoutRect(40, 0, 40, 24)))
             else listOf(LayoutPane("pane-1", true, LayoutRect(0, 0, 80, 24))), emptyList())
         val journal: PaneLayoutIntentStore
-        val repository: CollieRepository
-        val owner: PaneLayoutIntentOwner
+        lateinit var repository: CollieRepository
+        lateinit var owner: PaneLayoutIntentOwner
+        lateinit var savedOwner: SavedFixtureOwner
         init {
             app.getSharedPreferences("collie_layout_intents", Context.MODE_PRIVATE).edit().clear().commit()
-            val cert = HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
-            server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory())
+            server.useHttps(HandshakeCertificates.Builder().heldCertificate(app.serverCertificate).build().sslSocketFactory())
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     requests.add(request)
@@ -436,36 +463,27 @@ class LayoutActivityHttpsTest {
                 }
             }
             server.start()
-            val trusted = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
             val initialConnection = Connection(CollieOrigin(server.url("/nested/").toString()), "fixture", "fixture-token")
-            val connectionStore = object : ConnectionStore {
-                override val connection = MutableStateFlow<Connection?>(initialConnection)
-                override fun save(connection: Connection) { this.connection.value = connection }
-                override fun clear() { this.connection.value = null }
-            }
-            repository = CollieRepository(CollieApiClient(OkHttpClient.Builder().sslSocketFactory(trusted.sslSocketFactory(), trusted.trustManager).build(), json), connectionStore, OriginValidator())
-            repository.selectSubject(Scope(), "pane-1")
-            runBlocking { assertTrue(repository.snapshot() is ApiResult.Success) }
-            owner = PaneLayoutIntentOwner.from(repository.readContext(Scope(), "pane-1")!!, "pane-1")
-            val key = javax.crypto.spec.SecretKeySpec(ByteArray(32) { 17 }, "AES")
-            val cipher = object : SecretCipher {
-                override fun encrypt(plaintext: ByteArray): CipherEnvelope {
-                    val aes = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-                    aes.init(javax.crypto.Cipher.ENCRYPT_MODE, key)
-                    return CipherEnvelope(aes.iv, aes.doFinal(plaintext))
-                }
-                override fun decrypt(envelope: CipherEnvelope): ByteArray {
-                    val aes = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-                    aes.init(javax.crypto.Cipher.DECRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(128, envelope.iv))
-                    return aes.doFinal(envelope.ciphertext)
-                }
-            }
-            journal = PaneLayoutIntentStore(app, cipher, json)
-            repoField.set(app.container, repository); storeField.set(app.container, journal)
+            savedOwner = LegacyFixtureDependencies.captureOwner(app.container, initialConnection)
+            journal = app.container.paneLayoutIntentStore
         }
-        fun layoutIntent() = Intent(app, LayoutActivity::class.java).putExtra(LayoutActivity.EXTRA_PANE_ID, "pane-1")
+        fun bind(activity: LayoutActivity) {
+            repository = LegacyFixtureDependencies.activityBoundRepository(app.container, savedOwner, activity)
+            val actualActivityActor = requireNotNull(repository.readContext(Scope(), "pane-1")) {
+                "The newly created LayoutActivity must expose its captured pane actor before seeding custody"
+            }
+            runBlocking { assertTrue(repository.snapshot(expectedContext = actualActivityActor) is ApiResult.Success) }
+            val actualRoute = requireNotNull(actualActivityActor.savedServerCustodyRoute())
+            assertEquals(savedOwner.serverId, actualRoute.serverId)
+            assertEquals(savedOwner.credentialIncarnation, actualRoute.credentialIncarnation)
+            owner = PaneLayoutIntentOwner.from(actualActivityActor, "pane-1", actualRoute)
+            assertEquals(savedOwner.serverId, owner.savedServerRoute!!.serverId)
+            assertEquals(savedOwner.credentialIncarnation, owner.credentialIncarnation)
+        }
+        fun layoutIntent() = savedOwner.envelope(NavigationTarget(NavigationTargetKind.LAYOUT, Scope(), subjectId = "pane-1"))
+            .putOn(Intent(app, LayoutActivity::class.java).putExtra(LayoutActivity.EXTRA_PANE_ID, "pane-1"))
         override fun close() {
-            repoField.set(app.container, oldRepository); storeField.set(app.container, oldJournal)
+            runCatching { savedOwner.remove() }
             releaseOldLayout.countDown(); releaseOldPlan.countDown()
             server.close()
             app.getSharedPreferences("collie_layout_intents", Context.MODE_PRIVATE).edit().clear().commit()

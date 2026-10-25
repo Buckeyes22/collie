@@ -80,43 +80,67 @@ class SpaceActivity : AppCompatActivity() {
     private var creatingSpace = false
     private var everRenderedSpace = false
     private var missingRedirected = false
+    private var tabStripGeneration = 0L
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available) {
+            destination.showUnavailable(this)
+            return
+        }
         window.prepareEdgeToEdgeContent()
         binding = ActivitySpaceBinding.inflate(layoutInflater)
         setContentView(binding.root)
         binding.root.applyAppTypeface()
         window.applySafeContentInsets(binding.root)
 
-        workspaceId = intent.getStringExtra(EXTRA_WORKSPACE_ID)?.takeIf(String::isNotBlank) ?: run {
+        val addressed = destination.target
+        workspaceId = (addressed?.workspaceId ?: intent.getStringExtra(EXTRA_WORKSPACE_ID))?.takeIf(String::isNotBlank) ?: run {
             finish()
             return
         }
-        scope = Scope(
+        val legacyScope = Scope(
             host = intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank),
             session = intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank),
         )
+        if (addressed != null && (addressed.kind != NavigationTargetKind.WORKSPACE || addressed.workspaceId != workspaceId ||
+                intent.getStringExtra(EXTRA_HOST)?.takeIf(String::isNotBlank)?.let { it != addressed.scope.host } == true ||
+                intent.getStringExtra(EXTRA_SESSION)?.takeIf(String::isNotBlank)?.let { it != addressed.scope.session } == true)) {
+            destination.showUnavailable(this)
+            return
+        }
+        scope = addressed?.scope ?: legacyScope
         binding.filesButton.setOnClickListener {
-            startActivity(FilesActivity.intent(this, com.lateapex.collie.network.FilesTarget.Workspace(workspaceId), scope))
+            startActivity(destination.putOn(
+                FilesActivity.intent(this, com.lateapex.collie.network.FilesTarget.Workspace(workspaceId), scope),
+                NavigationTarget(NavigationTargetKind.FILES, scope, workspaceId = workspaceId),
+            ))
         }
         selectedTabId = savedInstanceState?.getString(STATE_SELECTED_TAB)
         binding.backButton.setOnClickListener { returnToDashboard() }
         binding.changesButton.setOnClickListener {
-            startActivity(ChangesActivity.intentForWorkspace(this, workspaceId, scope, intent.getStringExtra(EXTRA_TITLE)))
+            startActivity(destination.putOn(
+                ChangesActivity.intentForWorkspace(this, workspaceId, scope, intent.getStringExtra(EXTRA_TITLE)),
+                NavigationTarget(NavigationTargetKind.CHANGES, scope, workspaceId = workspaceId),
+            ))
         }
         binding.metadataButton.setOnClickListener {
-            startActivity(AgentMetadataActivity.intentForWorkspace(this, workspaceId, scope))
+            startActivity(destination.putOn(AgentMetadataActivity.intentForWorkspace(this, workspaceId, scope),
+                NavigationTarget(NavigationTargetKind.WORKSPACE_METADATA, scope, workspaceId = workspaceId)))
         }
-        binding.settingsButton.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
-        binding.newWorkflowButton.setOnClickListener { startActivity(NewActivity.intent(this, scope)) }
+        binding.settingsButton.setOnClickListener { startActivity(destination.putOn(Intent(this, SettingsActivity::class.java),
+            NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, scope))) }
+        binding.newWorkflowButton.setOnClickListener { startActivity(destination.putOn(NewActivity.intent(this, scope),
+            NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope))) }
         binding.spaceList.layoutManager = LinearLayoutManager(this)
         binding.spaceList.adapter = adapter
         binding.swipeRefresh.setOnRefreshListener { viewModel.refresh() }
 
         viewModel = ViewModelProvider(
             this,
-            SpaceViewModel.Factory(application, workspaceId, scope),
+            SpaceViewModel.Factory(application, workspaceId, scope, repository),
         )[SpaceViewModel::class.java]
         authorityRegistration = repository.onAuthorityRetired { event ->
             withRetirementOnMain(event, { renderedContext }) {
@@ -140,16 +164,20 @@ class SpaceActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        if (!::viewModel.isInitialized) { super.onSaveInstanceState(outState); return }
         selectedTabId?.let { outState.putString(STATE_SELECTED_TAB, it) }
         super.onSaveInstanceState(outState)
     }
 
     override fun onStart() {
         super.onStart()
+        if (!::viewModel.isInitialized) return
         viewModel.startPolling()
     }
 
     override fun onStop() {
+        if (!::viewModel.isInitialized) { super.onStop(); return }
+        clearTabChips()
         viewModel.stopPolling()
         super.onStop()
     }
@@ -157,6 +185,8 @@ class SpaceActivity : AppCompatActivity() {
     private fun render(state: SpaceUiState) = with(binding) {
         renderedContext = state.originalReadContext ?: renderedContext
         if (state.error == getString(R.string.space_missing) && !missingRedirected) {
+            clearTabChips()
+            adapter.submitList(emptyList())
             missingRedirected = true
             Toast.makeText(
                 this@SpaceActivity,
@@ -188,13 +218,16 @@ class SpaceActivity : AppCompatActivity() {
             }
             spaceReadOnlyBanner.setOnClickListener(
                 if (state.paired) null else View.OnClickListener {
-                    startActivity(SettingsActivity.intent(this@SpaceActivity, focusDevices = true))
+                    startActivity(destination.putOn(SettingsActivity.intent(this@SpaceActivity, focusDevices = true),
+                        NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, scope)))
                 },
             )
             spaceReadOnlyBanner.isClickable = !state.paired
         }
         selectedTabId = SpacePresentationModel.retainedSelection(content, selectedTabId)
-        headerStatus.text = content?.workspace?.label?.takeIf(String::isNotBlank).orEmpty()
+        val workspaceTitle = content?.workspace?.label?.takeIf(String::isNotBlank).orEmpty()
+        headerStatus.text = listOfNotNull(destination.ownerDisplayName, workspaceTitle.takeIf(String::isNotBlank)).joinToString(" · ")
+        headerStatus.contentDescription = listOfNotNull(destination.ownerDisplayName, workspaceTitle.takeIf(String::isNotBlank)).joinToString(". ")
         if (content != null) {
             val tabs = resources.getQuantityString(R.plurals.space_tab_count, content.workspace.tabCount, content.workspace.tabCount)
             val panes = resources.getQuantityString(R.plurals.space_pane_count, content.workspace.paneCount, content.workspace.paneCount)
@@ -209,15 +242,21 @@ class SpaceActivity : AppCompatActivity() {
         } else {
             spaceSubtitle.isVisible = false
             tabsStrip.isVisible = false
+            clearTabChips()
         }
         adapter.submitList(SpacePresentationModel.rows(content, selectedTabId))
     }
 
     private fun renderTabStrip(content: SpaceContent, state: SpaceUiState) {
         with(binding.tabChips) {
-        removeAllViews()
+        clearTabChips()
+        val generation = tabStripGeneration
+        val actor = state.originalReadContext ?: renderedContext
+        fun current(): Boolean = actor != null && generation == tabStripGeneration && actor === renderedContext &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && repository.isCurrent(actor)
         addView(
             tabChip(getString(R.string.space_tab_all), active = selectedTabId == null) {
+                if (!current()) return@tabChip
                 selectedTabId = null
                 adapter.submitList(SpacePresentationModel.rows(content, null))
                 renderTabStrip(content, state)
@@ -237,6 +276,7 @@ class SpaceActivity : AppCompatActivity() {
                 status = SpacePresentationModel.worstStatus(agentPanes),
                 agent = SpacePresentationModel.soleAgent(agentPanes),
             ) {
+                if (!current()) return@tabChip
                 if (active) {
                     showTabActions(tab)
                 } else {
@@ -246,12 +286,14 @@ class SpaceActivity : AppCompatActivity() {
                 }
             }
             chip.setOnLongClickListener {
+                if (!current()) return@setOnLongClickListener false
                 showTabActions(tab)
                 true
             }
             addView(chip, stripParams(4))
             if (active) {
                 post {
+                    if (!current()) return@post
                     val strip = binding.tabsStrip
                     if (TabStripScroll.needsScroll(chip.left, chip.right, strip.scrollX, strip.width)) {
                         strip.smoothScrollTo(chip.left - dp(24), 0)
@@ -260,11 +302,26 @@ class SpaceActivity : AppCompatActivity() {
             }
         }
         if (SpaceActionModel.canUse(state.writeAuthorized, state.mux, "createTab")) {
-            addView(addButton(R.string.new_tab, R.string.space_add_tab, creatingTab, ::showNewTab), stripParams(4))
+            addView(addButton(R.string.new_tab, R.string.space_add_tab, creatingTab) { if (current()) showNewTab() }, stripParams(4))
         }
         if (SpaceActionModel.canUse(state.writeAuthorized, state.mux, "createSpace")) {
-            addView(addButton(R.string.new_space, R.string.space_add_space, creatingSpace, ::showNewWorkspace), stripParams(8))
+            addView(addButton(R.string.new_space, R.string.space_add_space, creatingSpace) { if (current()) showNewWorkspace() }, stripParams(8))
         }
+        }
+    }
+
+    private fun clearTabChips() {
+        if (!::binding.isInitialized) return
+        tabStripGeneration++
+        val strip = binding.tabChips
+        for (index in strip.childCount - 1 downTo 0) {
+            val child = strip.getChildAt(index)
+            child.setOnLongClickListener(null)
+            child.isClickable = false
+            child.isFocusable = false
+            child.isEnabled = false
+            wipePluginViews(child)
+            strip.removeViewAt(index)
         }
     }
 
@@ -378,8 +435,6 @@ class SpaceActivity : AppCompatActivity() {
             }
         }
 
-    private val repository get() = (application as com.lateapex.collie.CollieApplication).container.repository
-
     private suspend fun <T> currentActorResult(action: suspend () -> T): T? {
         val context = repository.readContext(scope, workspaceId) ?: return null
         val result = action()
@@ -410,7 +465,7 @@ class SpaceActivity : AppCompatActivity() {
         val body = sheetBody()
         val label = textField(R.string.space_label_optional)
         val cwd = textField(R.string.space_directory_optional)
-        val repository = (application as CollieApplication).container.repository
+        val repository = this.repository
         val folderContext = repository.readContext(scope, workspaceId)
         var folderResponse: com.lateapex.collie.network.FoldersResponse? = null
         lateinit var picker: FolderPickerView
@@ -463,9 +518,9 @@ class SpaceActivity : AppCompatActivity() {
     }
 
     private fun returnToDashboard() {
-        startActivity(Intent(this, MainActivity::class.java).apply {
+        startActivity(destination.putOn(Intent(this, DashboardActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        })
+        }, NavigationTarget(NavigationTargetKind.SERVER_HOME, scope)))
         finish()
     }
 
@@ -587,7 +642,7 @@ class SpaceActivity : AppCompatActivity() {
     }
 
     private fun openCreatedPane(pane: CreatedPane) {
-        startActivity(Intent(this, PaneActivity::class.java).apply {
+        startActivity(destination.putOn(Intent(this, PaneActivity::class.java).apply {
             putExtra(PaneActivity.EXTRA_PANE_ID, pane.paneId)
             putExtra(PaneActivity.EXTRA_HOST, scope.host)
             putExtra(PaneActivity.EXTRA_SESSION, scope.session)
@@ -598,7 +653,7 @@ class SpaceActivity : AppCompatActivity() {
             putExtra(PaneActivity.EXTRA_TAB_LABEL, pane.tabId)
             putExtra(PaneActivity.EXTRA_STATUS, "unknown")
             putExtra(PaneActivity.EXTRA_FRESH_PANE, true)
-        })
+        }, NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = pane.paneId)))
     }
 
     private fun openPane(pane: PaneSummary) {
@@ -608,7 +663,7 @@ class SpaceActivity : AppCompatActivity() {
         val displayTitle = listOf(pane.paneLabel, pane.sessionName, defaultTitle)
             .firstNotNullOfOrNull { displayAgentTitle(pane.agent, it) }
             ?: defaultTitle
-        startActivity(Intent(this, PaneActivity::class.java).apply {
+        startActivity(destination.putOn(Intent(this, PaneActivity::class.java).apply {
             putExtra(PaneActivity.EXTRA_PANE_ID, pane.paneId)
             putExtra(PaneActivity.EXTRA_HOST, pane.host)
             putExtra(PaneActivity.EXTRA_SESSION, pane.session)
@@ -618,7 +673,7 @@ class SpaceActivity : AppCompatActivity() {
             putExtra(PaneActivity.EXTRA_CWD, pane.cwd)
             putExtra(PaneActivity.EXTRA_TAB_LABEL, tabLabel)
             putExtra(PaneActivity.EXTRA_STATUS, pane.status.name.lowercase(Locale.ROOT))
-        })
+        }, NavigationTarget(NavigationTargetKind.PANE, Scope(pane.host, pane.session), subjectId = pane.paneId)))
     }
 
     private fun stripParams(end: Int) = LinearLayout.LayoutParams(

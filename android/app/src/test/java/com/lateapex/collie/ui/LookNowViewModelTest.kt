@@ -561,11 +561,10 @@ class LookNowViewModelTest {
 
     private fun mainFixture(): MainFixture {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        NativePreferences(app).dashboardScope = scope
         val store = FakeStore(Connection(CollieOrigin("https://collie.example/"), "phone", "token"))
         val api = LookNowApi()
         val repository = CollieRepository(api, store, OriginValidator())
-        val viewModel = MainViewModel(app, repository)
+        val viewModel = MainViewModel(app, repository, initialScope = scope, persistDashboardScope = false)
         register(viewModel, viewModel::stopPolling)
         return MainFixture(viewModel, api, repository, store)
     }

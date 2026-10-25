@@ -2,15 +2,12 @@ package com.lateapex.collie.ui
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
-import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.data.AuthorityInvalidation
 import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.data.CollieRepository
 import com.lateapex.collie.domain.Connection
 import com.lateapex.collie.domain.PaneAddress
-import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.ApiFailure
 import com.lateapex.collie.network.ApiResult
 import com.lateapex.collie.network.CacheRule
@@ -47,23 +44,9 @@ internal enum class CacheWatchMessage { NOT_CONNECTED, UNSUPPORTED, NOT_FOUND, U
 /** One pane's sourced cache facts and lead-owned watch preference; no transcript or secret is saved. */
 internal class CacheWatchViewModel(
     application: Application,
-    private val savedState: SavedStateHandle,
+    val address: PaneAddress,
     private val repository: CollieRepository,
 ) : AndroidViewModel(application) {
-    constructor(application: Application, savedState: SavedStateHandle) : this(
-        application,
-        savedState,
-        (application as CollieApplication).container.repository,
-    )
-
-    val address = PaneAddress(
-        Scope(
-            host = savedState.get<String>(KEY_HOST)?.takeIf(String::isNotBlank),
-            session = savedState.get<String>(KEY_SESSION)?.takeIf(String::isNotBlank),
-        ),
-        savedState.get<String>(KEY_PANE_ID)?.takeIf(String::isNotBlank)
-            ?: throw IllegalArgumentException("Missing pane identity"),
-    )
     private val stateFlow = MutableStateFlow(CacheWatchScreenState())
     val state: StateFlow<CacheWatchScreenState> = stateFlow.asStateFlow()
     // Repository admission/cancellation and acknowledged View callbacks NEVER run under this lock.
@@ -322,11 +305,5 @@ internal class CacheWatchViewModel(
         retire(CacheWatchMessage.STALE)
         authorityRegistration.close()
         super.onCleared()
-    }
-
-    companion object {
-        const val KEY_PANE_ID = "cache_watch_pane_id"
-        const val KEY_HOST = "cache_watch_host"
-        const val KEY_SESSION = "cache_watch_session"
     }
 }

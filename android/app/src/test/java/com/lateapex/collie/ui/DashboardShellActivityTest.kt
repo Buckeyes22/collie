@@ -39,11 +39,17 @@ import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 class DashboardShellActivityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(androidx.test.core.app.ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test
     fun dashboardDefaultFactoryCreatesTheApplicationOnlyViewModelConstructor() {
         val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+            DashboardActivity::class.java,
+            Intent(ApplicationProvider.getApplicationContext(), DashboardActivity::class.java),
         ).create().get()
 
         assertNotNull(ViewModelProvider(activity)[MainViewModel::class.java])
@@ -52,10 +58,10 @@ class DashboardShellActivityTest {
     @Test
     fun scopeRowsExposeCurrentSelectionToAccessibility() {
         val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+            DashboardActivity::class.java,
+            Intent(ApplicationProvider.getApplicationContext(), DashboardActivity::class.java),
         ).create().get()
-        val scopeRow = MainActivity::class.java.declaredMethods.single { it.name == "scopeRow" }.apply {
+        val scopeRow = DashboardActivity::class.java.declaredMethods.single { it.name == "scopeRow" }.apply {
             isAccessible = true
         }
         fun row(active: Boolean) = scopeRow.invoke(
@@ -80,8 +86,8 @@ class DashboardShellActivityTest {
     @Test
     fun connectionBannerActionsKeepTheFortyEightDpTouchFloor() {
         val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+            DashboardActivity::class.java,
+            Intent(ApplicationProvider.getApplicationContext(), DashboardActivity::class.java),
         ).create().get()
         val floor = activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target)
 
@@ -104,46 +110,88 @@ class DashboardShellActivityTest {
 
     @Test
     fun idlePauseCoversWithoutDestroyingDashboardAndCatchUpRemovesTheButton() {
-        val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
-        ).create().start().resume().get()
-        MainActivity::class.java.getDeclaredField("latestShellState").apply {
-            isAccessible = true
-            set(activity, MainUiState(configured = true))
+        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val catchUp = kotlinx.coroutines.CompletableDeferred<ApiResult<com.lateapex.collie.network.SnapshotResponse>>()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val snapshot = com.lateapex.collie.network.SnapshotResponse(
+            bridge = "connected", agents = emptyList(), shellPanes = emptyList(),
+            workspaces = emptyList(), tabs = emptyList(), ts = 1,
+        )
+        val store = object : com.lateapex.collie.data.ConnectionStore {
+            override val connection = kotlinx.coroutines.flow.MutableStateFlow<Connection?>(
+                Connection(CollieOrigin("https://catch-up.fixture/"), "read-only fixture", "paired-read-only-fixture-token"))
+            override fun save(connection: Connection) { error("Catch-up fixture cannot install credentials") }
+            override fun clear() { error("Catch-up fixture cannot retire credentials") }
         }
-        MainActivity::class.java.getDeclaredField("visible").apply {
-            isAccessible = true
-            setBoolean(activity, true)
+        val api = object : com.lateapex.collie.network.CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
+            override suspend fun config(connection: Connection, scope: Scope): ApiResult<com.lateapex.collie.network.BridgeConfigResponse> =
+                ApiResult.Failure(com.lateapex.collie.network.ApiFailure.Network("Controlled catch-up config unavailable"))
+            override suspend fun refresh(connection: Connection, scope: Scope): ApiResult<com.lateapex.collie.network.ActionResponse> =
+                ApiResult.Success(com.lateapex.collie.network.ActionResponse(true), 200)
+            override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<com.lateapex.collie.network.SnapshotResponse> =
+                if (reads.incrementAndGet() == 1) ApiResult.Success(snapshot, 200) else catchUp.await()
         }
-        MainActivity::class.java.getDeclaredMethod("enterIdlePause").apply {
-            isAccessible = true
-            MainActivity::class.java.getDeclaredField("idleDeadline").apply {
+        val owner = legacyActivityFixture.installRepository(
+            com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator),
+        )
+        val intent = Intent(app, DashboardActivity::class.java)
+        owner.envelope(NavigationTarget(NavigationTargetKind.SERVER_HOME, Scope())).putOn(intent)
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java, intent).create().start().resume()
+        try {
+            val activity = controller.get()
+            val destination = ActivityServerDestination.retain(activity, app.container)
+            assertEquals(owner.serverId, destination.serverId)
+            assertEquals(owner.credentialIncarnation, destination.credentialIncarnation)
+            shadowOf(activity.mainLooper).idle()
+            assertEquals(1, reads.get())
+            val dashboard = activity.findViewById<View>(R.id.dashboard_panel)
+            DashboardActivity::class.java.getDeclaredMethod("enterIdlePause").apply {
                 isAccessible = true
-                setLong(activity, 0L)
+                DashboardActivity::class.java.getDeclaredField("idleDeadline").apply {
+                    isAccessible = true
+                    setLong(activity, 0L)
+                }
+                invoke(activity)
             }
-            invoke(activity)
-        }
 
-        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.dashboard_idle_cover).visibility)
-        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.dashboard_idle_resume).visibility)
-        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
-            activity.findViewById<View>(R.id.dashboard_panel).importantForAccessibility)
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.dashboard_idle_cover).visibility)
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.dashboard_idle_resume).visibility)
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+                activity.findViewById<View>(R.id.dashboard_panel).importantForAccessibility)
 
-        activity.findViewById<View>(R.id.dashboard_idle_resume).performClick()
+            activity.findViewById<View>(R.id.dashboard_idle_resume).performClick()
+            shadowOf(activity.mainLooper).idle()
 
-        assertEquals(View.GONE, activity.findViewById<View>(R.id.dashboard_idle_resume).visibility)
-        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.dashboard_idle_progress).visibility)
+            assertEquals(2, reads.get())
+            assertFalse(catchUp.isCompleted)
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.dashboard_idle_resume).visibility)
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.dashboard_idle_progress).visibility)
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.dashboard_idle_cover).visibility)
+            org.junit.Assert.assertSame(dashboard, activity.findViewById<View>(R.id.dashboard_panel))
+
+            // The real request, rather than a fabricated render/clock advance, finishes catch-up.
+            assertTrue(catchUp.complete(ApiResult.Success(snapshot.copy(ts = 2), 200)))
+            val completedDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while (activity.findViewById<View>(R.id.dashboard_idle_cover).visibility != View.GONE &&
+                System.nanoTime() < completedDeadline) {
+                shadowOf(activity.mainLooper).idle()
+                Thread.sleep(5)
+            }
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.dashboard_idle_cover).visibility)
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.dashboard_idle_progress).visibility)
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO, dashboard.importantForAccessibility)
+            org.junit.Assert.assertSame(dashboard, activity.findViewById<View>(R.id.dashboard_panel))
+        } finally { catchUp.cancel(); controller.pause().stop().destroy() }
     }
 
     @Test
     fun configuredReadOnlyConnectionShowsTheCanonicalPairingRemedyStrip() {
         val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+            DashboardActivity::class.java,
+            Intent(ApplicationProvider.getApplicationContext(), DashboardActivity::class.java),
         ).create().get()
 
-        MainActivity::class.java.getDeclaredMethod("render", MainUiState::class.java).apply {
+        DashboardActivity::class.java.getDeclaredMethod("render", MainUiState::class.java).apply {
             isAccessible = true
             invoke(activity, MainUiState(configured = true, paired = false, writeAuthorized = false))
         }
@@ -225,10 +273,8 @@ class DashboardShellActivityTest {
             override fun save(connection: com.lateapex.collie.domain.Connection) { this.connection.value = connection }
             override fun clear() { connection.value = null }
         }
-        val original = app.container.repository
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        field.set(app.container, com.lateapex.collie.data.CollieRepository(app.container.api, store, app.container.originValidator))
-        try {
+        unknownPresentationRepository(app)
+        run {
             // Restored after the one-sheet rework dropped it: the old options sheet listed every
             // linked worktree with no open space, and opening one asked first (NativeInteractionTest
             // openWorktreeWaitsForConfirmation, removed 2026-09-10).
@@ -260,123 +306,145 @@ class DashboardShellActivityTest {
             val confirm = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
             assertEquals(activity.getString(R.string.worktree_open_title), confirm.findViewById<TextView>(R.id.collie_sheet_title)!!.text.toString())
             assertTrue(opened.isEmpty())
-        } finally { field.set(app.container, original) }
+        }
     }
 
     @Test
     fun http200OutcomeUnknownOpensReachableRetryAndDuplicateRiskAbandonActions() {
-        val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
-        ).create().get()
-        val app = activity.application as CollieApplication
-        saveFixtureConnection(app, Connection(CollieOrigin("https://collie.example/"), "phone", "paired-token"))
-        val repository = app.container.repository
-        val viewModel = MainActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }.get(activity) as MainViewModel
-        val scope = viewModel.currentScope
-        val context = repository.readContext(scope)!!
-        val record = StoredLaunchIntent(
-            FrozenLaunchIntent(
-                requestId = "33333333-3333-4333-8333-333333333333",
-                origin = context.key.origin,
-                mount = context.key.origin,
-                connectionGeneration = context.key.connectionGeneration,
-                pairedDeviceIdentity = context.key.pairedDeviceIdentity,
-                leadEpoch = context.key.leadEpoch,
-                host = context.key.host,
-                session = context.key.session,
-                subjectIdentity = context.key.subjectIdentity,
-                operation = "launch",
-                confirmedNoPrompts = false,
-                canonicalBody = "{\"requestId\":\"33333333-3333-4333-8333-333333333333\",\"shell\":true}",
-            ),
-            LaunchIntentState.unknown,
-        )
-        MainViewModel::class.java.getDeclaredField("mutableState").apply {
-            isAccessible = true
-        }.get(viewModel).let { it as kotlinx.coroutines.flow.MutableStateFlow<MainUiState> }
-            .value = MainUiState(unknownLaunchIntents = listOf(record))
-        MainActivity::class.java.getDeclaredMethod(
-            "handleLaunchIntentOutcome",
-            ApiResult::class.java,
-            String::class.java,
-            Scope::class.java,
-            com.lateapex.collie.data.ScopedReadContext::class.java,
-        ).apply {
-            isAccessible = true
-            invoke(activity, ApiResult.Success(CreateResponse(ok = false, error = "receipt write failed", code = "launch.outcome_unknown"), 200), record.intent.requestId, scope, context)
-        }
+        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val owner = unknownPresentationRepository(app)
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java, Intent(app, DashboardActivity::class.java))
+        controller.create()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
+        val activity = controller.start().resume().get()
+        try {
+            val viewModel = DashboardActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }.get(activity) as MainViewModel
+            val scope = viewModel.currentScope
+            val context = repository.readContext(scope)!!
+            val record = StoredLaunchIntent(
+                FrozenLaunchIntent(
+                    requestId = "33333333-3333-4333-8333-333333333333",
+                    origin = context.key.origin,
+                    mount = context.key.origin,
+                    connectionGeneration = context.key.connectionGeneration,
+                    pairedDeviceIdentity = context.key.pairedDeviceIdentity,
+                    leadEpoch = context.key.leadEpoch,
+                    host = context.key.host,
+                    session = context.key.session,
+                    subjectIdentity = context.key.subjectIdentity,
+                    operation = "launch",
+                    confirmedNoPrompts = false,
+                    canonicalBody = "{\"requestId\":\"33333333-3333-4333-8333-333333333333\",\"shell\":true}",
+                ),
+                LaunchIntentState.unknown,
+            )
+            MainViewModel::class.java.getDeclaredField("mutableState").apply {
+                isAccessible = true
+            }.get(viewModel).let { it as kotlinx.coroutines.flow.MutableStateFlow<MainUiState> }
+                .value = MainUiState(unknownLaunchIntents = listOf(record))
+            DashboardActivity::class.java.getDeclaredMethod(
+                "handleLaunchIntentOutcome",
+                ApiResult::class.java,
+                String::class.java,
+                Scope::class.java,
+                com.lateapex.collie.data.ScopedReadContext::class.java,
+            ).apply {
+                isAccessible = true
+                invoke(activity, ApiResult.Success(CreateResponse(ok = false, error = "receipt write failed", code = "launch.outcome_unknown"), 200), record.intent.requestId, scope, context)
+            }
 
-        val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
-        val labels = collectText(sheet.window!!.decorView)
-        assertTrue(labels.any { it.contains(record.intent.requestId) })
-        assertTrue(labels.any { it.contains("If the bridge lost its receipt, this may create another pane") })
-        assertTrue(labels.contains(activity.getString(R.string.launch_retry_same_request)))
-        assertTrue(labels.contains(activity.getString(R.string.launch_abandon_request)))
-        findTextView(sheet.window!!.decorView, activity.getString(R.string.launch_abandon_request))!!.performClick()
-        val confirmation = ShadowDialog.getLatestDialog()
-        assertTrue(collectText(confirmation.window!!.decorView).any { it.contains("Abandoning removes the saved request and permits a replacement") })
+            val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val labels = collectText(sheet.window!!.decorView)
+            assertTrue(labels.any { it.contains(record.intent.requestId) })
+            assertTrue(labels.any { it.contains("If the bridge lost its receipt, this may create another pane") })
+            assertTrue(labels.contains(activity.getString(R.string.launch_retry_same_request)))
+            assertTrue(labels.contains(activity.getString(R.string.launch_abandon_request)))
+            findTextView(sheet.window!!.decorView, activity.getString(R.string.launch_abandon_request))!!.performClick()
+            val confirmation = ShadowDialog.getLatestDialog()
+            assertTrue(collectText(confirmation.window!!.decorView).any { it.contains("Abandoning removes the saved request and permits a replacement") })
+        } finally { controller.pause().stop().destroy() }
     }
 
     @Test
     fun workspaceWorktreeUnknownOutcomeUsesTheSameBoundedRecoverySheet() {
-        val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
-        ).create().get()
-        val app = activity.application as CollieApplication
-        saveFixtureConnection(app, Connection(CollieOrigin("https://collie.example/"), "phone", "paired-token"))
-        val repository = app.container.repository
-        val viewModel = MainActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }.get(activity) as MainViewModel
-        val scope = viewModel.currentScope
-        val context = repository.readContext(scope)!!
-        val requestId = "77777777-7777-4777-8777-777777777777"
-        val record = StoredLaunchIntent(
-            FrozenLaunchIntent(
-                requestId = requestId,
-                origin = context.key.origin,
-                mount = context.key.origin,
-                connectionGeneration = context.key.connectionGeneration,
-                pairedDeviceIdentity = context.key.pairedDeviceIdentity,
-                leadEpoch = context.key.leadEpoch,
-                host = context.key.host,
-                session = context.key.session,
-                subjectIdentity = context.key.subjectIdentity,
-                operation = "worktree.create",
-                targetIdentity = "workspace-opaque-7",
-                confirmedNoPrompts = false,
-                canonicalBody = "{\"branch\":\"feature/native\",\"requestId\":\"$requestId\"}",
-            ),
-            LaunchIntentState.unknown,
-        )
-        MainViewModel::class.java.getDeclaredField("mutableState").apply { isAccessible = true }
-            .get(viewModel).let { it as kotlinx.coroutines.flow.MutableStateFlow<MainUiState> }
-            .value = MainUiState(unknownLaunchIntents = listOf(record))
+        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val owner = unknownPresentationRepository(app)
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java, Intent(app, DashboardActivity::class.java))
+        controller.create()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
+        val activity = controller.start().resume().get()
+        try {
+            val viewModel = DashboardActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }.get(activity) as MainViewModel
+            val scope = viewModel.currentScope
+            val context = repository.readContext(scope)!!
+            val requestId = "77777777-7777-4777-8777-777777777777"
+            val record = StoredLaunchIntent(
+                FrozenLaunchIntent(
+                    requestId = requestId,
+                    origin = context.key.origin,
+                    mount = context.key.origin,
+                    connectionGeneration = context.key.connectionGeneration,
+                    pairedDeviceIdentity = context.key.pairedDeviceIdentity,
+                    leadEpoch = context.key.leadEpoch,
+                    host = context.key.host,
+                    session = context.key.session,
+                    subjectIdentity = context.key.subjectIdentity,
+                    operation = "worktree.create",
+                    targetIdentity = "workspace-opaque-7",
+                    confirmedNoPrompts = false,
+                    canonicalBody = "{\"branch\":\"feature/native\",\"requestId\":\"$requestId\"}",
+                ),
+                LaunchIntentState.unknown,
+            )
+            MainViewModel::class.java.getDeclaredField("mutableState").apply { isAccessible = true }
+                .get(viewModel).let { it as kotlinx.coroutines.flow.MutableStateFlow<MainUiState> }
+                .value = MainUiState(unknownLaunchIntents = listOf(record))
 
-        MainActivity::class.java.getDeclaredMethod(
-            "handleWorktreeIntentOutcome",
-            ApiResult::class.java,
-            String::class.java,
-            Scope::class.java,
-            com.lateapex.collie.data.ScopedReadContext::class.java,
-        ).apply {
-            isAccessible = true
-            invoke(activity, ApiResult.Success(WorktreeOpenResponse(ok = false, code = "launch.outcome_unknown"), 200), requestId, scope, context)
-        }
+            DashboardActivity::class.java.getDeclaredMethod(
+                "handleWorktreeIntentOutcome",
+                ApiResult::class.java,
+                String::class.java,
+                Scope::class.java,
+                com.lateapex.collie.data.ScopedReadContext::class.java,
+            ).apply {
+                isAccessible = true
+                invoke(activity, ApiResult.Success(WorktreeOpenResponse(ok = false, code = "launch.outcome_unknown"), 200), requestId, scope, context)
+            }
 
-        val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
-        val labels = collectText(sheet.window!!.decorView)
-        assertTrue(labels.contains(activity.getString(R.string.launch_retry_same_request)))
-        assertTrue(labels.contains(activity.getString(R.string.launch_abandon_request)))
-        assertTrue(labels.any { it.contains(requestId) })
+            val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val labels = collectText(sheet.window!!.decorView)
+            assertTrue(labels.contains(activity.getString(R.string.launch_retry_same_request)))
+            assertTrue(labels.contains(activity.getString(R.string.launch_abandon_request)))
+            assertTrue(labels.any { it.contains(requestId) })
+        } finally { controller.pause().stop().destroy() }
     }
 
-    private fun launchDashboardWithWorktreeRepos(repos: List<WorkspaceSummary>): MainActivity {
+    private fun unknownPresentationRepository(app: CollieApplication): SavedFixtureOwner {
+        val api = object : com.lateapex.collie.network.CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
+            override suspend fun config(connection: Connection, scope: Scope): ApiResult<com.lateapex.collie.network.BridgeConfigResponse> =
+                ApiResult.Failure(com.lateapex.collie.network.ApiFailure.Network("Controlled presentation fixture"))
+            override suspend fun refresh(connection: Connection, scope: Scope): ApiResult<com.lateapex.collie.network.ActionResponse> =
+                ApiResult.Failure(com.lateapex.collie.network.ApiFailure.Network("Controlled presentation fixture"))
+            override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<com.lateapex.collie.network.SnapshotResponse> =
+                ApiResult.Failure(com.lateapex.collie.network.ApiFailure.Network("Controlled presentation fixture"))
+        }
+        val connection = Connection(CollieOrigin("https://collie.example/"), "phone", "paired-token")
+        val responseFixture = com.lateapex.collie.data.CollieRepository(api, object : com.lateapex.collie.data.ConnectionStore {
+            override val connection = kotlinx.coroutines.flow.MutableStateFlow<Connection?>(connection)
+            override fun save(connection: Connection) { this.connection.value = connection }
+            override fun clear() { this.connection.value = null }
+        }, app.container.originValidator, launchIntentStore = app.container.launchIntentStore)
+        val owner = legacyActivityFixture.installRepository(responseFixture)
+        responseFixture.dispose()
+        return owner
+    }
+
+    private fun launchDashboardWithWorktreeRepos(repos: List<WorkspaceSummary>): DashboardActivity {
         val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+            DashboardActivity::class.java,
+            Intent(ApplicationProvider.getApplicationContext(), DashboardActivity::class.java),
         ).create().start().resume().get()
-        MainActivity::class.java.getDeclaredField("latestShellState").apply {
+        DashboardActivity::class.java.getDeclaredField("latestShellState").apply {
             isAccessible = true
         }.set(
             activity,
@@ -426,10 +494,10 @@ class DashboardShellActivityTest {
     @Test
     fun unreachableServerReadsAsWaitingNotAsAnUnauthorisedDevice() {
         val activity = Robolectric.buildActivity(
-            MainActivity::class.java,
-            Intent(ApplicationProvider.getApplicationContext(), MainActivity::class.java),
+            DashboardActivity::class.java,
+            Intent(ApplicationProvider.getApplicationContext(), DashboardActivity::class.java),
         ).create().get()
-        val render = MainActivity::class.java.getDeclaredMethod("render", MainUiState::class.java).apply { isAccessible = true }
+        val render = DashboardActivity::class.java.getDeclaredMethod("render", MainUiState::class.java).apply { isAccessible = true }
         val banner = activity.findViewById<android.widget.TextView>(R.id.dashboard_read_only_banner)
 
         render.invoke(activity, MainUiState(configured = true, paired = true, writeAuthorized = false, snapshotFailed = true, error = "Can't reach Collie"))

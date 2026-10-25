@@ -1,9 +1,7 @@
 package com.lateapex.collie.ui
 
 import android.content.Intent
-import android.content.Context
-import android.content.ContextWrapper
-import android.content.SharedPreferences
+import android.net.Uri
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -12,6 +10,8 @@ import androidx.test.espresso.UiController
 import androidx.test.espresso.ViewAction
 import org.hamcrest.Matcher
 import org.hamcrest.Matchers.allOf
+import org.hamcrest.Matchers.equalTo
+import org.hamcrest.Matchers.containsString
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso.onView
@@ -27,15 +27,8 @@ import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
-import com.lateapex.collie.data.CollieRepository
-import com.lateapex.collie.data.ConnectionStore
-import com.lateapex.collie.data.LaunchIntentStore
-import com.lateapex.collie.data.AndroidKeystoreCipher
-import com.lateapex.collie.data.ScopedImageLoader
 import com.lateapex.collie.domain.*
 import com.lateapex.collie.network.*
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -43,64 +36,107 @@ import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
 import java.util.concurrent.CopyOnWriteArrayList
+import java.security.cert.CertificateFactory
+import java.security.KeyStore
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+import okhttp3.Request
 
-/** Real Android event dispatch, Activity, ViewModel and repository; only the transport is fake.
- * Never connects to, writes into, or changes the stored credentials of an operator's server.
+/** Real Android event dispatch, Activities, ViewModels, registry and destination lanes.
+ * UI response cases use one exact saved-owner API adapter; pairing cases use the controlled HTTPS fixture.
  */
 @RunWith(AndroidJUnit4::class)
 class NativeInteractionTest {
     private val app = ApplicationProvider.getApplicationContext<CollieApplication>()
     private val api = InteractionApi()
-    private lateinit var fixtureStore: ConnectionStore
-    private lateinit var previousRepository: CollieRepository
-    private lateinit var previousImageLoader: ScopedImageLoader
-    private lateinit var fixtureJournal: LaunchIntentStore
-    private lateinit var fixtureJournalPreferences: String
+    private lateinit var owner: NativeSavedOwnerFixture
 
     @Before fun installTransport() {
-        previousRepository = app.container.repository
-        previousImageLoader = app.container.imageLoader
-        fixtureJournalPreferences = "native_interaction_intents_${java.util.UUID.randomUUID()}"
-        val journalContext = object : ContextWrapper(app) {
-            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
-                app.getSharedPreferences(fixtureJournalPreferences, mode)
-        }
-        fixtureJournal = LaunchIntentStore(journalContext,
-            AndroidKeystoreCipher(alias = "com.lateapex.collie.capability-fixture.launch-intents.v1"))
-        NativePreferences(app).savePaneDraft(
-            listOf("https://interaction.invalid/", "", "", "fixture:p1").joinToString("|"), "",
+        owner = NativeSavedOwnerFixture.create(
+            app,
+            Connection(CollieOrigin("https://interaction.invalid/native-ui/"), "Interaction fixture", "fixture-only"),
+            api,
         )
-        val store = object : ConnectionStore {
-            override val connection = MutableStateFlow<Connection?>(
-                Connection(CollieOrigin("https://interaction.invalid/"), "Interaction fixture", "fixture-only"),
-            )
-            override fun save(connection: Connection) { this.connection.value = connection }
-            override fun clear() { connection.value = null }
-        }
-        fixtureStore = store
-        // Confine replacement to instrumentation: no production test endpoint or auth exception.
-        val repository = CollieRepository(api, store, OriginValidator(), launchIntentStore = fixtureJournal)
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-            .set(app.container, repository)
-        app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }
-            .set(app.container, ScopedImageLoader(repository))
     }
 
     @After fun restoreTransport() {
-        app.container.imageLoader.retire()
-        app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }
-            .set(app.container, previousImageLoader)
-        app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-            .set(app.container, previousRepository)
-        fixtureJournal.clear()
-        app.deleteSharedPreferences(fixtureJournalPreferences)
+        if (::owner.isInitialized) owner.close()
     }
 
+    private fun dashboardIntent() = owner.envelope(NavigationTarget(NavigationTargetKind.SERVER_HOME))
+        .putOn(Intent(app, DashboardActivity::class.java))
+
+    private fun settingsIntent() = owner.envelope(NavigationTarget(NavigationTargetKind.SERVER_SETTINGS))
+        .putOn(Intent(app, SettingsActivity::class.java))
+
     private fun launchPane() = ActivityScenario.launch<PaneActivity>(
-        Intent(app, PaneActivity::class.java)
-            .putExtra(PaneActivity.EXTRA_PANE_ID, "fixture:p1")
-            .putExtra(PaneActivity.EXTRA_AGENT, api.summary.agent),
+        owner.envelope(NavigationTarget(NavigationTargetKind.PANE, subjectId = "fixture:p1"))
+            .putOn(Intent(app, PaneActivity::class.java)
+                .putExtra(PaneActivity.EXTRA_PANE_ID, "fixture:p1")
+                .putExtra(PaneActivity.EXTRA_AGENT, api.summary.agent)),
     )
+
+    private data class AddedServer(val serverId: com.lateapex.collie.domain.ServerId, val incarnation: String)
+
+    private fun addServerThroughActualPairingForm(deviceLabel: String): AddedServer {
+        val origin = requireNotNull(androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("fixtureOrigin"))
+        val code = fetchFixturePairingCode(origin)
+        val navigationRevision = app.container.dashboardNavigation.capture().revision
+        val scenario = ActivityScenario.launchActivityForResult<ServerPairingActivity>(
+            ServerPairingActivity.addIntent(app, navigationRevision),
+        )
+        val resultData = try {
+            onView(withTagValue(equalTo("server-name"))).perform(replaceText("Interaction paired server"), closeSoftKeyboard())
+            onView(withTagValue(equalTo("server-origin"))).perform(replaceText(origin), closeSoftKeyboard())
+            onView(withTagValue(equalTo("device-label"))).perform(replaceText(deviceLabel), closeSoftKeyboard())
+            onView(withTagValue(equalTo("pairing-code"))).perform(replaceText(code), closeSoftKeyboard())
+            onView(withTagValue(equalTo("submit"))).perform(scrollTo(), click())
+            awaitNativePairingDone()
+            onView(withTagValue(equalTo("cancel"))).perform(click())
+            scenario.result.resultData
+        } finally {
+            scenario.close()
+        }
+        val result = requireNotNull(ServerPairingActivity.parseResult(resultData))
+        assertEquals(ServerPairingActivity.RESULT_SAVED_SERVER, result.kind)
+        val incarnation = requireNotNull(result.credentialIncarnation)
+        val saved = requireNotNull(app.container.serverRegistry.find(result.serverId))
+        assertEquals(result.serverId, saved.serverId)
+        assertEquals(incarnation, saved.credentialIncarnationId)
+        assertEquals(deviceLabel, saved.activeConnection?.label)
+        return AddedServer(result.serverId, incarnation)
+    }
+
+    private fun fetchFixturePairingCode(originText: String): String {
+        val cert = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets.open("native-https-fixture-cert.pem").use {
+            CertificateFactory.getInstance("X.509").generateCertificate(it)
+        }
+        val keys = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null); setCertificateEntry("owned-fixture", cert) }
+        val managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(keys) }
+        val trust = managers.trustManagers.single() as X509TrustManager
+        val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
+        val fixtureHost = requireNotNull(Uri.parse(originText).host)
+        val client = com.lateapex.collie.network.CollieApiClient.defaultHttpClient().newBuilder()
+            .sslSocketFactory(tls.socketFactory, trust).proxy(java.net.Proxy.NO_PROXY)
+            .dns(okhttp3.Dns { hostname ->
+                if (hostname != fixtureHost) throw java.net.UnknownHostException("Outside the exact HTTPS fixture host")
+                okhttp3.Dns.SYSTEM.lookup(hostname)
+            }).build()
+        val authority = requireNotNull(Uri.parse(originText).encodedAuthority)
+        val url = "https://$authority/fixture-test/bootstrap"
+        return try {
+            val response = client.newCall(Request.Builder().url(url).build()).execute().use { result ->
+                assertEquals(200, result.code)
+                requireNotNull(result.body).string()
+            }
+            Json { ignoreUnknownKeys = true }.parseToJsonElement(response)
+                .jsonObject.getValue("code").jsonPrimitive.content
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
 
     @Test fun swipeUpOpensSwitcherAndCloseReturnsToPane() {
         launchPane().use {
@@ -132,7 +168,8 @@ class NativeInteractionTest {
 
     @Test fun visibleRunRecoveryReloadsWithoutReplayThenRetriesTheOriginalBody() {
         api.recipeRunsEnabled = true
-        ActivityScenario.launch<LaunchRecipeActivity>(LaunchRecipeActivity.intent(app, Scope(), LaunchRecipeActivity.MODE_RUN)).use { scenario ->
+        ActivityScenario.launch<LaunchRecipeActivity>(owner.envelope(NavigationTarget(NavigationTargetKind.NEW_LAUNCH))
+            .putOn(LaunchRecipeActivity.intent(app, Scope(), LaunchRecipeActivity.MODE_RUN))).use { scenario ->
             val exact = "printf '%s' \"fixture value\""
             onView(withHint(R.string.recipes_run_input)).perform(scrollTo(), typeText(exact), closeSoftKeyboard())
             onView(withHint(R.string.recipes_run_cwd)).perform(scrollTo(), typeText("/fixture space"), closeSoftKeyboard())
@@ -164,15 +201,42 @@ class NativeInteractionTest {
 
     @Test fun retiredRunConfirmationCannotDispatchItsReviewedCommand() {
         api.recipeRunsEnabled = true
-        ActivityScenario.launch<LaunchRecipeActivity>(LaunchRecipeActivity.intent(app, Scope(), LaunchRecipeActivity.MODE_RUN)).use { scenario ->
+        ActivityScenario.launch<LaunchRecipeActivity>(owner.envelope(NavigationTarget(NavigationTargetKind.NEW_LAUNCH))
+            .putOn(LaunchRecipeActivity.intent(app, Scope(), LaunchRecipeActivity.MODE_RUN))).use { scenario ->
             onView(withHint(R.string.recipes_run_input)).perform(scrollTo(), typeText("printf retired-fixture"), closeSoftKeyboard())
             awaitRecipeButton(scenario, R.string.recipes_run, true)
             onView(allOf(withText(R.string.recipes_run), isAssignableFrom(com.google.android.material.button.MaterialButton::class.java))).perform(scrollTo(), click())
             onView(withText(R.string.recipes_no_prompt_ack)).check(matches(isDisplayed()))
-            scenario.onActivity { runBlocking { app.container.repository.disconnect() } }
-            onView(withText(R.string.recipes_no_prompt_ack)).perform(click())
+            var retainedOriginalAck: View? = null
+            var retainedOriginalMessage: TextView? = null
+            onView(withId(android.R.id.message)).perform(object : ViewAction {
+                override fun getConstraints(): Matcher<View> = allOf(isDisplayed(), isAssignableFrom(TextView::class.java))
+                override fun getDescription(): String = "capture the original private run confirmation body"
+                override fun perform(ui: UiController, view: View) { retainedOriginalMessage = view as TextView }
+            })
+            val originalMessage = requireNotNull(retainedOriginalMessage)
+            assertTrue(originalMessage.text.contains("printf retired-fixture"))
+            onView(allOf(withText(R.string.recipes_no_prompt_ack), withId(android.R.id.button1))).perform(object : ViewAction {
+                override fun getConstraints(): Matcher<View> = allOf(isDisplayed(), isAssignableFrom(android.widget.Button::class.java))
+                override fun getDescription(): String = "capture the original owned run confirmation button"
+                override fun perform(ui: UiController, view: View) { retainedOriginalAck = view }
+            })
+            val originalAck = requireNotNull(retainedOriginalAck)
+            scenario.onActivity {
+                val removed = owner.removeOriginalForTest()
+                assertTrue("The exact captured original owner removal must complete", removed is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
+            }
+            onView(withText(R.string.recipes_no_prompt_ack)).check(doesNotExist())
+            scenario.onActivity {
+                assertEquals("Retirement must scrub the retained private command copy", "", originalMessage.text.toString())
+                assertEquals("Retirement must scrub the retained original confirmation button", "",
+                    (originalAck as TextView).text.toString())
+                // Invoke the same Button instance that owned the original callback. The test never
+                // locates a replacement dialog or follows a current/selected server after retire.
+                originalAck.performClick()
+            }
             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-            assertTrue(api.recipeRunBodies.isEmpty())
+            assertTrue("The retained stale button must not dispatch its reviewed command", api.recipeRunBodies.isEmpty())
             onView(withText(R.string.recipes_run)).check(matches(org.hamcrest.Matchers.not(isEnabled())))
         }
     }
@@ -285,8 +349,8 @@ class NativeInteractionTest {
 
     @Test fun dashboardSettingsAndBackNavigateThroughVisibleButtons() {
         // Match the explicit return intent; a launcher MAIN/category intent stops matching
-        // ActivityScenario after MainActivity.onNewIntent replaces the activity's intent.
-        ActivityScenario.launch<MainActivity>(Intent(app, MainActivity::class.java)).use {
+        // ActivityScenario after DashboardActivity.onNewIntent replaces the activity's intent.
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use {
             onView(withId(R.id.dashboard_panel)).check(matches(isDisplayed()))
             onView(withId(R.id.settings_button)).perform(click())
             onView(withId(R.id.settings_header_title)).check(matches(isDisplayed()))
@@ -299,7 +363,7 @@ class NativeInteractionTest {
     }
 
     @Test fun settingsLinksOpenUpdatesAndPackAndTheirBackButtonsWork() {
-        ActivityScenario.launch(SettingsActivity::class.java).use {
+        ActivityScenario.launch<SettingsActivity>(settingsIntent()).use {
             onView(withId(R.id.settings_updates_button)).perform(scrollTo(), click())
             onView(withId(R.id.updates_check_button)).check(matches(isDisplayed()))
             onView(withId(R.id.updates_back_button)).perform(click())
@@ -316,7 +380,7 @@ class NativeInteractionTest {
         val original = preferences.dashboardSpacesOpen
         preferences.dashboardSpacesOpen = false
         try {
-            ActivityScenario.launch(MainActivity::class.java).use {
+            ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use {
                 onView(withContentDescription(R.string.expand_spaces)).perform(click())
                 onView(withContentDescription(app.resources.getQuantityString(R.plurals.space_accessibility_count, 1, "Fixture", 1))).perform(click())
                 onView(withId(R.id.space_list)).check(matches(isDisplayed()))
@@ -331,7 +395,7 @@ class NativeInteractionTest {
     }
 
     @Test fun settingsTerminalSizeButtonsChangeAndRestoreTheValue() {
-        ActivityScenario.launch(SettingsActivity::class.java).use { scenario ->
+        ActivityScenario.launch<SettingsActivity>(settingsIntent()).use { scenario ->
             var before = 0
             scenario.onActivity { before = NativePreferences(it).terminalFontSize }
             onView(withId(R.id.settings_terminal_size_increase)).perform(scrollTo(), click())
@@ -347,7 +411,7 @@ class NativeInteractionTest {
         val draftSize = preferences.draftFontSize
         val handsFree = preferences.handsFreeEnabled
         try {
-            ActivityScenario.launch(SettingsActivity::class.java).use {
+            ActivityScenario.launch<SettingsActivity>(settingsIntent()).use {
                 onView(withId(R.id.settings_draft_size_increase)).perform(scrollTo(), click())
                 assertEquals((draftSize + 1).coerceAtMost(16), preferences.draftFontSize)
                 onView(withId(R.id.settings_draft_size_decrease)).perform(scrollTo(), click())
@@ -362,23 +426,26 @@ class NativeInteractionTest {
 
     @Test fun settingsPairFormUsesTheEnteredCodeAndLabel() {
         api.pairedDevice = null
-        ActivityScenario.launch(SettingsActivity::class.java).use {
-            onView(withId(R.id.settings_pair_code)).perform(scrollTo(), replaceText("ABCDEF"), closeSoftKeyboard())
-            onView(withId(R.id.settings_pair_label)).perform(scrollTo(), replaceText("Fixture paired phone"), closeSoftKeyboard())
-            onView(withId(R.id.settings_pair_button)).perform(scrollTo(), click())
-            assertEquals("Fixture paired phone", fixtureStore.connection.value?.label)
+        val added = addServerThroughActualPairingForm("Fixture paired phone")
+        val record = requireNotNull(app.container.serverRegistry.find(added.serverId))
+        try {
+            assertEquals(added.incarnation, record.credentialIncarnationId)
+            assertEquals("Fixture paired phone", record.activeConnection?.label)
+        } finally {
+            app.container.serverRemovalCoordinator.remove(record)
         }
     }
 
     @Test fun notificationSwitchSendsItsNewValue() {
-        ActivityScenario.launch(SettingsActivity::class.java).use {
+        ActivityScenario.launch<SettingsActivity>(settingsIntent()).use {
             onView(withId(R.id.settings_notify_done_switch)).perform(scrollTo(), click())
             assertEquals(false, api.notifications.done)
         }
     }
 
     @Test fun historySearchNextPreviousAndCloseWork() {
-        ActivityScenario.launch<HistoryActivity>(HistoryActivity.intent(app, PaneAddress(paneId = "fixture:p1"), "Fixture", "shell")).use {
+        ActivityScenario.launch<HistoryActivity>(owner.envelope(NavigationTarget(NavigationTargetKind.HISTORY, subjectId = "fixture:p1"))
+            .putOn(HistoryActivity.intent(app, PaneAddress(paneId = "fixture:p1"), "Fixture", "shell"))).use {
             onView(withId(R.id.history_find_open)).perform(click())
             onView(withId(R.id.history_find_query)).perform(typeText("needle"), closeSoftKeyboard())
             onView(withId(R.id.history_find_next)).check(matches(isEnabled())).perform(click())
@@ -423,7 +490,7 @@ class NativeInteractionTest {
     }
 
     @Test fun notificationSnoozeAndResumeReachTheServer() {
-        ActivityScenario.launch(SettingsActivity::class.java).use {
+        ActivityScenario.launch<SettingsActivity>(settingsIntent()).use {
             onView(withId(R.id.settings_snooze_30)).perform(scrollTo(), click())
             assertTrue(api.snoozedUntil!! > System.currentTimeMillis())
             onView(withId(R.id.settings_snooze_resume)).perform(scrollTo(), click())
@@ -432,7 +499,8 @@ class NativeInteractionTest {
     }
 
     @Test fun updatesCheckCancelAndConfirmHaveDistinctEffects() {
-        ActivityScenario.launch(UpdatesActivity::class.java).use {
+        ActivityScenario.launch<UpdatesActivity>(owner.envelope(NavigationTarget(NavigationTargetKind.UPDATES))
+            .putOn(Intent(app, UpdatesActivity::class.java))).use {
             onView(withId(R.id.updates_check_button)).perform(scrollTo(), click())
             assertEquals(1, api.updateChecks)
             onView(withId(R.id.updates_start_button)).perform(scrollTo(), click())
@@ -446,7 +514,8 @@ class NativeInteractionTest {
     }
 
     @Test fun packNodeOpensDetailsAndCloseReturnsToFormation() {
-        ActivityScenario.launch(PackActivity::class.java).use {
+        ActivityScenario.launch<PackActivity>(owner.envelope(NavigationTarget(NavigationTargetKind.CREW))
+            .putOn(Intent(app, PackActivity::class.java))).use {
             onView(withId(R.id.pack_formation)).perform(androidx.test.espresso.action.GeneralClickAction(
                 androidx.test.espresso.action.Tap.SINGLE,
                 { view ->
@@ -463,8 +532,8 @@ class NativeInteractionTest {
     }
 
     @Test fun spaceSettingsAndReturnAreReachable() {
-        ActivityScenario.launch<SpaceActivity>(SpaceActivity.intent(app,
-            WorkspaceSummary("w1", 1, "Fixture", false, "t1", 1, 1), null)).use {
+        ActivityScenario.launch<SpaceActivity>(owner.envelope(NavigationTarget(NavigationTargetKind.WORKSPACE, workspaceId = "w1"))
+            .putOn(SpaceActivity.intent(app, WorkspaceSummary("w1", 1, "Fixture", false, "t1", 1, 1), null))).use {
             onView(withId(R.id.settings_button)).perform(click())
             onView(withId(R.id.settings_header_title)).check(matches(isDisplayed()))
             pressBack()
@@ -691,7 +760,7 @@ class NativeInteractionTest {
     }
 
     @Test fun newSpaceFormSubmitsItsLabelAndDirectory() {
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use {
             awaitDisplayed(R.id.new_space)
             onView(withId(R.id.new_space)).perform(click())
             onView(withHint(R.string.space_directory_optional)).perform(typeText("/fixture"), closeSoftKeyboard())
@@ -723,7 +792,7 @@ class NativeInteractionTest {
 
     @Test fun newSpaceLongFolderListScrollsToFullyVisibleCreateAndSubmitsOnce() {
         api.folderRecent = (1..8).map { "/fixture/recent-$it" }
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use {
             awaitDisplayed(R.id.new_space)
             onView(withId(R.id.new_space)).perform(click())
             awaitFolderRow("/fixture/recent-8")
@@ -750,8 +819,8 @@ class NativeInteractionTest {
     }
 
     @Test fun newTabCreatesOnceAndOpensItsPane() {
-        ActivityScenario.launch<SpaceActivity>(SpaceActivity.intent(app,
-            WorkspaceSummary("w1", 1, "Fixture", false, "t1", 1, 1), null)).use {
+        ActivityScenario.launch<SpaceActivity>(owner.envelope(NavigationTarget(NavigationTargetKind.WORKSPACE, workspaceId = "w1"))
+            .putOn(SpaceActivity.intent(app, WorkspaceSummary("w1", 1, "Fixture", false, "t1", 1, 1), null))).use {
             onView(withContentDescription(R.string.new_tab)).perform(click())
             assertEquals(1, api.createdTabs)
             onView(withId(R.id.composer_chrome)).check(matches(isDisplayed()))
@@ -760,7 +829,7 @@ class NativeInteractionTest {
 
     @Test fun launcherRowCreatesOnceAndOpensItsPane() {
         NativePreferences(app).dashboardLaunchOpen = true
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use {
             onView(withContentDescription("Launch Fixture launcher")).perform(click())
             assertEquals(listOf("fixture-command"), api.launched)
             onView(withId(R.id.composer_chrome)).check(matches(isDisplayed()))
@@ -768,41 +837,82 @@ class NativeInteractionTest {
     }
 
     @Test fun pairingFormConnectsAndEnablesTheDashboard() {
-        fixtureStore.clear()
-        ActivityScenario.launch(MainActivity::class.java).use {
-            onView(withId(R.id.origin_input)).perform(replaceText("https://interaction.invalid/"), closeSoftKeyboard())
-            onView(withId(R.id.device_label_input)).perform(replaceText("Fixture phone"), closeSoftKeyboard())
-            onView(withId(R.id.pairing_code_input)).perform(typeText("123456"), closeSoftKeyboard())
-            onView(withId(R.id.pair_button)).perform(click())
-            onView(withId(R.id.dashboard_panel)).check(matches(isDisplayed()))
-            assertTrue(fixtureStore.connection.value?.isPaired == true)
+        val added = addServerThroughActualPairingForm("Fixture phone")
+        val record = requireNotNull(app.container.serverRegistry.find(added.serverId))
+        try {
+            assertEquals(added.incarnation, record.credentialIncarnationId)
+            ActivityScenario.launch<DashboardActivity>(
+                ServerNavigationEnvelope(added.serverId, NavigationTarget(NavigationTargetKind.SERVER_HOME), added.incarnation)
+                    .putOn(Intent(app, DashboardActivity::class.java)),
+            ).use {
+                onView(withId(R.id.dashboard_panel)).check(matches(isDisplayed()))
+            }
+        } finally {
+            app.container.serverRemovalCoordinator.remove(record)
         }
     }
 
     @Test fun disconnectCanBeCancelledThenConfirmedWithoutTouchingStoredCredentials() {
-        ActivityScenario.launch(SettingsActivity::class.java).use {
-            onView(withId(R.id.disconnect_button)).perform(scrollTo(), click())
-            pressBack()
-            Thread.sleep(500) // Wait for the sheet dismissal animation before addressing Settings.
-            assertNotNull(fixtureStore.connection.value)
-            onView(withId(R.id.disconnect_button)).perform(scrollTo(), click())
-            onView(org.hamcrest.Matchers.allOf(
-                withText(R.string.settings_disconnect),
-                org.hamcrest.Matchers.not(withId(R.id.disconnect_button)),
-            )).perform(click())
-            onView(withId(R.id.setup_panel)).check(matches(isDisplayed()))
-            assertNull(fixtureStore.connection.value)
+        val original = owner.record()
+        val siblingConnection = Connection(CollieOrigin("https://interaction.invalid/sibling/"), "Sibling fixture", "sibling-only")
+        val siblingId = com.lateapex.collie.domain.ServerId.random()
+        val siblingIncarnation = java.util.UUID.randomUUID().toString()
+        val siblingInsert = app.container.serverRegistry.insert(
+            com.lateapex.collie.domain.SavedServer(siblingId, "Sibling fixture", siblingConnection), siblingIncarnation,
+        ) as? com.lateapex.collie.data.RegistryMutationResult.Committed
+            ?: error("Could not commit the exact sibling fixture")
+        val sibling = requireNotNull(siblingInsert.capture.find(siblingId))
+        val unknownId = com.lateapex.collie.domain.ServerId.random()
+        assertNull(app.container.serverRegistry.find(unknownId))
+        try {
+            ActivityScenario.launch<SettingsActivity>(settingsIntent()).use {
+                onView(withId(R.id.disconnect_button)).perform(scrollTo(), click())
+                pressBack()
+                assertSame(original.activeConnection, owner.record().activeConnection)
+                onView(withId(R.id.disconnect_button)).perform(scrollTo(), click())
+                onView(allOf(withText(R.string.settings_disconnect), org.hamcrest.Matchers.not(withId(R.id.disconnect_button))))
+                    .perform(click())
+                val deadline = android.os.SystemClock.uptimeMillis() + 8000L
+                var current = app.container.serverRegistry.find(owner.serverId)
+                while (current?.credentialIncarnationId != null && android.os.SystemClock.uptimeMillis() < deadline) {
+                    android.os.SystemClock.sleep(50L)
+                    current = app.container.serverRegistry.find(owner.serverId)
+                }
+                assertNotNull("Disconnect keeps the saved metadata row", current)
+                assertEquals("Disconnect preserves the saved friendly name", original.savedServer.friendlyName,
+                    current?.savedServer?.friendlyName)
+                assertNull("The original row must no longer authorize a credential", current?.activeConnection)
+                assertNull("The original credential incarnation must be retired", current?.credentialIncarnationId)
+                assertNull("Retired rows must not retain a bearer", current?.savedServer?.connection?.token)
+                assertSame("The sibling owner's exact credential stays unchanged", siblingConnection,
+                    app.container.serverRegistry.find(siblingId)?.activeConnection)
+                assertNull("An unknown server ID stays unknown", app.container.serverRegistry.find(unknownId))
+                assertTrue("Local disconnect must not remotely revoke a device", api.revoked.isEmpty())
+                onView(withText(R.string.ms030_local_home)).check(matches(isDisplayed()))
+                val cleanup = owner.cleanupDemotedOriginalForTest()
+                assertTrue("Only the exact captured demoted row may be cleaned after its assertions",
+                    cleanup is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
+            }
+        } finally {
+            val currentSibling = app.container.serverRegistry.find(siblingId)
+            if (currentSibling?.credentialIncarnationId == siblingIncarnation && currentSibling.activeConnection === siblingConnection) {
+                app.container.serverRemovalCoordinator.remove(currentSibling)
+            }
         }
     }
 
     @Test fun invalidOriginIsExplainedWithoutLeavingSetup() {
-        fixtureStore.clear()
-        ActivityScenario.launch(MainActivity::class.java).use {
-            onView(withId(R.id.origin_input)).perform(replaceText("http://interaction.invalid/"), closeSoftKeyboard())
-            onView(withId(R.id.connect_button)).perform(click())
-            onView(withId(R.id.error_text)).check(matches(isDisplayed()))
-            onView(withId(R.id.setup_panel)).check(matches(isDisplayed()))
-            assertNull(fixtureStore.connection.value)
+        val navigationRevision = app.container.dashboardNavigation.capture().revision
+        ActivityScenario.launchActivityForResult<ServerPairingActivity>(
+            ServerPairingActivity.addIntent(app, navigationRevision),
+        ).use {
+            onView(withTagValue(equalTo("server-name"))).perform(replaceText("Invalid fixture"), closeSoftKeyboard())
+            onView(withTagValue(equalTo("server-origin"))).perform(replaceText("http://interaction.invalid/"), closeSoftKeyboard())
+            onView(withTagValue(equalTo("device-label"))).perform(replaceText("Fixture phone"), closeSoftKeyboard())
+            onView(withTagValue(equalTo("pairing-code"))).perform(replaceText("123456"), closeSoftKeyboard())
+            onView(withTagValue(equalTo("submit"))).perform(scrollTo(), click())
+            onView(withTagValue(equalTo("status"))).check(matches(allOf(isDisplayed(), withText(containsString("HTTPS")))))
+            onView(withTagValue(equalTo("server-origin"))).check(matches(isDisplayed()))
         }
     }
 
@@ -832,7 +942,7 @@ class NativeInteractionTest {
 
     @Test fun createWorktreeSendsTheEnteredBranch() {
         api.workspace = api.workspace.copy(repoRoot = "/fixture", isWorktree = false)
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use {
             openWorktreeChoices()
             onView(withId(R.id.worktree_branch_input)).perform(typeText("fixture-branch"), closeSoftKeyboard())
             onView(withText(R.string.action_create)).perform(click())
@@ -844,7 +954,7 @@ class NativeInteractionTest {
 
     @Test fun openWorktreeWaitsForConfirmation() {
         api.workspace = api.workspace.copy(repoRoot = "/fixture", isWorktree = false)
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use {
             openWorktreeChoices()
             // The branch field opens the IME; dismiss it before scrolling to the existing-worktree
             // action, exactly as a user does when choosing an existing branch instead of typing.
@@ -857,7 +967,7 @@ class NativeInteractionTest {
     }
 
     @Test fun revokeDeviceRequiresConfirmationAndTargetsTheChosenLabel() {
-        ActivityScenario.launch(SettingsActivity::class.java).use {
+        ActivityScenario.launch<SettingsActivity>(settingsIntent()).use {
             onView(withContentDescription(app.getString(R.string.settings_revoke_title, "Spare fixture"))).perform(scrollTo(), click())
             assertTrue(api.revoked.isEmpty())
             onView(withText(R.string.settings_cancel)).perform(scrollTo(), click())
@@ -897,20 +1007,20 @@ class NativeInteractionTest {
             ServerSummary("lead", "Lead fixture", true, true, "compatible", lastSeenAt = 1),
             ServerSummary("peer", "Peer fixture", false, true, "compatible", lastSeenAt = 1),
         )
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use { scenario ->
             onView(withId(R.id.host_switcher)).perform(click())
             onView(withText("Peer fixture")).perform(click())
-            assertEquals("peer", app.container.repository.selectedScope.value.host)
+            scenario.onActivity { assertEquals("peer", owner.repositoryFor(it).selectedScope.value.host) }
         }
     }
 
     @Test fun sessionPickerChangesTheRequestedScope() {
         api.sessions = listOf(SessionSummary("main", true, true, 0, 0, 0),
             SessionSummary("other", false, true, 0, 0, 0))
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent()).use { scenario ->
             onView(withId(R.id.session_switcher)).perform(click())
             onView(withText("other")).perform(click())
-            assertEquals("other", app.container.repository.selectedScope.value.session)
+            scenario.onActivity { assertEquals("other", owner.repositoryFor(it).selectedScope.value.session) }
         }
     }
 
@@ -1081,7 +1191,7 @@ class NativeInteractionTest {
         val preferences = NativePreferences(app)
         val original = preferences.themeMode
         try {
-            ActivityScenario.launch(SettingsActivity::class.java).use { scenario ->
+            ActivityScenario.launch<SettingsActivity>(settingsIntent()).use { scenario ->
                 onView(withId(R.id.theme_light_button)).perform(click())
                 scenario.onActivity {
                     assertEquals(android.content.res.Configuration.UI_MODE_NIGHT_NO,

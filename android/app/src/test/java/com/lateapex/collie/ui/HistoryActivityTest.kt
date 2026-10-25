@@ -14,6 +14,7 @@ import android.text.Spanned
 import android.text.style.BackgroundColorSpan
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.R
+import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.domain.PaneAddress
 import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.TranscriptEntry
@@ -35,13 +36,15 @@ import org.robolectric.android.controller.ActivityController
 
 @RunWith(RobolectricTestRunner::class)
 class HistoryActivityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test
     fun retainedHistoryImagesWaitForAnAdmittedReadAndRecoverForTheSameTurn() {
         val app = ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>()
-        val originalRepository = app.container.repository
-        val originalLoader = app.container.imageLoader
-        val repoField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val loaderField = app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }
         val store = object : com.lateapex.collie.data.ConnectionStore {
             override val connection = kotlinx.coroutines.flow.MutableStateFlow<com.lateapex.collie.domain.Connection?>(
                 com.lateapex.collie.domain.Connection(com.lateapex.collie.domain.CollieOrigin("https://history.fixture/"), "history", "token"))
@@ -54,7 +57,7 @@ class HistoryActivityTest {
         val inline = "data:image/png;base64," + Base64.encodeToString(png, Base64.NO_WRAP)
         var historyCalls = 0
         var responsePage: com.lateapex.collie.network.PaneHistoryResponse? = null
-        val api = object : com.lateapex.collie.network.CollieApi by app.container.api {
+        val api = object : com.lateapex.collie.network.CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun history(
                 connection: com.lateapex.collie.domain.Connection,
                 address: PaneAddress,
@@ -80,14 +83,15 @@ class HistoryActivityTest {
                 return com.lateapex.collie.network.ApiResult.Success(page, 200)
             }
         }
-        val repository = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
-        val loader = com.lateapex.collie.data.ScopedImageLoader(repository)
-        repoField.set(app.container, repository)
-        loaderField.set(app.container, loader)
+        val responseFixture = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
+        val owner = legacyActivityFixture.installRepository(responseFixture)
+        responseFixture.dispose()
         val controller = Robolectric.buildActivity(
             HistoryActivity::class.java,
             HistoryActivity.intent(app, PaneAddress(Scope("peer", "work"), "pane"), "Pane", "codex"),
-        ).create().start().resume()
+        ).create()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
+        controller.start().resume()
         try {
             var activity = controller.get()
             val deadline = System.currentTimeMillis() + 5_000
@@ -177,9 +181,6 @@ class HistoryActivityTest {
             assertNull("window attachment and decode are covered by the visible host tests", (recovered!!.getChildAt(0) as android.widget.ImageView).drawable)
         } finally {
             controller.pause().stop().destroy()
-            loader.close()
-            repoField.set(app.container, originalRepository)
-            loaderField.set(app.container, originalLoader)
         }
     }
 
@@ -216,10 +217,6 @@ class HistoryActivityTest {
         expectedFailure: (HistoryActivity) -> String,
     ) {
         val app = ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>()
-        val originalRepository = app.container.repository
-        val originalLoader = app.container.imageLoader
-        val repoField = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val loaderField = app.container.javaClass.getDeclaredField("imageLoader").apply { isAccessible = true }
         val store = object : com.lateapex.collie.data.ConnectionStore {
             override val connection = kotlinx.coroutines.flow.MutableStateFlow<com.lateapex.collie.domain.Connection?>(
                 com.lateapex.collie.domain.Connection(
@@ -264,7 +261,7 @@ class HistoryActivityTest {
         )
         val beforeRequests = mutableListOf<String?>()
         var historyCalls = 0
-        val api = object : com.lateapex.collie.network.CollieApi by app.container.api {
+        val api = object : com.lateapex.collie.network.CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun history(
                 connection: com.lateapex.collie.domain.Connection,
                 address: PaneAddress,
@@ -277,14 +274,15 @@ class HistoryActivityTest {
                 return responses.removeAt(0)
             }
         }
-        val repository = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
-        val loader = com.lateapex.collie.data.ScopedImageLoader(repository)
-        repoField.set(app.container, repository)
-        loaderField.set(app.container, loader)
+        val responseFixture = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
+        val owner = legacyActivityFixture.installRepository(responseFixture)
+        responseFixture.dispose()
         val controller = Robolectric.buildActivity(
             HistoryActivity::class.java,
             HistoryActivity.intent(app, PaneAddress(Scope("peer", "work"), "pane"), "Pane", "codex"),
-        ).create().start().resume()
+        ).create()
+        val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
+        controller.start().resume()
         try {
             val initialDeadline = System.currentTimeMillis() + 5_000
             while (historyCalls < 1 && System.currentTimeMillis() < initialDeadline) {
@@ -370,9 +368,6 @@ class HistoryActivityTest {
                 activity.findViewById<View>(R.id.history_progress).visibility == View.VISIBLE)
         } finally {
             controller.pause().stop().destroy()
-            loader.close()
-            repoField.set(app.container, originalRepository)
-            loaderField.set(app.container, originalLoader)
         }
     }
 
@@ -381,11 +376,11 @@ class HistoryActivityTest {
         val app = ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>()
         val store = object : com.lateapex.collie.data.ConnectionStore {
             override val connection = kotlinx.coroutines.flow.MutableStateFlow<com.lateapex.collie.domain.Connection?>(
-                com.lateapex.collie.domain.Connection(com.lateapex.collie.domain.CollieOrigin("https://history.fixture/"), "history", null))
+                com.lateapex.collie.domain.Connection(com.lateapex.collie.domain.CollieOrigin("https://history.fixture/"), "history", "paired-history-fixture-token"))
             override fun save(connection: com.lateapex.collie.domain.Connection) { this.connection.value = connection }
             override fun clear() { connection.value = null }
         }
-        val api = object : com.lateapex.collie.network.CollieApi by app.container.api {
+        val api = object : com.lateapex.collie.network.CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun history(connection: com.lateapex.collie.domain.Connection,
                 address: PaneAddress, limit: Int, before: String?, etag: String?) =
                 com.lateapex.collie.network.ApiResult.Success(
@@ -393,19 +388,26 @@ class HistoryActivityTest {
                         TranscriptEntry("secret-turn", "2026-01-01T00:00:00Z", "user", listOf(TranscriptPart("text", text = "sensitive body"))))), 200)
         }
         val repository = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
-        val original = app.container.repository
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        field.set(app.container, repository)
-        val controller = Robolectric.buildActivity(HistoryActivity::class.java,
-            HistoryActivity.intent(app, PaneAddress(Scope(), "w1:p1"), "Pane", "codex"))
-            .create().start().resume()
+        val owner = legacyActivityFixture.installRepository(repository)
+        repository.dispose()
+        val address = PaneAddress(Scope(), "w1:p1")
+        val intent = HistoryActivity.intent(app, address, "Pane", "codex")
+        owner.envelope(NavigationTarget(NavigationTargetKind.HISTORY, address.scope, subjectId = address.paneId)).putOn(intent)
+        val controller = Robolectric.buildActivity(HistoryActivity::class.java, intent).create()
+        val actualRepository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, controller.get())
+        controller.start().resume()
         try {
             shadowOf(Looper.getMainLooper()).idle()
             assertFalse(controller.get().isFinishing)
+            awaitHistoryUi("The real original history response is rendered before saving its retained copy") {
+                val entries = HistoryActivity::class.java.getDeclaredField("entries").apply { isAccessible = true }
+                    .get(controller.get()) as List<*>
+                entries.isNotEmpty()
+            }
             controller.saveInstanceState(android.os.Bundle())
             val retained = androidx.lifecycle.ViewModelProvider(controller.get())[HistoryReaderViewModel::class.java]
             assertTrue(retained.state?.entries?.isNotEmpty() == true)
-            kotlinx.coroutines.runBlocking { repository.disconnect() }
+            legacyActivityFixture.owner.remove()
             assertEquals(null, retained.state)
             assertEquals(null, retained.connection)
             assertEquals("", retained.findQuery)
@@ -413,7 +415,6 @@ class HistoryActivityTest {
             assertTrue(controller.get().isFinishing)
         } finally {
             controller.pause().stop().destroy()
-            field.set(app.container, original)
         }
     }
 
@@ -425,7 +426,12 @@ class HistoryActivityTest {
             Intent(context, HistoryActivity::class.java),
         ).create().get()
 
-        assertTrue(activity.isFinishing)
+        val unavailable = activity.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0) as TextView
+        assertEquals(activity.getString(R.string.server_destination_unavailable), unavailable.text.toString())
+        val destination = ActivityServerDestination.retain(activity, (activity.application as CollieApplication).container)
+        assertFalse("an unscoped launch cannot acquire a server lane", destination.hasLane)
+        val retainedReader = HistoryActivity::class.java.getDeclaredField("retainedReader").apply { isAccessible = true }
+        assertEquals("the unscoped refusal did not initialize the retained transcript reader", null, retainedReader.get(activity))
         assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
     }
 
@@ -520,42 +526,58 @@ class HistoryActivityTest {
     @Test
     fun rendersNewestSixtyThenGrowsTheInMemoryWindowByOneHundredTwenty() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val activity = Robolectric.buildActivity(
-            HistoryActivity::class.java,
-            HistoryActivity.intent(context, PaneAddress(Scope(), "w1:p1"), "Pane", "codex"),
-        ).create().get()
-        val values = (1..200).map { index ->
-            TranscriptEntry(
-                uuid = "u$index",
-                ts = "2026-01-01T00:00:00Z",
-                role = if (index % 2 == 0) "user" else "assistant",
-                parts = listOf(TranscriptPart(kind = "text", text = "message $index")),
-            )
-        }
-        HistoryActivity::class.java.getDeclaredField("entries").apply {
-            isAccessible = true
-            set(activity, values)
-        }
-        HistoryActivity::class.java.getDeclaredField("total").apply {
-            isAccessible = true
-            setInt(activity, values.size)
-        }
-        HistoryActivity::class.java.getDeclaredMethod("renderEntries").apply {
-            isAccessible = true
-            invoke(activity)
-        }
+        val app = context.applicationContext as CollieApplication
+        val address = PaneAddress(Scope(), "w1:p1")
+        val connection = com.lateapex.collie.domain.Connection(
+            com.lateapex.collie.domain.CollieOrigin("https://history-pagination.fixture/"), "fixture", "paired-history-pagination-token",
+        )
+        val owner = LegacyFixtureDependencies.captureOwner(app.container, connection, com.lateapex.collie.network.UnavailableFixtureApi)
+        val intent = HistoryActivity.intent(context, address, "Pane", "codex")
+        owner.envelope(NavigationTarget(NavigationTargetKind.HISTORY, address.scope, subjectId = address.paneId)).putOn(intent)
+        val controller = Robolectric.buildActivity(HistoryActivity::class.java, intent).create().start().resume()
+        val activity = controller.get()
+        try {
+            // Settle the real unavailable response before inserting view-only pagination values;
+            // an in-flight read keeps growUpward disabled and may overwrite the rendered fixture.
+            awaitHistoryUi("The actual initial history request settles before exercising view pagination") {
+                !HistoryActivity::class.java.getDeclaredField("loading").apply { isAccessible = true }.getBoolean(activity)
+            }
+            val values = (1..200).map { index ->
+                TranscriptEntry(
+                    uuid = "u$index",
+                    ts = "2026-01-01T00:00:00Z",
+                    role = if (index % 2 == 0) "user" else "assistant",
+                    parts = listOf(TranscriptPart(kind = "text", text = "message $index")),
+                )
+            }
+            HistoryActivity::class.java.getDeclaredField("entries").apply {
+                isAccessible = true
+                set(activity, values)
+            }
+            HistoryActivity::class.java.getDeclaredField("total").apply {
+                isAccessible = true
+                setInt(activity, values.size)
+            }
+            HistoryActivity::class.java.getDeclaredMethod("renderEntries").apply {
+                isAccessible = true
+                invoke(activity)
+            }
 
-        assertEquals("60/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
-        HistoryActivity::class.java.getDeclaredMethod("growUpward").apply {
-            isAccessible = true
-            invoke(activity)
+            assertEquals("60/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
+            HistoryActivity::class.java.getDeclaredMethod("growUpward").apply {
+                isAccessible = true
+                invoke(activity)
+            }
+            assertEquals("180/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
+            HistoryActivity::class.java.getDeclaredMethod("growUpward").apply {
+                isAccessible = true
+                invoke(activity)
+            }
+            assertEquals("200/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
+        } finally {
+            controller.pause().stop().destroy()
+            runCatching { owner.remove() }
         }
-        assertEquals("180/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
-        HistoryActivity::class.java.getDeclaredMethod("growUpward").apply {
-            isAccessible = true
-            invoke(activity)
-        }
-        assertEquals("200/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
     }
 
     @Test
@@ -771,4 +793,15 @@ private fun ActivityController<HistoryActivity>.recreateForTestWithoutVisibleFra
         Configuration.ORIENTATION_LANDSCAPE
     }
     configurationChange(configuration)
+
+
 }
+
+private fun awaitHistoryUi(message: String, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition() && System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+        assertTrue(message, condition())
+    }

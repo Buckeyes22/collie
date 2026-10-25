@@ -29,17 +29,18 @@ class LinkImportActivity : AppCompatActivity() {
     private lateinit var input: EditText
     private lateinit var status: TextView
     private lateinit var continueButton: MaterialButton
-    private var retirement: AutoCloseable? = null
+    private var retirements = emptyList<AutoCloseable>()
     private var decodeJob: Job? = null
     private var generation = 0L
     private var qrRequestActive = false
     private var clearingInput = false
+    private var confirmationTransferred = false
+    private var restoredWithoutProcessWitness = false
     @androidx.annotation.VisibleForTesting internal var qrDecoderForTests: (suspend (android.net.Uri) -> String)? = null
     private val qrPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val original = owner
-        val admitted = qrRequestActive && original?.current(app) == true && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        val admitted = qrRequestActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         qrRequestActive = false
-        if (uri != null && admitted && original != null) {
+        if (uri != null && admitted) {
             val ticket = ++generation
             status.setText(R.string.link_import_loading_qr)
             decodeJob?.cancel()
@@ -50,8 +51,7 @@ class LinkImportActivity : AppCompatActivity() {
                 }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { null }
-                if (ticket == generation && original === owner && original.current(app) &&
-                    lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                if (ticket == generation && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                     if (raw == null) refuse() else review(raw)
                 }
             }
@@ -62,12 +62,13 @@ class LinkImportActivity : AppCompatActivity() {
         // Never allow incoming raw data/extras to enter view state or a recreation bundle.
         intent.data = null
         intent.clipData = null
-        val incoming = LinkImportHandoff.consumePreview(intent, app)
+        val incoming = LinkImportHandoff.consumePreview(intent, app, taskId)
         intent.replaceExtras(Bundle())
+        restoredWithoutProcessWitness = savedInstanceState != null && incoming == null
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.prepareEdgeToEdgeContent()
-        owner = incoming?.owner ?: LinkImportOwner.capture(app)
+        owner = incoming?.owner
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val padding = dp(16); setPadding(padding, padding, padding, padding)
@@ -85,7 +86,7 @@ class LinkImportActivity : AppCompatActivity() {
         root.addView(status, row())
         root.addView(button(R.string.link_import_paste_review, R.id.link_import_review) { review(input.text.toString()) }, row())
         root.addView(button(R.string.link_import_choose_qr, R.id.link_import_qr) {
-            if (owner?.current(app) != true) { expire(); return@button }
+            releaseOwner()
             clearPreview()
             qrRequestActive = true
             qrPicker.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
@@ -94,6 +95,7 @@ class LinkImportActivity : AppCompatActivity() {
         input.doAfterTextChanged {
             if (!clearingInput) {
                 ++generation; decodeJob?.cancel(); prepared = null
+                releaseOwner()
                 continueButton.isEnabled = false; status.text = ""
             }
         }
@@ -103,37 +105,76 @@ class LinkImportActivity : AppCompatActivity() {
         setContentView(scroll)
         window.applySafeContentInsets(scroll)
         root.applyAppTypeface()
-        retirement = app.container.repository.onReadContextRetired {
-            runOnUiThread { owner = null; qrRequestActive = false; expire() }
+        if (savedInstanceState == null && incoming != null) {
+            val original = incoming.owner ?: LinkImportOwner.captureFor(app, incoming.candidate, this)
+            if (original == null) refuse()
+            else {
+                owner = original
+                watchOwner(original)
+                present(LinkImportHandoff.Prepared(incoming.candidate, original))
+            }
         }
-        if (savedInstanceState == null && incoming != null) present(incoming)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (restoredWithoutProcessWitness) {
+            restoredWithoutProcessWitness = false
+            expire()
+        } else owner?.let { if (!it.current(app, taskId)) expire() }
     }
 
     private fun review(raw: String) {
-        val original = owner
+        releaseOwner()
         clearPreview()
-        if (original?.current(app) != true) { expire(); return }
-        val candidate = LinkImportCoordinator.parse(raw, original.connection)
-        if (candidate == null) refuse() else present(LinkImportHandoff.Prepared(candidate, original))
+        val candidate = LinkImportCoordinator.parseExternal(raw)
+        if (candidate == null) { refuse(); return }
+        val captured = LinkImportOwner.captureFor(app, candidate, this)
+        if (captured == null) { refuse(); return }
+        owner = captured
+        watchOwner(captured)
+        present(LinkImportHandoff.Prepared(candidate, captured))
     }
 
     private fun present(value: LinkImportHandoff.Prepared) {
-        if (!value.owner.current(app)) { expire(); return }
+        val original = value.owner
+        if (original == null || !original.current(app, taskId)) { expire(); return }
         prepared = value
-        status.text = getString(when (value.candidate) {
-            is LinkImportCoordinator.Candidate.Pairing -> R.string.link_import_ready_pairing
-            is LinkImportCoordinator.Candidate.Navigation -> R.string.link_import_ready_navigation
-        }, value.candidate.origin.value)
+        status.text = when {
+            original.isUnknownEndpoint && value.candidate is LinkImportCoordinator.Candidate.Navigation ->
+                getString(R.string.link_import_unknown_navigation, value.candidate.origin.value)
+            original.isUnknownEndpoint && value.candidate is LinkImportCoordinator.Candidate.Pairing ->
+                getString(R.string.link_import_unknown_pairing, value.candidate.origin.value)
+            !original.routableSavedOwner -> getString(
+                R.string.link_import_unavailable_owner,
+                original.displayName ?: getString(R.string.link_import_saved_server_fallback),
+                value.candidate.origin.value,
+            )
+            else -> getString(when (value.candidate) {
+                is LinkImportCoordinator.Candidate.Pairing -> R.string.link_import_ready_pairing
+                is LinkImportCoordinator.Candidate.Navigation -> R.string.link_import_ready_navigation
+            }, original.displayName?.let { "$it · ${value.candidate.origin.value}" } ?: value.candidate.origin.value)
+        }
         continueButton.isEnabled = true
     }
 
     private fun continueImport() {
         val value = prepared ?: return
-        if (!value.owner.current(app)) { expire(); return }
-        val id = LinkImportHandoff.putConfirmed(value)
+        val original = value.owner
+        if (original == null || !original.current(app, taskId)) { expire(); return }
+        // Pairing/save navigation must retain the exact state observed when the user confirms.
+        // A later DashboardActivity or pairing Activity must never sample another task's selection.
+        val navigationRevision = if (app.container.savedServerManagementEnabled) {
+            runCatching { app.container.dashboardNavigation.capture() }
+                .getOrNull()?.takeIf { it.initializationId != null && it.revision >= 1 }?.revision
+        } else null
+        if (app.container.savedServerManagementEnabled && navigationRevision == null) { expire(); return }
+        confirmationTransferred = true
+        val id = LinkImportHandoff.putConfirmed(
+            LinkImportHandoff.Prepared(value.candidate, original, navigationRevision), taskId)
         clearPreview()
-        try { startActivity(Intent(this, MainActivity::class.java).putExtra(LinkImportHandoff.EXTRA_ID, id)); finish() }
-        catch (_: RuntimeException) { LinkImportHandoff.remove(id); expire() }
+        try { startActivity(Intent(this, DashboardActivity::class.java).putExtra(LinkImportHandoff.EXTRA_ID, id)); finish() }
+        catch (_: RuntimeException) { confirmationTransferred = false; LinkImportHandoff.remove(id); expire() }
     }
 
     private fun clearPreview() {
@@ -145,10 +186,37 @@ class LinkImportActivity : AppCompatActivity() {
         if (::continueButton.isInitialized) continueButton.isEnabled = false
     }
     private fun refuse() { clearPreview(); status.setText(R.string.link_import_refused) }
-    private fun expire() { ++generation; decodeJob?.cancel(); clearPreview(); if (::status.isInitialized) status.setText(R.string.link_import_expired) }
+    private fun watchOwner(value: LinkImportOwner) {
+        retirements.forEach { runCatching { it.close() } }
+        retirements = value.observeRetirement(app) {
+            // The committed publisher may be retiring a stopped window. Acknowledge the
+            // original copy's wipe before its retirement callback returns, and recheck the
+            // owner on Main so a queued A cleanup cannot erase a newly reviewed B preview.
+            withMainCustodyAck { if (owner === value) { qrRequestActive = false; expire() } }
+        }
+    }
+    private fun releaseOwner() {
+        owner?.release(); owner = null
+        retirements.forEach { runCatching { it.close() } }
+        retirements = emptyList()
+    }
+    private fun expire() { ++generation; decodeJob?.cancel(); clearPreview(); releaseOwner(); if (::status.isInitialized) status.setText(R.string.link_import_expired) }
 
-    override fun onStop() { ++generation; decodeJob?.cancel(); clearPreview(); super.onStop() }
-    override fun onDestroy() { qrRequestActive = false; retirement?.close(); retirement = null; decodeJob?.cancel(); clearPreview(); super.onDestroy() }
+    override fun onStop() {
+        ++generation; decodeJob?.cancel(); clearPreview()
+        if (!confirmationTransferred && !qrRequestActive) releaseOwner()
+        super.onStop()
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // A pasted link may contain a one-time pairing code. Its preview is process-only custody.
+        outState.clear()
+    }
+    override fun onDestroy() {
+        qrRequestActive = false; retirements.forEach { runCatching { it.close() } }; retirements = emptyList(); decodeJob?.cancel(); clearPreview()
+        if (!confirmationTransferred) releaseOwner()
+        super.onDestroy()
+    }
 
     private fun button(text: Int, viewId: Int, action: () -> Unit) = MaterialButton(this).apply {
         id = viewId; setText(text); isAllCaps = false; minHeight = dp(48); setOnClickListener { action() }

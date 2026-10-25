@@ -551,7 +551,7 @@ class MachinesViewModelTest {
         return CollieRepository(api, store, OriginValidator(), machineRuleAttemptStore = attempts)
     }
 
-    private fun fakeApi(app: CollieApplication): FakeApi = FakeApi(app.container.api)
+    private fun fakeApi(app: CollieApplication): FakeApi = FakeApi(com.lateapex.collie.network.UnavailableFixtureApi)
 
     private companion object {
         const val MACHINE_TEST_CONNECTION_INCARNATION = "11111111-2222-3333-4444-555555555555"

@@ -24,6 +24,7 @@ import com.google.android.material.button.MaterialButton
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.data.DeviceWriteAuthorization
+import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.network.ApiResult
 import com.lateapex.collie.network.PreflightCheck
 import com.lateapex.collie.network.UpdateCheckResponse
@@ -34,7 +35,14 @@ import kotlinx.coroutines.launch
 
 /** Native `/settings/updates`, kept structurally equivalent to the web CheckControl + UpdateCard. */
 class UpdatesActivity : AppCompatActivity() {
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
+    /** Device-wide endpoints still use the exact actor captured by this screen's destination lane. */
+    private var expectedContext: ScopedReadContext? = null
+    private var authorityRegistration: AutoCloseable? = null
+    private var presentationEpoch = 0L
+    private var retired = false
+    private var stopped = false
     private lateinit var checkDescription: TextView
     private lateinit var checkResult: TextView
     private lateinit var checkButton: MaterialButton
@@ -76,6 +84,12 @@ class UpdatesActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!destination.available || destination.target?.kind?.let { it !in setOf(NavigationTargetKind.SERVER_SETTINGS, NavigationTargetKind.UPDATES) } == true) {
+            destination.showUnavailable(this)
+            return
+        }
+        expectedContext = repository.readContext()
+        if (expectedContext == null) { destination.showUnavailable(this); return }
         window.prepareEdgeToEdgeContent()
 
         val root = FrameLayout(this).apply {
@@ -107,6 +121,12 @@ class UpdatesActivity : AppCompatActivity() {
         setContentView(root)
         window.applySafeContentInsets(root)
         root.applyAppTypeface()
+        authorityRegistration = repository.onReadContextRetired { event ->
+            if (event.retiresReadActor) withRetirementOnMain(event, { expectedContext }) {
+                retired = true
+                wipePresentation()
+            }
+        }
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -118,6 +138,77 @@ class UpdatesActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onStop() {
+        withMainCustodyAck {
+            stopped = true
+            presentationEpoch++
+            wipePresentation()
+        }
+        super.onStop()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        stopped = false
+        if (expectedContext?.let(repository::isCurrent) != true) {
+            retired = true
+            wipePresentation()
+        }
+    }
+
+    override fun onDestroy() {
+        authorityRegistration?.close()
+        authorityRegistration = null
+        super.onDestroy()
+    }
+
+    private fun wipePresentation() {
+        presentationEpoch++
+        latestState = null
+        standbyRun = null
+        checking = false
+        checkFailed = false
+        dismissalPending = null
+        remindPending = false
+        dismissalError = null
+        remindError = null
+        actionError = null
+        confirmationAction = null
+        preflightOpen = false
+        preflightInitialized = false
+        logOpen = false
+        if (!::status.isInitialized) return
+        status.text = getString(R.string.unavailable)
+        checkDescription.text = getString(R.string.updates_native_check_prompt)
+        checkResult.text = ""
+        wipePluginViews(runSection)
+        wipePluginViews(peers)
+        runSection.visibility = View.GONE
+        peers.visibility = View.GONE
+        checks.visibility = View.GONE
+        wipePluginViews(preflightBody)
+        actions.visibility = View.GONE
+        standardActions.visibility = View.GONE
+        confirmation.visibility = View.GONE
+        confirmationBody.text = ""
+        confirmationTitle.text = ""
+        confirmationConfirm.text = ""
+        error.text = ""
+        error.visibility = View.GONE
+        blockedReason.text = ""
+        blockedReason.visibility = View.GONE
+        start.isEnabled = false
+        start.text = ""
+        major.isEnabled = false
+        major.text = ""
+        remind.isEnabled = false
+        dismissOffer.isEnabled = false
+        dismissOffer.text = ""
+        dismissCrew.isEnabled = false
+        dismissCrew.text = ""
+        checkButton.isEnabled = false
     }
 
     private fun checkControl(): View = card().apply {
@@ -281,16 +372,23 @@ class UpdatesActivity : AppCompatActivity() {
 
     private suspend fun load() {
         if (busy || checking || dismissalPending != null || remindPending) return
-        if (repository.deviceWriteAuthorization.value == DeviceWriteAuthorization.UNVERIFIED) repository.snapshot()
-        when (val result = repository.updateState()) {
+        val actor = expectedContext ?: return
+        val epoch = presentationEpoch
+        if (!isPresentationCurrent(actor, epoch)) return
+        if (repository.deviceWriteAuthorization.value == DeviceWriteAuthorization.UNVERIFIED) repository.snapshot(expectedContext = actor)
+        if (!isPresentationCurrent(actor, epoch)) return
+        val result = repository.updateState(actor)
+        if (!isPresentationCurrent(actor, epoch)) return
+        when (result) {
             is ApiResult.Success -> render(withRetainedRun(result.value))
-            is ApiResult.Failure -> when (val standby = repository.standbyUpdate()) {
+            is ApiResult.Failure -> when (val standby = repository.standbyUpdate(actor)) {
                 is ApiResult.Success -> {
+                    if (!isPresentationCurrent(actor, epoch)) return
                     val standbyRun = standby.value.activeRunOrNull()
                     if (standbyRun != null) renderStandby(standbyRun)
                     else if (!UpdateNativePresentation.hasActiveRun(latestState)) showLoadError(result)
                 }
-                is ApiResult.Failure -> if (!UpdateNativePresentation.hasActiveRun(latestState)) showLoadError(result)
+                is ApiResult.Failure -> if (isPresentationCurrent(actor, epoch) && !UpdateNativePresentation.hasActiveRun(latestState)) showLoadError(result)
                 is ApiResult.NotModified -> Unit
             }
             is ApiResult.NotModified -> Unit
@@ -385,7 +483,7 @@ class UpdatesActivity : AppCompatActivity() {
     }
 
     private fun renderPeers(value: UpdateCheckResponse) {
-        peers.removeAllViews()
+        wipePluginViews(peers)
         val rows = UpdateNativePresentation.peerRows(
             value.crew.orEmpty(),
             UpdateNativePresentation.peerLegs(value),
@@ -420,7 +518,7 @@ class UpdatesActivity : AppCompatActivity() {
     }
 
     private fun renderPreflight(value: UpdateCheckResponse?) {
-        preflightBody.removeAllViews()
+        wipePluginViews(preflightBody)
         val rows = value?.preflight?.checks.orEmpty()
         val running = value?.run?.state in UpdateNativePresentation.activeStates
         checks.visibility = if (running || rows.isEmpty()) View.GONE else View.VISIBLE
@@ -465,7 +563,7 @@ class UpdatesActivity : AppCompatActivity() {
     }
 
     private fun renderRun(run: UpdateRun?) {
-        runSection.removeAllViews()
+        wipePluginViews(runSection)
         runSection.visibility = if (run == null) View.GONE else View.VISIBLE
         if (run == null) return
         val active = run.state in UpdateNativePresentation.activeStates
@@ -588,16 +686,22 @@ class UpdatesActivity : AppCompatActivity() {
 
     private fun checkNow() {
         if (checking) return
+        val actor = expectedContext ?: return
+        val epoch = presentationEpoch
+        if (!isPresentationCurrent(actor, epoch)) return
         checking = true
         checkFailed = false
         latestState?.let(::renderCheckControl)
         val prior = latestState?.checkedAt
         lifecycleScope.launch {
-            when (val result = repository.checkForUpdates()) {
+            val result = repository.checkForUpdates(actor)
+            if (!isPresentationCurrent(actor, epoch)) return@launch
+            when (result) {
                 is ApiResult.Success -> checkFailed = result.value.checkedAt == null || result.value.checkedAt == prior
                 is ApiResult.Failure -> checkFailed = true
                 is ApiResult.NotModified -> checkFailed = true
             }
+            if (!isPresentationCurrent(actor, epoch)) return@launch
             checking = false
             load()
             latestState?.let(::renderCheckControl)
@@ -605,6 +709,9 @@ class UpdatesActivity : AppCompatActivity() {
     }
 
     private fun dismiss(version: String, scope: UpdateDismissalScope) {
+        val actor = expectedContext ?: return
+        val epoch = presentationEpoch
+        if (!isPresentationCurrent(actor, epoch)) return
         if (version.isBlank() || dismissalPending != null || UpdateNativePresentation.hasActiveRun(latestState)) return
         val current = latestState ?: return
         val expected = when (scope) {
@@ -617,7 +724,8 @@ class UpdatesActivity : AppCompatActivity() {
         latestState?.let(::renderActions)
         lifecycleScope.launch {
             val state = latestState
-            val result = repository.dismissUpdate(version, scope)
+            val result = repository.dismissUpdate(version, scope, actor)
+            if (!isPresentationCurrent(actor, epoch)) return@launch
             if (state != null) {
                 val reconciled = UpdateNativePresentation.reconcileDismissal(state, version, scope, result)
                 latestState = reconciled.state
@@ -639,12 +747,16 @@ class UpdatesActivity : AppCompatActivity() {
     }
 
     private fun snooze() {
+        val actor = expectedContext ?: return
+        val epoch = presentationEpoch
+        if (!isPresentationCurrent(actor, epoch)) return
         if (remindPending) return
         remindPending = true
         remindError = null
         latestState?.let(::renderActions)
         lifecycleScope.launch {
-            val result = repository.snoozeUpdate()
+            val result = repository.snoozeUpdate(actor)
+            if (!isPresentationCurrent(actor, epoch)) return@launch
             remindPending = false
             if (result !is ApiResult.Success) remindError = getString(R.string.updates_native_remind_failed)
             latestState?.let(::renderActions)
@@ -699,8 +811,10 @@ class UpdatesActivity : AppCompatActivity() {
     }
 
     internal fun showConfirmation(title: String, message: String, actionLabel: String, action: () -> Unit) {
+        val actor = expectedContext ?: return
+        if (!isPresentationCurrent(actor, presentationEpoch)) return
         confirmationTitle.text = title
-        confirmationBody.text = message
+        confirmationBody.text = listOfNotNull(destination.ownerDisplayName, message).joinToString("\n")
         confirmationConfirm.text = actionLabel
         confirmationConfirm.isEnabled = true
         confirmationCancel.isEnabled = true
@@ -713,6 +827,9 @@ class UpdatesActivity : AppCompatActivity() {
     }
 
     private fun begin(target: String, major: Boolean, peersOnly: Boolean) {
+        val actor = expectedContext ?: return
+        val epoch = presentationEpoch
+        if (!isPresentationCurrent(actor, epoch)) return
         if (busy) return
         confirmationAction = null
         busy = true
@@ -722,7 +839,13 @@ class UpdatesActivity : AppCompatActivity() {
         error.text = getString(R.string.updates_starting)
         error.visibility = View.VISIBLE
         lifecycleScope.launch {
-            when (val result = repository.startUpdate(target, major, peersOnly)) {
+            val result = repository.startUpdate(target, major, peersOnly, actor)
+            if (!isPresentationCurrent(actor, epoch)) {
+                busy = false
+                if (!retired && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && repository.isCurrent(actor)) load()
+                return@launch
+            }
+            when (result) {
                 is ApiResult.Success -> {
                     actionError = null
                     result.value.run?.let(::renderStandby)
@@ -741,6 +864,10 @@ class UpdatesActivity : AppCompatActivity() {
         }
     }
 
+    private fun isPresentationCurrent(actor: ScopedReadContext, epoch: Long): Boolean =
+        !retired && !stopped && epoch == presentationEpoch &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && expectedContext === actor && repository.isCurrent(actor)
+
     private fun header(): View = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(16), 0, dp(8), 0)
@@ -752,14 +879,14 @@ class UpdatesActivity : AppCompatActivity() {
             contentDescription = getString(R.string.updates_native_back)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setOnClickListener {
-                startActivity(Intent(this@UpdatesActivity, SettingsActivity::class.java).apply {
+                startActivity(destination.putOn(Intent(this@UpdatesActivity, SettingsActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                })
+                }, NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, destination.target?.scope ?: com.lateapex.collie.domain.Scope())))
                 finish()
             }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
         addView(CollieHeadingTextView(this@UpdatesActivity).apply {
-            setText(R.string.updates_title)
+            text = listOfNotNull(destination.ownerDisplayName, getString(R.string.updates_title)).joinToString(" · ")
             textSize = 18f
             setTextColor(color(R.color.collie_foreground))
             setPadding(dp(8), 0, 0, 0)

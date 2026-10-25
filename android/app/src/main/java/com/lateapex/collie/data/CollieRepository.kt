@@ -134,6 +134,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -182,7 +184,8 @@ class CollieRepository(
     private val machineRuleAttemptStore: MachineRuleAttemptStore? = null,
 
     val offlineContentStore: OfflineContentStore? = null,
-) {
+    private val ownerAdmissionCoordinator: OwnerAdmissionCoordinator? = null,
+) : AutoCloseable {
     private companion object {
         const val OUTCOME_UNKNOWN_CODE = "launch.outcome_unknown"
         val PRE_DISPATCH_REFUSAL_CODES = setOf(
@@ -217,6 +220,14 @@ class CollieRepository(
         )
     }
 
+    val laneId: LaneId = LaneId.create()
+    private val disposed = AtomicBoolean(false)
+    private val disposalRunning = AtomicBoolean(false)
+    private var ownerAdmissionRegistration: AutoCloseable? = null
+    // Original cleanup obligations survive failed callbacks and lane disposal. Access under admission.
+    private val ownerCleanupTasks = mutableMapOf<String, OwnerCleanupTask>()
+    private var disposalRetirement: DisposalRetirement? = null
+
     val connection: StateFlow<Connection?> = connectionStore.connection
 
     private val mutableDeviceWriteAuthorization = MutableStateFlow(DeviceWriteAuthorization.UNVERIFIED)
@@ -226,7 +237,7 @@ class CollieRepository(
         mutableDeviceWriteAuthorization.asStateFlow()
 
     fun writesAllowed(scope: Scope? = null, subjectIdentity: String? = null): Boolean = synchronized(readAdmissionLock) {
-        if (pendingAuthorityTransitions != 0) return@synchronized false
+        if (disposed.get() || pendingAuthorityTransitions != 0) return@synchronized false
         val targetScope = scope ?: mutableScope.value
         val targetSubject = subjectIdentity ?: activeSubject
         val configured = connection.value ?: return@synchronized false
@@ -235,6 +246,12 @@ class CollieRepository(
         val committed = connectionStore.captureCommitted()
         if (committed != null && (committed.incarnationId == null || committed.connection !== configured ||
             committed.incarnationId != authorizationIncarnation || committed.incarnationId != generationIncarnation)) return@synchronized false
+        val projection = connectionStore as? ServerConnectionStore
+        if (ownerAdmissionCoordinator != null && projection != null) {
+            val incarnation = committed?.incarnationId ?: return@synchronized false
+            val witness = OwnerAdmissionWitness(projection.serverId, configured, incarnation)
+            if (!ownerAdmissionCoordinator.isOwnerOpen(projection, witness)) return@synchronized false
+        }
         configured.isPaired && authorizationConnection === configured &&
             mutableDeviceWriteAuthorization.value.permitsWrites &&
             live.key.origin == configured.origin.value && live.key.connectionGeneration == generation.get() &&
@@ -259,6 +276,9 @@ class CollieRepository(
     @Volatile var credentialRetirementFailure: CredentialRetirementFailure? = null
         private set
     private val scopeJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
+    private val ownedObservationHandles = ConcurrentHashMap.newKeySet<AutoCloseable>()
+    @Volatile internal var disposalComplete: Boolean = false
+        private set
     private val readAdmissionLock = Any()
     // Same-incarnation admission stays closed until its cancellation/custody ACK completes.
     // A successor never inherits a predecessor's pending cleanup fence. All access is under admission.
@@ -276,7 +296,7 @@ class CollieRepository(
     private val mutableReadSource = MutableStateFlow<ReadSourceState>(ReadSourceState.Unavailable(0))
     val readSource: StateFlow<ReadSourceState> = mutableReadSource.asStateFlow()
     private val refreshMutex = Mutex()
-    private val refreshes = mutableMapOf<Pair<ScopedRequestKey, Long>, kotlinx.coroutines.CompletableDeferred<ApiResult<ActionResponse>>>()
+    private val refreshes = ConcurrentHashMap<Pair<ScopedRequestKey, Long>, kotlinx.coroutines.CompletableDeferred<ApiResult<ActionResponse>>>()
     private val cacheLock = Any()
     private val paneCache = object : LinkedHashMap<PaneCacheKey, CachedPane>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PaneCacheKey, CachedPane>?): Boolean =
@@ -285,24 +305,236 @@ class CollieRepository(
 
     init {
         require(maxPaneCacheEntries > 0)
+        ownerAdmissionRegistration = ownerAdmissionCoordinator?.registerLane(laneId, ::handleOwnerAdmissionDelivery)
+    }
+
+    private data class OwnerAdmissionTarget(
+        val projection: ServerConnectionStore,
+        val witness: OwnerAdmissionWitness,
+        val lease: LanePublicationLease,
+    )
+
+    /** Caller holds readAdmissionLock; a null legacy incarnation has no shared owner authority. */
+    private fun currentOwnerAdmissionWitnessLocked(): OwnerAdmissionWitness? {
+        val projection = connectionStore as? ServerConnectionStore ?: return null
+        val configured = generationConnection ?: return null
+        val incarnation = generationIncarnation ?: return null
+        return OwnerAdmissionWitness(projection.serverId, configured, incarnation)
+    }
+
+    private fun ownerAdmissionTarget(context: ScopedReadContext): OwnerAdmissionTarget? {
+        val coordinator = ownerAdmissionCoordinator ?: return null
+        val projection = connectionStore as? ServerConnectionStore ?: return null
+        val serverId = context.committedServerId ?: return null
+        val incarnation = context.connectionIncarnation ?: return null
+        val snapshot = context.committedSnapshot ?: return null
+        if (!context.committedStore || projection.serverId != serverId || snapshot.connection !== context.connection ||
+            snapshot.incarnationId != incarnation) return null
+        val lease = context.publicationLease() ?: return null
+        return OwnerAdmissionTarget(projection, OwnerAdmissionWitness(serverId, context.connection, incarnation), lease)
+    }
+
+    private class OwnerCleanupTask(
+        val delivery: OwnerAdmissionDelivery,
+        val transition: AuthorityTransition,
+        var finishTransition: Boolean,
+        var running: Boolean = true,
+    )
+
+    private fun ownerInvalidation(reason: OwnerAdmissionCloseReason): AuthorityInvalidation = when (reason) {
+        OwnerAdmissionCloseReason.ACCESS_FROZEN -> AuthorityInvalidation.ACCESS_FROZEN
+        OwnerAdmissionCloseReason.CONTROL_AUTHORITY_CHANGED -> AuthorityInvalidation.LEAD_CHANGED
+        OwnerAdmissionCloseReason.PAIRING_RETIRED -> AuthorityInvalidation.PAIRING_RETIRED
+        OwnerAdmissionCloseReason.CREDENTIAL_REPLACED -> AuthorityInvalidation.CONNECTION_CHANGED
+        OwnerAdmissionCloseReason.REMOVED -> AuthorityInvalidation.DISCONNECTED
+    }
+
+    /** Shared callbacks run outside every origin/coordinator/store lock, including exact retries. */
+    private fun handleOwnerAdmissionDelivery(delivery: OwnerAdmissionDelivery): Boolean {
+        val coordinator = ownerAdmissionCoordinator ?: return true
+        val task = synchronized(readAdmissionLock) {
+            ownerCleanupTasks[delivery.eventId]?.let { existing ->
+                if (existing.running) return false
+                existing.running = true
+                return@synchronized existing
+            }
+            val originalEventPending = coordinator.isDeliveryCurrent(delivery)
+            val sameActor = originalEventPending && !disposed.get() && generationConnection === delivery.witness.connection &&
+                generationIncarnation == delivery.witness.incarnation
+            val transition = if (sameActor) {
+                prepareAuthorityTransitionLocked(refusal = delivery.refusal, change = {
+                    when (delivery.reason) {
+                        OwnerAdmissionCloseReason.ACCESS_FROZEN -> accessFailure = delivery.refusal?.let {
+                            ApiFailure.Http(it.status, null, it.code, source = it.source, factor = it.factor)
+                        }
+                        OwnerAdmissionCloseReason.CONTROL_AUTHORITY_CHANGED -> {
+                            leadEpoch = delivery.leadEpoch ?: (leadEpoch + 1)
+                            observedLeadAuthority = delivery.controlAuthority
+                        }
+                        OwnerAdmissionCloseReason.PAIRING_RETIRED -> {
+                            accessFailure = delivery.refusal?.let {
+                                ApiFailure.Http(it.status, null, it.code, source = it.source, factor = it.factor)
+                            }
+                            // Failed persistence still permanently fences the original shared owner.
+                            retiredCredentialConnection = delivery.witness.connection
+                        }
+                        OwnerAdmissionCloseReason.CREDENTIAL_REPLACED, OwnerAdmissionCloseReason.REMOVED -> Unit
+                    }
+                    true
+                })!!
+            } else {
+                // A disposed/successor lane still owes original cleanup. Do not mutate its new actor.
+                val original = delivery.witness.connection
+                val listeners = disposalRetirement
+                AuthorityTransition(navigationGeneration.get(), delivery.lease.connectionGeneration,
+                    emptyList(), true, original, delivery.witness.incarnation, delivery.lease.navigationGeneration,
+                    ScopedCustodyOwner(original.origin.value, original.origin.value,
+                        credentialIdentity(original, delivery.witness.incarnation)),
+                    listeners?.readListeners ?: readContextInvalidations.toList(),
+                    listeners?.authorityListeners ?: authorityInvalidations.toList(), delivery.refusal)
+            }
+            OwnerCleanupTask(delivery, transition, sameActor).also { ownerCleanupTasks[delivery.eventId] = it }
+        }
+        val completed = if (task.finishTransition) {
+            completeAuthorityTransition(ownerInvalidation(delivery.reason), task.transition)
+        } else runAuthorityCleanup(ownerInvalidation(delivery.reason), task.transition)
+        return synchronized(readAdmissionLock) {
+            task.finishTransition = false
+            task.running = false
+            if (completed) ownerCleanupTasks.remove(delivery.eventId)
+            completed
+        }
+    }
+
+    /** Permanently retires this lane. Reads/observers are closed; dispatched writes are not retried. */
+    fun dispose() {
+        if (!disposalRunning.compareAndSet(false, true)) return
+        try {
+            val retirement = synchronized(readAdmissionLock) {
+                if (!disposed.compareAndSet(false, true)) {
+                    if (disposalComplete) return
+                    return@synchronized disposalRetirement ?: return
+                }
+                val owner = generationConnection?.let {
+                    ScopedCustodyOwner(it.origin.value, it.origin.value, credentialIdentity(it, generationIncarnation))
+                }
+                val event = AuthorityRetirement(
+                    reason = AuthorityInvalidation.SCOPE_CHANGED,
+                    owner = owner,
+                    retiresReadActor = true,
+                    connection = generationConnection,
+                    incarnation = generationIncarnation,
+                    generation = generation.get(),
+                    navigation = navigationGeneration.get(),
+                    laneId = laneId,
+                )
+                DisposalRetirement(
+                    scopeJobs.toList().also { scopeJobs.clear() },
+                    event,
+                    readContextInvalidations.toList(),
+                    authorityInvalidations.toList(),
+                ).also { disposalRetirement = it }
+            }
+
+            // StateFlow collectors, observer callbacks, cancellation handlers, and external close hooks
+            // all run outside the admission lock. A late read still fails isCurrent before publication.
+            var cleanupFailed = false
+            retirement.reads.forEach { if (runCatching { it.cancel() }.isFailure) cleanupFailed = true }
+            retirement.readListeners.forEach { if (runCatching { it(retirement.event) }.isFailure) cleanupFailed = true }
+            retirement.authorityListeners.forEach { if (runCatching { it(retirement.event) }.isFailure) cleanupFailed = true }
+            if (runCatching { committedObservation.close() }.isFailure) cleanupFailed = true
+            ownedObservationHandles.toList().forEach { if (runCatching { it.close() }.isFailure) cleanupFailed = true }
+            ownedObservationHandles.clear()
+            authorityInvalidations.clear()
+            readContextInvalidations.clear()
+            synchronized(cacheLock) { paneCache.clear() }
+            refreshes.values.toList().forEach { if (runCatching { it.complete(staleScope()) }.isFailure) cleanupFailed = true }
+            refreshes.clear()
+            mutableScope.value = Scope()
+            activeSubject = null
+            mutableDeviceWriteAuthorization.value = DeviceWriteAuthorization.UNVERIFIED
+            authorizationConnection = null
+            authorizationIncarnation = null
+            mutableReadSource.value = ReadSourceState.Unavailable(generation.get())
+            // A local SCOPE_CHANGED cannot ACK a previously failed owner-wide cleanup obligation.
+            val coordinator = ownerAdmissionCoordinator
+            if (!cleanupFailed && coordinator != null) {
+                val retained = synchronized(readAdmissionLock) { ownerCleanupTasks.values.map { it.delivery } }
+                for (delivery in retained) {
+                    if (handleOwnerAdmissionDelivery(delivery)) coordinator.acknowledge(delivery)
+                    else cleanupFailed = true
+                }
+                while (!cleanupFailed) {
+                    val pending = coordinator.pendingDelivery(laneId)
+                    if (pending != null) {
+                        if (handleOwnerAdmissionDelivery(pending)) coordinator.acknowledge(pending)
+                        else cleanupFailed = true
+                    } else {
+                        try {
+                            ownerAdmissionRegistration?.close()
+                            ownerAdmissionRegistration = null
+                            break
+                        } catch (_: IllegalStateException) {
+                            // A sibling close raced the final unregister. Clean that exact event first.
+                            if (coordinator.pendingDelivery(laneId) == null) { cleanupFailed = true; break }
+                        }
+                    }
+                }
+            }
+            synchronized(readAdmissionLock) {
+                disposalComplete = !cleanupFailed && ownerCleanupTasks.isEmpty()
+                if (disposalComplete) disposalRetirement = null
+            }
+        } finally {
+            disposalRunning.set(false)
+        }
+    }
+
+    override fun close() = dispose()
+
+    internal val isDisposed: Boolean get() = disposed.get()
+
+    private fun ownObservation(handle: AutoCloseable): AutoCloseable {
+        val once = AtomicBoolean(false)
+        lateinit var owned: AutoCloseable
+        owned = AutoCloseable {
+            if (once.compareAndSet(false, true)) {
+                ownedObservationHandles.remove(owned)
+                handle.close()
+            }
+        }
+        if (disposed.get()) owned.close() else {
+            ownedObservationHandles.add(owned)
+            if (disposed.get()) owned.close()
+        }
+        return owned
     }
 
     /** Shared original actors (Files, Pack, Machines and transport callers) retire on the same
      * committed witness. Initial/replayed callbacks never invalidate an already admitted B. */
     private val committedObservation = connectionStore.observeCommitted {
         val committed = connectionStore.captureCommitted() ?: return@observeCommitted
+        var ownerRetirement: OwnerAdmissionCloseWork? = null
         invalidateAuthority(AuthorityInvalidation.CONNECTION_CHANGED, change = {
             val latest = connectionStore.captureCommitted()
             if (latest == null || latest.connection !== committed.connection || latest.incarnationId != committed.incarnationId ||
                 (generationConnection === latest.connection && generationIncarnation == latest.incarnationId)) false
             else {
+                val oldOwner = currentOwnerAdmissionWitnessLocked()
                 generationConnection = latest.connection
                 generationIncarnation = latest.incarnationId
                 generation.incrementAndGet()
                 observedLeadAuthority = null
+                if (oldOwner != null) {
+                    ownerRetirement = ownerAdmissionCoordinator?.closeRetiredOwner(
+                        oldOwner,
+                        OwnerAdmissionCloseReason.CREDENTIAL_REPLACED,
+                    )
+                }
                 true
             }
         })
+        ownerRetirement?.let { ownerAdmissionCoordinator?.deliver(it) }
     }
 
     fun selectScope(scope: Scope) {
@@ -338,12 +570,16 @@ class CollieRepository(
 
     /** Ordered original-owner callbacks share registration order with the compatibility API. */
     fun onAuthorityRetired(listener: (AuthorityRetirement) -> Unit): AutoCloseable {
+        if (disposed.get()) return AutoCloseable { }
         authorityInvalidations.add(listener)
+        if (disposed.get()) authorityInvalidations.remove(listener)
         return AutoCloseable { authorityInvalidations.remove(listener) }
     }
 
     fun onReadContextRetired(listener: (AuthorityRetirement) -> Unit): AutoCloseable {
+        if (disposed.get()) return AutoCloseable { }
         readContextInvalidations.add(listener)
+        if (disposed.get()) readContextInvalidations.remove(listener)
         return AutoCloseable { readContextInvalidations.remove(listener) }
     }
 
@@ -351,6 +587,7 @@ class CollieRepository(
      * Flow values can be queued: check this original actor against the actual current store value.
      * Temporary pending admission is not retirement. Callbacks/GUI ACKs run outside all locks. */
     fun onFilesActorRetired(context: ScopedReadContext, listener: (AuthorityInvalidation) -> Unit): AutoCloseable {
+        if (disposed.get()) return AutoCloseable { }
         val actor = java.util.concurrent.atomic.AtomicReference<ScopedReadContext?>(context)
         fun retire(reason: AuthorityInvalidation) {
             val original = actor.get() ?: return
@@ -364,10 +601,13 @@ class CollieRepository(
     /** Production observes every committed witness, even when an ABA returns the same reference.
      * Legacy test stores retain their existing flow; no supported production store falls back. */
     internal fun onCommittedConnectionChanged(listener: () -> Unit): AutoCloseable {
-        if (connectionStore.captureCommitted() != null) return connectionStore.observeCommitted { listener() }
+        if (disposed.get()) return AutoCloseable { }
+        if (connectionStore.captureCommitted() != null) {
+            return ownObservation(connectionStore.observeCommitted { if (!disposed.get()) listener() })
+        }
         val observer = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Unconfined)
-        observer.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { connection.collect { listener() } }
-        return AutoCloseable { observer.coroutineContext[kotlinx.coroutines.Job]?.cancel() }
+        observer.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { connection.collect { if (!disposed.get()) listener() } }
+        return ownObservation(AutoCloseable { observer.coroutineContext[kotlinx.coroutines.Job]?.cancel() })
     }
 
     /** Null scope means the selected target, resolved with its navigation generation under one lock. */
@@ -384,6 +624,7 @@ class CollieRepository(
         subjectIdentity: String? = null,
         useSelectedSubject: Boolean = true,
     ): ReadTarget? {
+        if (disposed.get()) return null
         val committed = connectionStore.captureCommitted()
         val configured = (if (committed != null) committed.connection else connection.value) ?: return null
         // Unsupported stores cannot prove an independent successor incarnation. Preserve their
@@ -416,8 +657,13 @@ class CollieRepository(
             val targetScope = scope ?: mutableScope.value
             val targetSubject = if (useSelectedSubject) activeSubject else subjectIdentity
             val context = ScopedReadContext(ScopedRequestKey(configured.origin.value, generation.get(), credentialIdentity(configured, committed?.incarnationId),
-                leadEpoch, targetScope.host, targetScope.session, targetSubject), configured, navigationGeneration.get(), targetScope,
-                connectionIncarnation = committed?.incarnationId, committedStore = committed != null, committedSnapshot = committed)
+                leadEpoch, targetScope.host, targetScope.session, targetSubject, laneId), configured, navigationGeneration.get(), targetScope,
+                connectionIncarnation = committed?.incarnationId, committedStore = committed != null, committedSnapshot = committed,
+                laneId = laneId, committedServerId = (connectionStore as? ServerConnectionStore)?.serverId)
+            if (ownerAdmissionCoordinator != null && connectionStore is ServerConnectionStore) {
+                val owner = ownerAdmissionTarget(context) ?: return@synchronized null
+                if (!ownerAdmissionCoordinator.capture(owner.projection, owner.witness, owner.lease)) return@synchronized null
+            }
             ReadTarget(targetScope, context, targetSubject)
         }
     }
@@ -428,13 +674,14 @@ class CollieRepository(
         expectedContext: ScopedReadContext? = null,
         useSelectedSubject: Boolean = true,
     ): ReadTarget? = if (expectedContext != null) {
-        synchronized(readAdmissionLock) {
-            ReadTarget(
-                scope ?: expectedContext.requestScope, expectedContext,
-                // An expected actor already resolved its subject, including an explicit null.
-                if (useSelectedSubject) expectedContext.key.subjectIdentity else subjectIdentity,
-            )
-        }
+        if (disposed.get()) null else
+            synchronized(readAdmissionLock) {
+                if (disposed.get()) null else ReadTarget(
+                    scope ?: expectedContext.requestScope, expectedContext,
+                    // An expected actor already resolved its subject, including an explicit null.
+                    if (useSelectedSubject) expectedContext.key.subjectIdentity else subjectIdentity,
+                )
+            }
     } else captureReadTarget(scope, subjectIdentity, useSelectedSubject)
 
     /** Local custody identity only: stable across recreation and different for replacement credentials. */
@@ -461,13 +708,20 @@ class CollieRepository(
     }
 
     private fun matchesActorLocked(context: ScopedReadContext): Boolean =
-        matchesCommitted(context) && connection.value === context.connection && context.connection !== retiredCredentialConnection &&
+        !disposed.get() && context.laneId === laneId && context.key.laneId === laneId && matchesCommitted(context) && connection.value === context.connection && context.connection !== retiredCredentialConnection &&
             generation.get() == context.key.connectionGeneration && navigationGeneration.get() == context.navigationGeneration &&
             leadEpoch == context.key.leadEpoch &&
             (activeSubject == null || context.key.subjectIdentity == null || activeSubject == context.key.subjectIdentity)
 
+    private fun ownerAdmissionAllowsLocked(context: ScopedReadContext): Boolean {
+        val coordinator = ownerAdmissionCoordinator ?: return true
+        if (connectionStore !is ServerConnectionStore) return true
+        val owner = ownerAdmissionTarget(context) ?: return false
+        return coordinator.isAllowed(owner.projection, owner.witness, owner.lease)
+    }
+
     fun isCurrent(context: ScopedReadContext): Boolean = synchronized(readAdmissionLock) {
-        pendingAuthorityTransitions == 0 && matchesActorLocked(context)
+        pendingAuthorityTransitions == 0 && matchesActorLocked(context) && ownerAdmissionAllowsLocked(context)
     }
 
     /** A temporary admission fence is not permanent actor retirement or permission to dispatch. */
@@ -481,29 +735,48 @@ class CollieRepository(
         synchronized(readAdmissionLock) { isCurrent(context) && acknowledgement() }
 
     fun setLeadEpoch(epoch: Long) {
-        invalidateAuthority(AuthorityInvalidation.LEAD_CHANGED, change = {
+        if (ownerAdmissionCoordinator != null && connectionStore is ServerConnectionStore) {
+            val work = synchronized(readAdmissionLock) {
+                if (disposed.get() || leadEpoch == epoch) return
+                val witness = currentOwnerAdmissionWitnessLocked() ?: return
+                ownerAdmissionCoordinator.closeOwner(connectionStore, witness,
+                    OwnerAdmissionCloseReason.CONTROL_AUTHORITY_CHANGED, leadEpoch = epoch).also { leadEpoch = epoch }
+            }
+            work?.let(ownerAdmissionCoordinator::deliver)
+        } else invalidateAuthority(AuthorityInvalidation.LEAD_CHANGED, change = {
             if (leadEpoch == epoch) false else { leadEpoch = epoch; true }
         })
     }
 
-    /** Identity login does not authorize terminal writes; demand a fresh owning snapshot. */
-    fun proxyIdentityChanged() = invalidateAuthority(AuthorityInvalidation.ACCESS_FROZEN)
+    /** Identity login retires every original owner actor before demanding fresh write authority. */
+    fun proxyIdentityChanged() {
+        if (ownerAdmissionCoordinator != null && connectionStore is ServerConnectionStore) {
+            val work = synchronized(readAdmissionLock) {
+                if (disposed.get()) return
+                val witness = currentOwnerAdmissionWitnessLocked() ?: return
+                ownerAdmissionCoordinator.closeOwner(connectionStore, witness, OwnerAdmissionCloseReason.ACCESS_FROZEN)
+            }
+            work?.let(ownerAdmissionCoordinator::deliver)
+        } else invalidateAuthority(AuthorityInvalidation.ACCESS_FROZEN)
+    }
 
     /** A saved-copy selection is local display custody, never a read actor or a dispatch lease. */
     internal fun localDraftCustody(address: PaneAddress, original: ScopedReadContext? = null): LocalDraftCustody? = synchronized(readAdmissionLock) {
-        if (mutableScope.value != address.scope || activeSubject != address.paneId) return@synchronized null
+        if (disposed.get() || mutableScope.value != address.scope || activeSubject != address.paneId) return@synchronized null
         val committed = connectionStore.captureCommitted()
         val configured = if (committed == null) connection.value else committed.connection
         if (original != null && (isActorRetired(original) || configured !== original.connection || committed?.incarnationId != original.connectionIncarnation)) return@synchronized null
         val id = committed?.incarnationId
         val owner = configured?.let { ScopedCustodyOwner(it.origin.value, it.origin.value, credentialIdentity(it, id)) }
-        val scope = if (owner != null && id != null) RetainedReadScope(owner, id, address.scope.host, address.scope.session, address.paneId, address.scope.viewAll) else null
+        val route = original?.savedServerCustodyRoute() ?: savedServerRoute(id, owner)
+        val scope = if (owner != null && id != null) RetainedReadScope(owner, id, address.scope.host, address.scope.session, address.paneId, address.scope.viewAll, route) else null
         val localId = "local:" + RetainedReadDatabase.digest("$currentReadCustodyProcessIdentity|${committed?.revision ?: generation.get()}")
         LocalDraftCustody(address, owner, scope, localId, configured, id, committed?.revision)
     }
 
     /** Local edit continuity does not inspect snapshot/write authority or manufacture a read actor. */
     internal fun isLocalDraftOwnerCurrent(original: LocalDraftCustody): Boolean = synchronized(readAdmissionLock) {
+        if (disposed.get()) return@synchronized false
         val current = connectionStore.captureCommitted()
         val configured = if (current == null) connection.value else current.connection
         configured === original.connection && current?.incarnationId == original.incarnation &&
@@ -515,20 +788,24 @@ class CollieRepository(
     }
 
     internal fun offlineSelection(scope: Scope, subject: String?): OfflineReadSelection? = synchronized(readAdmissionLock) {
-        if (pendingAuthorityTransitions != 0) return@synchronized null
+        if (disposed.get() || pendingAuthorityTransitions != 0) return@synchronized null
         val committed = connectionStore.captureCommitted() ?: return@synchronized null
         val configured = committed.connection ?: return@synchronized null
         val id = committed.incarnationId ?: return@synchronized null
         if (configured === retiredCredentialConnection || configured !== generationConnection || id != generationIncarnation ||
             mutableScope.value != scope || activeSubject != subject) return@synchronized null
         val owner = ScopedCustodyOwner(configured.origin.value, configured.origin.value, credentialIdentity(configured, id))
-        val target = RetainedReadScope(owner, id, scope.host, scope.session, subject, scope.viewAll)
-        OfflineReadSelection(target, committed, ScopedCustodyVersion(owner, id, generation.get(), navigationGeneration.get(), currentReadCustodyProcessIdentity), mutableReadSource.value)
+        val route = savedServerRoute(id, owner)
+        val target = RetainedReadScope(owner, id, scope.host, scope.session, subject, scope.viewAll, route)
+        OfflineReadSelection(target, committed, ScopedCustodyVersion(owner, id, generation.get(), navigationGeneration.get(), currentReadCustodyProcessIdentity, laneId.publicationStamp), mutableReadSource.value)
     }
 
     internal fun isOfflineOwnerCurrent(selection: OfflineReadSelection): Boolean = synchronized(readAdmissionLock) {
+        if (disposed.get()) return@synchronized false
         val current = connectionStore.captureCommitted()
-        current?.connection === selection.committed.connection && current?.incarnationId == selection.committed.incarnationId &&
+        selection.version.publicationLaneStamp == laneId.publicationStamp &&
+            selection.version.processIdentity == currentReadCustodyProcessIdentity &&
+            current?.connection === selection.committed.connection && current?.incarnationId == selection.committed.incarnationId &&
             current?.connection !== retiredCredentialConnection && mutableScope.value == Scope(selection.scope.host, selection.scope.session, selection.scope.viewAll) &&
             activeSubject == selection.scope.subject
     }
@@ -547,7 +824,7 @@ class CollieRepository(
         }, settled = {
             if (isOfflineOwnerCurrent(selection)) {
                 mutableReadSource.value = ReadSourceState.SavedCopy(capturedAt, generation.get())
-                selection.installedVersion = ScopedCustodyVersion(selection.scope.owner, selection.scope.incarnation, generation.get(), navigationGeneration.get(), currentReadCustodyProcessIdentity)
+                selection.installedVersion = ScopedCustodyVersion(selection.scope.owner, selection.scope.incarnation, generation.get(), navigationGeneration.get(), currentReadCustodyProcessIdentity, laneId.publicationStamp)
             }
         })
         return accepted && isOfflineOwnerCurrent(selection) && readSource.value is ReadSourceState.SavedCopy
@@ -562,17 +839,29 @@ class CollieRepository(
     }
 
     internal fun savedCopyVersion(selection: OfflineReadSelection): ScopedCustodyVersion? = synchronized(readAdmissionLock) {
-        if (!isOfflineOwnerCurrent(selection) || pendingAuthorityTransitions != 0 || mutableReadSource.value !is ReadSourceState.SavedCopy) null
+        if (disposed.get() || !isOfflineOwnerCurrent(selection) || pendingAuthorityTransitions != 0 || mutableReadSource.value !is ReadSourceState.SavedCopy) null
         else selection.installedVersion?.takeIf { it.connectionGeneration == generation.get() && it.navigationGeneration == navigationGeneration.get() }
     }
 
     internal fun isSavedCopyCurrent(scope: RetainedReadScope, version: ScopedCustodyVersion): Boolean = synchronized(readAdmissionLock) {
+        if (disposed.get()) return@synchronized false
         val selected = offlineSelection(Scope(scope.host, scope.session, scope.viewAll), scope.subject) ?: return@synchronized false
         selected.scope == scope && selected.version == version && mutableReadSource.value is ReadSourceState.SavedCopy
     }
 
     internal fun retentionScope(context: ScopedReadContext): RetainedReadScope? = context.connectionIncarnation?.let {
-        RetainedReadScope(context.custodyOwner, it, context.key.host, context.key.session, context.key.subjectIdentity, context.requestScope.viewAll)
+        RetainedReadScope(context.custodyOwner, it, context.key.host, context.key.session, context.key.subjectIdentity,
+            context.requestScope.viewAll, context.savedServerCustodyRoute())
+    }
+
+    /** Saved routing is copied from this fixed committed projection and exact custody owner. */
+    private fun savedServerRoute(incarnation: String?, owner: ScopedCustodyOwner?): SavedServerCustodyRoute? {
+        val projection = connectionStore as? ServerConnectionStore ?: return null
+        val exactIncarnation = incarnation ?: return null
+        val exactOwner = owner ?: return null
+        val committed = runCatching { projection.captureCommitted() }.getOrNull() ?: return null
+        if (committed.connection == null || committed.incarnationId != exactIncarnation) return null
+        return SavedServerCustodyRoute(projection.serverId, exactIncarnation, exactOwner)
     }
 
     internal suspend fun retainSnapshot(context: ScopedReadContext, snapshot: SnapshotResponse) {
@@ -610,6 +899,13 @@ class CollieRepository(
         val refusal: AuthorityRefusal?,
     )
 
+    private data class DisposalRetirement(
+        val reads: List<Job>,
+        val event: AuthorityRetirement,
+        val readListeners: List<(AuthorityRetirement) -> Unit>,
+        val authorityListeners: List<(AuthorityRetirement) -> Unit>,
+    )
+
     private fun finishPendingLocked(affectedGeneration: Long) {
         val count = checkNotNull(pendingByGeneration[affectedGeneration])
         if (count == 1) pendingByGeneration.remove(affectedGeneration)
@@ -641,47 +937,80 @@ class CollieRepository(
             readContextInvalidations.toList(), authorityInvalidations.toList(), refusal)
     }
 
-    /** No repository/admission/private-custody lock crosses cancellation or main-thread ACK. */
+    /** No repository/admission/private-custody lock crosses cancellation or cleanup callbacks. */
+    private fun runAuthorityCleanup(reason: AuthorityInvalidation, transition: AuthorityTransition): Boolean {
+        val event = AuthorityRetirement(reason, transition.owner, transition.retiresReadActor,
+            transition.retiredConnection, transition.retiredIncarnation, transition.pendingGeneration, transition.retiredNavigation, refusal = transition.refusal, laneId = laneId)
+        var cleanupSucceeded = true
+        fun cleanup(block: () -> Unit) {
+            if (runCatching(block).isFailure) cleanupSucceeded = false
+        }
+        fun cleanupResult(block: () -> Boolean) {
+            if (runCatching(block).getOrDefault(false).not()) cleanupSucceeded = false
+        }
+        if (reason in setOf(AuthorityInvalidation.CONNECTION_CHANGED, AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) {
+            val projection = connectionStore as? ServerConnectionStore
+            val route = if (projection != null && transition.owner != null && transition.retiredIncarnation != null) {
+                runCatching {
+                    SavedServerCustodyRoute(projection.serverId, transition.retiredIncarnation, transition.owner)
+                }.getOrNull()
+            } else null
+            transition.owner?.let { owner -> offlineContentStore?.let { store ->
+                if (projection != null) {
+                    // A saved-server lane may retire only records carrying its exact committed
+                    // route. Missing incarnation/route never falls back to an owner-only wipe.
+                    if (route == null) cleanupSucceeded = false
+                    else cleanupResult { store.retireSavedServer(route) }
+                } else cleanupResult { store.retireOwner(owner) }
+            } }
+        }
+        transition.jobs.forEach { job -> cleanup { job.cancel() } }
+        if (transition.retiresReadActor) {
+            transition.readListeners.forEach { listener -> cleanup { listener(event) } }
+        }
+        if (reason in setOf(AuthorityInvalidation.CONNECTION_CHANGED, AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) {
+            cleanup { synchronized(cacheLock) {
+                paneCache.keys.removeAll { it.connection === transition.retiredConnection && it.incarnationId == transition.retiredIncarnation }
+            } }
+        }
+        if (connectionStore !is ServerConnectionStore &&
+            reason in setOf(AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) {
+            transition.owner?.let { owner -> launchIntentStore?.let { store ->
+                cleanup { store.retireOwned(owner, transition.pendingGeneration.takeIf { transition.retiredIncarnation == null }) }
+            } }
+        }
+        transition.authorityListeners.forEach { listener -> cleanup { listener(event) } }
+        return cleanupSucceeded
+    }
+
     private fun completeAuthorityTransition(
         reason: AuthorityInvalidation,
         transition: AuthorityTransition,
         settled: () -> Unit = {},
-    ) {
-        val event = AuthorityRetirement(reason, transition.owner, transition.retiresReadActor,
-            transition.retiredConnection, transition.retiredIncarnation, transition.pendingGeneration, transition.retiredNavigation, refusal = transition.refusal)
+    ): Boolean {
+        var completed = false
         try {
-            if (reason in setOf(AuthorityInvalidation.CONNECTION_CHANGED, AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) {
-                transition.owner?.let { owner -> offlineContentStore?.retireOwner(owner) }
-            }
-            transition.jobs.forEach { it.cancel() }
-            if (transition.retiresReadActor) {
-                transition.readListeners.forEach { listener -> runCatching { listener(event) } }
-            }
-            if (reason in setOf(AuthorityInvalidation.CONNECTION_CHANGED, AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) {
-                synchronized(cacheLock) {
-                    paneCache.keys.removeAll { it.connection === transition.retiredConnection && it.incarnationId == transition.retiredIncarnation }
-                }
-            }
-            if (reason in setOf(AuthorityInvalidation.PAIRING_RETIRED, AuthorityInvalidation.DISCONNECTED)) {
-                transition.owner?.let { owner -> runCatching { launchIntentStore?.retireOwned(owner, transition.pendingGeneration.takeIf { transition.retiredIncarnation == null }) } }
-            }
-            transition.authorityListeners.forEach { listener -> runCatching { listener(event) } }
+            completed = runAuthorityCleanup(reason, transition)
         } finally {
             synchronized(readAdmissionLock) {
-                if (navigationGeneration.get() == transition.token) settled()
+                if (!disposed.get() && navigationGeneration.get() == transition.token) {
+                    if (runCatching(settled).isFailure) completed = false
+                }
                 finishPendingLocked(transition.pendingGeneration)
             }
         }
+        return completed
     }
 
     private fun invalidateAuthority(
         reason: AuthorityInvalidation,
         change: () -> Boolean = { true },
         settled: () -> Unit = {},
-        admission: () -> Boolean = { true },
+        admission: () -> Boolean = { !disposed.get() },
     ) {
         val transition = synchronized(readAdmissionLock) {
-            if (!admission()) return
+            // Caller-supplied admission is an additional fence, never a way around disposal.
+            if (disposed.get() || !admission()) return
             prepareAuthorityTransitionLocked {
                 val changed = change()
                 if (changed && reason == AuthorityInvalidation.CONNECTION_CHANGED) {
@@ -705,50 +1034,11 @@ class CollieRepository(
         completeAuthorityTransition(reason, transition, settled)
     }
 
-    fun connectReadOnly(origin: String, label: String): Connection {
-        val cleanLabel = DeviceLabel.normalize(label)
-        require(cleanLabel.isNotEmpty() && cleanLabel.length <= DeviceLabel.MAX_CHARS)
-        val connection = Connection(originValidator.requireValid(origin), cleanLabel, null)
-        invalidateAuthority(AuthorityInvalidation.CONNECTION_CHANGED, change = {
-            connectionStore.save(connection)
-            true
-        })
-        return connection
-    }
-
-    suspend fun probe(origin: String, label: String = "Android"): ApiResult<HealthResponse> {
-        val candidate = Connection(originValidator.requireValid(origin), label, null)
-        return api.health(candidate)
-    }
-
-    suspend fun pair(origin: String, label: String, code: String, admission: (() -> Boolean)? = null): ApiResult<PairResult> {
-        val normalized = originValidator.requireValid(origin)
-        val cleanLabel = DeviceLabel.normalize(label)
-        require(cleanLabel.isNotEmpty() && cleanLabel.length <= DeviceLabel.MAX_CHARS)
-        require(code.isNotBlank())
-        val originalCommitted = if (admission != null) connectionStore.captureCommitted() ?: return staleScope() else null
-        if (admission?.invoke() == false) return staleScope()
-        return when (val result = api.pair(normalized, code.trim(), cleanLabel)) {
-            is ApiResult.Success -> {
-                val paired = result.value
-                if (paired is PairResult.Paired) {
-                    var committed = false
-                    invalidateAuthority(AuthorityInvalidation.CONNECTION_CHANGED, admission = {
-                        admission?.invoke() != false
-                    }, change = {
-                        val replacement = Connection(normalized, paired.label, paired.token)
-                        committed = if (originalCommitted != null) connectionStore.compareAndSet(originalCommitted, replacement)
-                            else { connectionStore.save(replacement); true }
-                        committed
-                    })
-                    if (!committed) return staleScope()
-                }
-                result
-            }
-            is ApiResult.NotModified -> result
-            is ApiResult.Failure -> result
+    /** A saved Settings health read retains its original actor through dispatch and publication. */
+    suspend fun health(expectedContext: ScopedReadContext): ApiResult<HealthResponse> =
+        withConnectionOf(expectedContext.connection, expectedContext.requestScope, expectedContext = expectedContext) {
+            configured -> api.health(configured)
         }
-    }
 
     suspend fun snapshot(
         scope: Scope? = null,
@@ -763,11 +1053,25 @@ class CollieRepository(
         if (result !is ApiResult.Success) return result
         if (!isCurrent(context)) return staleScope()
         beforeSnapshotPublicationForTesting()
+        var ownerClose: OwnerAdmissionCloseWork? = null
         val authorityTransition = synchronized(readAdmissionLock) {
             if (!isCurrent(context)) return staleScope()
             val authority = result.value.controlAuthority?.let { "${it.leadId}/${it.epoch}" }
                 ?: result.value.servers?.firstOrNull { it.isLead }?.id
-            if (authority != null && observedLeadAuthority != null && observedLeadAuthority != authority) {
+            val ownerTarget = ownerAdmissionTarget(context)
+            val coordinator = ownerAdmissionCoordinator
+            if (authority != null && ownerTarget != null && coordinator != null) {
+                ownerClose = coordinator.observeControlAuthority(ownerTarget.projection, ownerTarget.witness, authority)
+                if (ownerClose != null) null else {
+                    observedLeadAuthority = authority
+                    accessFailure = null
+                    mutableDeviceWriteAuthorization.value = DeviceWriteAuthorization.from(result.value.device)
+                    authorizationConnection = context.connection
+                    authorizationIncarnation = context.connectionIncarnation
+                    mutableReadSource.value = ReadSourceState.Live(context.key, result.value.ts)
+                    null
+                }
+            } else if (authority != null && observedLeadAuthority != null && observedLeadAuthority != authority) {
                 prepareAuthorityTransitionLocked {
                     observedLeadAuthority = authority
                     leadEpoch += 1
@@ -782,6 +1086,10 @@ class CollieRepository(
                 mutableReadSource.value = ReadSourceState.Live(context.key, result.value.ts)
                 null
             }
+        }
+        if (ownerClose != null) {
+            ownerAdmissionCoordinator?.deliver(ownerClose!!)
+            return staleScope()
         }
         if (authorityTransition != null) {
             completeAuthorityTransition(AuthorityInvalidation.LEAD_CHANGED, authorityTransition)
@@ -830,11 +1138,13 @@ class CollieRepository(
         val refreshKey = context.key to context.navigationGeneration
         var owns = false
         val pending = refreshMutex.withLock {
+            if (disposed.get()) return@withLock null
             refreshes[refreshKey] ?: kotlinx.coroutines.CompletableDeferred<ApiResult<ActionResponse>>().also {
                 refreshes[refreshKey] = it
                 owns = true
             }
         }
+        if (pending == null) return staleScope()
         if (!owns) return pending.await().takeIf { isCurrent(context) } ?: staleScope()
         try {
             val result = withConnectionOf(context.connection, requestScope, context.key.subjectIdentity, expectedContext = context) { api.refresh(it, requestScope) }
@@ -970,11 +1280,12 @@ class CollieRepository(
         return withScopedLayoutWrite(scope, subject, context) { api.setSplitRatio(it, scope, tabId, body) }
     }
 
-    suspend fun devices(): ApiResult<DevicesResponse> = withConnection(block = api::devices)
+    suspend fun devices(expectedContext: ScopedReadContext? = null): ApiResult<DevicesResponse> =
+        withConnection(expectedContext = expectedContext, block = api::devices)
 
-    suspend fun revokeDevice(label: String): ApiResult<DevicesResponse> {
+    suspend fun revokeDevice(label: String, expectedContext: ScopedReadContext? = null): ApiResult<DevicesResponse> {
         require(label.isNotBlank())
-        val target = readTarget(null) ?: return notConnected()
+        val target = readTarget(null, expectedContext = expectedContext) ?: return notConnected()
         val result = withWritableConnectionTarget(target) { api.revokeDevice(it, label) }
         if (result is ApiResult.Success && result.value.currentExpired) {
             demoteToReadOnly(target.context)
@@ -1061,7 +1372,10 @@ class CollieRepository(
         }
         val custody = machineRuleAttemptStore ?: return ApiResult.Failure(ApiFailure.Protocol("Machine rule write custody is unavailable"))
         val ownerDigest = expectedContext.custodyOwner.storageIdentity
-        val existing = custody.unresolved(ownerDigest, expectedContext.connectionIncarnation, machineId)
+        val route = expectedContext.savedServerCustodyRoute()
+        if (expectedContext.committedServerId != null && route == null) return staleScope()
+        val existing = (if (route != null) custody.unresolved(route, machineId)
+            else custody.unresolved(ownerDigest, expectedContext.connectionIncarnation, machineId))
             ?: return ApiResult.Failure(ApiFailure.Protocol("Machine rule write custody is unavailable"))
         if (existing.isNotEmpty()) return ApiResult.Failure(ApiFailure.Protocol("Review the unresolved machine rule write before editing again"))
         val attempt = MachineRuleAttempt(
@@ -1071,10 +1385,10 @@ class CollieRepository(
             machineId = machineId,
             machineIncarnation = machineIncarnation,
             rulesRevision = rulesRevision,
+            savedServerRoute = route,
         )
-        when (custody.reserve(attempt) { commitPrepared ->
-            acknowledgeLocalCustody(expectedContext, commitPrepared)
-        }) {
+        val finalCommit: MachineRuleAttemptFinalCommit = { commitPrepared -> acknowledgeLocalCustody(expectedContext, commitPrepared) }
+        when (if (route != null) custody.reserve(route, attempt, finalCommit) else custody.reserve(attempt, finalCommit)) {
             MachineRuleAttemptReservation.Reserved -> Unit
             MachineRuleAttemptReservation.Retired -> return staleScope()
             MachineRuleAttemptReservation.Unresolved -> return ApiResult.Failure(ApiFailure.Protocol("Review the unresolved machine rule write before editing again"))
@@ -1099,11 +1413,8 @@ class CollieRepository(
                 is ApiResult.NotModified -> false
             }
             if (terminal) {
-                terminalDeletionCommitted = custody.settleKnown(
-                    ownerDigest,
-                    expectedContext.connectionIncarnation,
-                    localAttemptId,
-                ) { commitPrepared -> acknowledgeLocalCustody(expectedContext, commitPrepared) }
+                terminalDeletionCommitted = if (route != null) custody.settleKnown(route, localAttemptId, finalCommit)
+                    else custody.settleKnown(ownerDigest, expectedContext.connectionIncarnation, localAttemptId, finalCommit)
             }
             return result
         } finally {
@@ -1113,8 +1424,10 @@ class CollieRepository(
             // remains PENDING and visibly discloseable until a fresh-read, explicit acknowledgement
             // clears only that inactive exact tuple. No retry or body reconstruction occurs here.
             if (!terminalDeletionCommitted) {
-                runCatching { custody.finishLive(ownerDigest, expectedContext.connectionIncarnation, localAttemptId) }
-                runCatching { custody.markUnknown(ownerDigest, expectedContext.connectionIncarnation, localAttemptId) }
+                runCatching { if (route != null) custody.finishLive(route, localAttemptId)
+                    else custody.finishLive(ownerDigest, expectedContext.connectionIncarnation, localAttemptId) }
+                runCatching { if (route != null) custody.markUnknown(route, localAttemptId)
+                    else custody.markUnknown(ownerDigest, expectedContext.connectionIncarnation, localAttemptId) }
             }
         }
     }
@@ -1124,7 +1437,10 @@ class CollieRepository(
         val connectionIncarnation = expectedContext.connectionIncarnation ?: return null
         if (expectedContext.key.host != null || expectedContext.key.session != null || expectedContext.key.subjectIdentity != null ||
             !isCurrent(expectedContext)) return null
-        return machineRuleAttemptStore?.unresolved(expectedContext.custodyOwner.storageIdentity, connectionIncarnation)
+        val route = expectedContext.savedServerCustodyRoute()
+        if (expectedContext.committedServerId != null && route == null) return null
+        return if (route != null) machineRuleAttemptStore?.unresolved(route)
+            else machineRuleAttemptStore?.unresolved(expectedContext.custodyOwner.storageIdentity, connectionIncarnation)
     }
 
     /** Explicit user acknowledgement after the caller presented a fresh current census. */
@@ -1133,11 +1449,12 @@ class CollieRepository(
         if (expectedContext.key.host != null || expectedContext.key.session != null || expectedContext.key.subjectIdentity != null ||
             !isCurrent(expectedContext) || attempt.ownerDigest != expectedContext.custodyOwner.storageIdentity ||
             attempt.connectionIncarnation != connectionIncarnation) return false
-        return machineRuleAttemptStore?.acknowledgeReviewed(
-            attempt.ownerDigest,
-            connectionIncarnation,
-            attempt.attemptId,
-        ) { commitPrepared -> acknowledgeLocalCustody(expectedContext, commitPrepared) } == true
+        val route = expectedContext.savedServerCustodyRoute()
+        if (expectedContext.committedServerId != null && route == null || attempt.savedServerRoute != route) return false
+        val custody = machineRuleAttemptStore ?: return false
+        val finalCommit: MachineRuleAttemptFinalCommit = { commitPrepared -> acknowledgeLocalCustody(expectedContext, commitPrepared) }
+        return if (route != null) custody.acknowledgeReviewed(route, attempt.attemptId, finalCommit)
+            else custody.acknowledgeReviewed(attempt.ownerDigest, connectionIncarnation, attempt.attemptId, finalCommit)
     }
 
     /** Retirement keeps the exact old attempt unknown; it never clears another actor's row. */
@@ -1145,8 +1462,10 @@ class CollieRepository(
         val connectionIncarnation = expectedContext.connectionIncarnation ?: return false
         val custody = machineRuleAttemptStore ?: return false
         val ownerDigest = expectedContext.custodyOwner.storageIdentity
-        val ended = custody.finishLive(ownerDigest, connectionIncarnation, attemptId)
-        val unknown = custody.markUnknown(ownerDigest, connectionIncarnation, attemptId)
+        val route = expectedContext.savedServerCustodyRoute()
+        if (expectedContext.committedServerId != null && route == null) return false
+        val ended = if (route != null) custody.finishLive(route, attemptId) else custody.finishLive(ownerDigest, connectionIncarnation, attemptId)
+        val unknown = if (route != null) custody.markUnknown(route, attemptId) else custody.markUnknown(ownerDigest, connectionIncarnation, attemptId)
         return ended || unknown
     }
 
@@ -1271,14 +1590,20 @@ class CollieRepository(
     suspend fun paneMetadata(address: PaneAddress, expectedContext: ScopedReadContext? = null, reconcileRequestId: String? = null): ApiResult<com.lateapex.collie.network.MetadataRouteResponse> =
         withFeatureConnection(address.scope, address.paneId, "agentMetadata", expectedContext) { configured -> api.paneMetadata(configured, address, reconcileRequestId) }
 
-    suspend fun writePaneMetadata(address: PaneAddress, request: com.lateapex.collie.network.PaneMetadataRequest, expectedContext: ScopedReadContext? = null): ApiResult<com.lateapex.collie.network.MetadataRouteResponse> =
-        withFeatureWritableConnection(address.scope, address.paneId, "agentMetadata", expectedContext) { configured -> api.writePaneMetadata(configured, address, request) }
+    suspend fun writePaneMetadata(address: PaneAddress, request: com.lateapex.collie.network.PaneMetadataRequest, expectedContext: ScopedReadContext? = null, beforeDispatch: (() -> Boolean)? = null): ApiResult<com.lateapex.collie.network.MetadataRouteResponse> =
+        withFeatureWritableConnection(address.scope, address.paneId, "agentMetadata", expectedContext) { configured ->
+            if (beforeDispatch?.invoke() == false) ApiResult.Failure(ApiFailure.Protocol("Original local control custody was not reserved; no mutation was dispatched"))
+            else api.writePaneMetadata(configured, address, request)
+        }
 
     suspend fun workspaceMetadata(scope: Scope, workspaceId: String, expectedContext: ScopedReadContext? = null, reconcileRequestId: String? = null): ApiResult<com.lateapex.collie.network.MetadataRouteResponse> =
         withFeatureConnection(scope, workspaceId, "agentMetadata", expectedContext) { configured -> api.workspaceMetadata(configured, scope, workspaceId, reconcileRequestId) }
 
-    suspend fun writeWorkspaceMetadata(scope: Scope, workspaceId: String, request: com.lateapex.collie.network.WorkspaceMetadataRequest, expectedContext: ScopedReadContext? = null): ApiResult<com.lateapex.collie.network.MetadataRouteResponse> =
-        withFeatureWritableConnection(scope, workspaceId, "agentMetadata", expectedContext) { configured -> api.writeWorkspaceMetadata(configured, scope, workspaceId, request) }
+    suspend fun writeWorkspaceMetadata(scope: Scope, workspaceId: String, request: com.lateapex.collie.network.WorkspaceMetadataRequest, expectedContext: ScopedReadContext? = null, beforeDispatch: (() -> Boolean)? = null): ApiResult<com.lateapex.collie.network.MetadataRouteResponse> =
+        withFeatureWritableConnection(scope, workspaceId, "agentMetadata", expectedContext) { configured ->
+            if (beforeDispatch?.invoke() == false) ApiResult.Failure(ApiFailure.Protocol("Original local control custody was not reserved; no mutation was dispatched"))
+            else api.writeWorkspaceMetadata(configured, scope, workspaceId, request)
+        }
 
     suspend fun agentView(expectedContext: ScopedReadContext? = null): ApiResult<com.lateapex.collie.network.AgentViewRouteResponse> = withConnection(expectedContext = expectedContext) { configured ->
         val config = api.config(configured)
@@ -1287,17 +1612,34 @@ class CollieRepository(
         api.agentView(configured)
     }
 
-    suspend fun setAgentView(request: com.lateapex.collie.network.AgentViewRequest, expectedContext: ScopedReadContext? = null): ApiResult<com.lateapex.collie.network.AgentViewRouteResponse> = withWritableConnection(expectedContext = expectedContext) {
+    /** Agent-view mutations bind the server's host-only operation scope even when their
+     * originating pane screen has a session. Retain that exact actor/lane for this receipt GET;
+     * only the wire scope follows the original host-only mutation contract. */
+    internal suspend fun agentViewOperation(requestId: String, expectedContext: ScopedReadContext): ApiResult<ControlOperationResponse> {
+        if (expectedContext.requestScope.host != null || !isCurrent(expectedContext)) return staleScope()
+        return withConnection(expectedContext = expectedContext) { configured ->
+            val config = config(expectedContext.requestScope, expectedContext)
+            if (!isCurrent(expectedContext)) staleScope()
+            else if (config !is ApiResult.Success) configFailure(config)
+            else if (config.value.hostControl?.supportsNew("agentViews") != true || config.value.control?.supportsNew("controlOperations") != true)
+                ApiResult.Failure(ApiFailure.Http(404, "Agent-view operation receipts are unsupported on this server", "capability.unsupported"))
+            else api.controlOperation(configured, Scope(), requestId)
+        }
+    }
+
+    suspend fun setAgentView(request: com.lateapex.collie.network.AgentViewRequest, expectedContext: ScopedReadContext? = null, beforeDispatch: (() -> Boolean)? = null): ApiResult<com.lateapex.collie.network.AgentViewRouteResponse> = withWritableConnection(expectedContext = expectedContext) {
         val config = api.config(it)
         if (config !is ApiResult.Success) return@withWritableConnection configFailure(config)
         if (config.value.hostControl?.supportsNew("agentViews") != true) return@withWritableConnection ApiResult.Failure(ApiFailure.Http(404, "Terminal agent views are unsupported on this server", "capability.unsupported"))
+        if (beforeDispatch?.invoke() == false) return@withWritableConnection ApiResult.Failure(ApiFailure.Protocol("Original local control custody was not reserved; no mutation was dispatched"))
         api.setAgentView(it, request)
     }
 
-    suspend fun clearAgentView(requestId: String, expectedContext: ScopedReadContext? = null): ApiResult<com.lateapex.collie.network.AgentViewRouteResponse> = withWritableConnection(expectedContext = expectedContext) {
+    suspend fun clearAgentView(requestId: String, expectedContext: ScopedReadContext? = null, beforeDispatch: (() -> Boolean)? = null): ApiResult<com.lateapex.collie.network.AgentViewRouteResponse> = withWritableConnection(expectedContext = expectedContext) {
         val config = api.config(it)
         if (config !is ApiResult.Success) return@withWritableConnection configFailure(config)
         if (config.value.hostControl?.supportsNew("agentViews") != true) return@withWritableConnection ApiResult.Failure(ApiFailure.Http(404, "Terminal agent views are unsupported on this server", "capability.unsupported"))
+        if (beforeDispatch?.invoke() == false) return@withWritableConnection ApiResult.Failure(ApiFailure.Protocol("Original local control custody was not reserved; no mutation was dispatched"))
         api.clearAgentView(it, requestId)
     }
 
@@ -1376,7 +1718,7 @@ class CollieRepository(
             confirmedNoPrompts = confirmedNoPrompts,
             canonicalBody = body,
         )
-        val reserved = try { store.reserve(intent) { isCurrent(context) } } catch (_: Exception) { return intentUnavailable() }
+        val reserved = try { reserveLaunchCustody(store, context, intent) } catch (_: Exception) { return intentUnavailable() }
         if (reserved is ReserveIntentResult.Retired) return staleScope()
         if (reserved is ReserveIntentResult.Unresolved) return unresolvedIntentFailure()
         if (reserved !is ReserveIntentResult.Reserved) {
@@ -1399,7 +1741,7 @@ class CollieRepository(
         val store = launchIntentStore ?: return intentUnavailable()
         if (run.isBlank() || run.length > 200 || (cwd?.length ?: 0) > 4096 || requestId.isBlank() ||
             !writesAllowed(scope, context.key.subjectIdentity) || !context.connection.isPaired) return notConnected()
-        if (unresolvedLaunchIntents(scope).isNotEmpty()) return unresolvedIntentFailure()
+        if (unresolvedLaunchIntents(scope, context).isNotEmpty()) return unresolvedIntentFailure()
         when (val readiness = intentReceiptReadiness(context, scope)) {
             is ApiResult.Failure -> return readiness
             is ApiResult.NotModified -> return intentUnavailable()
@@ -1433,7 +1775,7 @@ class CollieRepository(
             subjectIdentity = context.key.subjectIdentity, operation = "launch.run",
             confirmedNoPrompts = confirmedNoPrompts, canonicalBody = body,
         )
-        val reserved = try { store.reserve(intent) { isCurrent(context) } } catch (_: Exception) { return intentUnavailable() }
+        val reserved = try { reserveLaunchCustody(store, context, intent) } catch (_: Exception) { return intentUnavailable() }
         if (reserved is ReserveIntentResult.Retired) return staleScope()
         if (reserved is ReserveIntentResult.Unresolved) return unresolvedIntentFailure()
         if (reserved !is ReserveIntentResult.Reserved) {
@@ -1470,7 +1812,7 @@ class CollieRepository(
         if (!isCurrent(context) || context.requestScope != scope) return staleScope()
         val store = launchIntentStore ?: return intentUnavailable()
         if (command.isBlank() || requestId.isBlank() || !writesAllowed(scope) || !context.connection.isPaired) return notConnected()
-        if (unresolvedLaunchIntents(scope).isNotEmpty()) return unresolvedIntentFailure()
+        if (unresolvedLaunchIntents(scope, context).isNotEmpty()) return unresolvedIntentFailure()
         val body = intentJson.encodeToString(
             StartLaunchRequest.serializer(),
             StartLaunchRequest(requestId, cwd, command = command),
@@ -1484,7 +1826,7 @@ class CollieRepository(
             receiptMode = LaunchIntentReceiptMode.legacyInitialOnly,
             confirmedNoPrompts = confirmedNoPrompts, canonicalBody = body,
         )
-        val reserved = try { store.reserve(intent) { isCurrent(context) } } catch (_: Exception) { return intentUnavailable() }
+        val reserved = try { reserveLaunchCustody(store, context, intent) } catch (_: Exception) { return intentUnavailable() }
         if (reserved is ReserveIntentResult.Retired) return staleScope()
         if (reserved is ReserveIntentResult.Unresolved) return unresolvedIntentFailure()
         if (reserved !is ReserveIntentResult.Reserved) {
@@ -1497,7 +1839,9 @@ class CollieRepository(
         return try {
             val context = expectedContext ?: readContext(scope) ?: return emptyList()
             if (!isCurrent(context)) return emptyList()
-            launchIntentStore?.all().orEmpty().filter { record ->
+            val route = context.savedServerCustodyRoute()
+            if (context.committedServerId != null && route == null) return emptyList()
+            (if (route == null) launchIntentStore?.all() else launchIntentStore?.all(route)).orEmpty().filter { record ->
                 record.state == LaunchIntentState.unknown && intentMatches(record.intent, context, record.intent.operation)
             }.takeIf { isCurrent(context) }.orEmpty()
         } catch (_: Exception) { emptyList() }
@@ -1505,15 +1849,15 @@ class CollieRepository(
 
     /** An explicit retry replays the exact persisted body and ID; startup never calls this method. */
     suspend fun retryLaunchIntent(scope: Scope, requestId: String, expectedContext: ScopedReadContext? = null): ApiResult<CreateResponse> {
+        val context = expectedContext ?: readContext(scope) ?: return notConnected()
         val store = launchIntentStore ?: return intentUnavailable()
-        val record = runCatching { store.get(requestId) }.getOrNull() ?: return intentUnavailable()
+        val record = runCatching { getLaunchCustody(store, context, requestId) }.getOrNull() ?: return intentUnavailable()
         if (record.state != LaunchIntentState.unknown || record.intent.receiptMode != LaunchIntentReceiptMode.ownerBound ||
             record.intent.operation !in setOf("launch", "launch.run")) {
             return ApiResult.Failure(ApiFailure.Http(409, "Only an unresolved launch can be retried", "launch.request_mismatch"))
         }
         // Reconcile the owning topology before the user's deliberate same-ID replay. This is a read;
         // it never infers success from a similar label and never dispatches the saved write.
-        val context = expectedContext ?: readContext(scope) ?: return notConnected()
         if (!isCurrent(context) || context.key.scope != scope) return staleScope()
         val refreshed = snapshot(scope, context)
         if (!isCurrent(context)) return staleScope()
@@ -1532,16 +1876,22 @@ class CollieRepository(
         return dispatchLaunchIntent(context, record)
     }
 
-    fun abandonLaunchIntent(scope: Scope, requestId: String): ApiResult<ActionResponse> {
-        val context = readContext(scope) ?: return notConnected()
+    fun abandonLaunchIntent(scope: Scope, requestId: String, expectedContext: ScopedReadContext? = null): ApiResult<ActionResponse> {
+        val context = expectedContext ?: readContext(scope) ?: return notConnected()
+        if (context.requestScope != scope || !isCurrent(context)) return staleScope()
         val store = launchIntentStore ?: return intentUnavailable()
-        val record = runCatching { store.get(requestId) }.getOrNull() ?: return intentUnavailable()
+        val record = runCatching { getLaunchCustody(store, context, requestId) }.getOrNull() ?: return intentUnavailable()
         if (!isCurrent(context) || record.state != LaunchIntentState.unknown ||
             !intentMatches(record.intent, context, record.intent.operation)) {
             return ApiResult.Failure(ApiFailure.Http(409, "The saved request is not abandonable in this scope", "launch.request_mismatch"))
         }
         return try {
-            if (!store.abandonUnknown(requestId, record.intent.bodySha256)) {
+            val abandoned = acknowledgeLocalCustody(context) {
+                record.intent.savedServerRoute?.let { store.abandonUnknown(it, requestId, record.intent.bodySha256) }
+                    ?: store.abandonUnknown(requestId, record.intent.bodySha256)
+            }
+            if (!abandoned && disposed.get()) return staleScope()
+            if (!abandoned) {
                 ApiResult.Failure(ApiFailure.Http(409, "The saved request changed before it could be abandoned", "launch.request_mismatch"))
             } else ApiResult.Success(ActionResponse(ok = true), 200)
         } catch (_: Exception) {
@@ -1607,13 +1957,34 @@ class CollieRepository(
         }
     }
 
+    private fun reserveLaunchCustody(store: LaunchIntentStore, context: ScopedReadContext, intent: FrozenLaunchIntent): ReserveIntentResult {
+        val route = context.savedServerCustodyRoute()
+        if (context.committedServerId != null && route == null) return ReserveIntentResult.Retired
+        return if (route == null) store.reserve(intent) { isCurrent(context) }
+            else store.reserve(route, intent) { isCurrent(context) }
+    }
+    private fun getLaunchCustody(store: LaunchIntentStore, context: ScopedReadContext, requestId: String): StoredLaunchIntent? {
+        if (!isCurrent(context)) return null
+        val route = context.savedServerCustodyRoute()
+        if (context.committedServerId != null && route == null) return null
+        return if (route == null) store.get(requestId) else store.get(route, requestId)
+    }
+    private fun transitionLaunchCustody(store: LaunchIntentStore, record: StoredLaunchIntent,
+        state: LaunchIntentState, receipt: String? = null): StoredLaunchIntent? = record.intent.savedServerRoute?.let {
+            store.transition(it, record.intent.requestId, record.intent.bodySha256, state, receipt)
+        } ?: if (record.intent.savedServerRoute == null)
+            store.transition(record.intent.requestId, record.intent.bodySha256, state, receipt) else null
+
     private fun persistIntentState(record: StoredLaunchIntent, state: LaunchIntentState): Boolean = try {
         val store = launchIntentStore ?: return false
-        val current = store.get(record.intent.requestId) ?: return false
-        current.state == state || store.transition(record.intent.requestId, record.intent.bodySha256, state) != null
+        val current = record.intent.savedServerRoute?.let { store.get(it, record.intent.requestId) }
+            ?: if (record.intent.savedServerRoute == null) store.get(record.intent.requestId) else null
+        current != null && current.intent == record.intent && (current.state == state || transitionLaunchCustody(store, record, state) != null)
     } catch (_: Exception) { false }
 
     private fun intentMatches(intent: FrozenLaunchIntent, context: ScopedReadContext, operation: String): Boolean =
+        (if (context.committedServerId == null) intent.savedServerRoute == null else
+            context.savedServerCustodyRoute()?.let { it == intent.savedServerRoute } == true) &&
         intent.origin == context.key.origin && intent.mount == context.key.origin &&
             // These counters fence live actors but reset with the process and change on same-owner
             // lead takeover. Stable owner/scope fields below govern deliberate crash recovery.
@@ -1730,7 +2101,7 @@ class CollieRepository(
             subjectIdentity = context.key.subjectIdentity, operation = "worktree.createAt",
             confirmedNoPrompts = confirmedNoPrompts, canonicalBody = body,
         )
-        val reserved = try { store.reserve(intent) { isCurrent(context) } } catch (_: Exception) { return intentUnavailable() }
+        val reserved = try { reserveLaunchCustody(store, context, intent) } catch (_: Exception) { return intentUnavailable() }
         if (reserved is ReserveIntentResult.Retired) return staleScope()
         if (reserved is ReserveIntentResult.Unresolved) return unresolvedIntentFailure()
         if (reserved !is ReserveIntentResult.Reserved) {
@@ -1768,7 +2139,7 @@ class CollieRepository(
             subjectIdentity = context.key.subjectIdentity, operation = "worktree.create", targetIdentity = workspaceId,
             confirmedNoPrompts = false, canonicalBody = body,
         )
-        val reserved = try { store.reserve(intent) { isCurrent(context) } } catch (_: Exception) { return intentUnavailable() }
+        val reserved = try { reserveLaunchCustody(store, context, intent) } catch (_: Exception) { return intentUnavailable() }
         if (reserved is ReserveIntentResult.Retired) return staleScope()
         if (reserved is ReserveIntentResult.Unresolved) return unresolvedIntentFailure()
         if (reserved !is ReserveIntentResult.Reserved) {
@@ -1778,12 +2149,12 @@ class CollieRepository(
     }
 
     suspend fun retryWorktreeIntent(scope: Scope, requestId: String, expectedContext: ScopedReadContext? = null): ApiResult<WorktreeOpenResponse> {
+        val context = expectedContext ?: readContext(scope) ?: return notConnected()
         val store = launchIntentStore ?: return intentUnavailable()
-        val record = runCatching { store.get(requestId) }.getOrNull() ?: return intentUnavailable()
+        val record = runCatching { getLaunchCustody(store, context, requestId) }.getOrNull() ?: return intentUnavailable()
         if (record.state != LaunchIntentState.unknown || record.intent.receiptMode != LaunchIntentReceiptMode.ownerBound || record.intent.operation !in setOf("worktree.createAt", "worktree.create")) {
             return ApiResult.Failure(ApiFailure.Http(409, "The saved worktree request is not retryable in this scope", "launch.request_mismatch"))
         }
-        val context = expectedContext ?: readContext(scope) ?: return notConnected()
         if (!isCurrent(context) || context.requestScope != scope) return staleScope()
         val refreshed = snapshot(scope, context)
         if (!isCurrent(context)) return staleScope()
@@ -1825,7 +2196,7 @@ class CollieRepository(
             receiptMode = LaunchIntentReceiptMode.legacyInitialOnly,
             confirmedNoPrompts = false, canonicalBody = body,
         )
-        val reserved = try { store.reserve(intent) { isCurrent(context) } } catch (_: Exception) { return intentUnavailable() }
+        val reserved = try { reserveLaunchCustody(store, context, intent) } catch (_: Exception) { return intentUnavailable() }
         if (reserved is ReserveIntentResult.Retired) return staleScope()
         if (reserved is ReserveIntentResult.Unresolved) return unresolvedIntentFailure()
         if (reserved !is ReserveIntentResult.Reserved) {
@@ -1850,7 +2221,7 @@ class CollieRepository(
         if (!isCurrent(context) || context.key.scope != scope) return staleScope()
         val store = launchIntentStore ?: return intentUnavailable()
         if (!writesAllowed(scope) || !context.connection.isPaired) return notConnected()
-        if (unresolvedLaunchIntents(scope).isNotEmpty()) return unresolvedIntentFailure()
+        if (unresolvedLaunchIntents(scope, context).isNotEmpty()) return unresolvedIntentFailure()
         when (val readiness = intentReceiptReadiness(context, scope)) {
             is ApiResult.Failure -> return readiness
             is ApiResult.NotModified -> return intentUnavailable()
@@ -1931,7 +2302,7 @@ class CollieRepository(
             subjectIdentity = context.key.subjectIdentity, operation = "launcher.add", targetIdentity = "added-launcher-row",
             confirmedNoPrompts = policyNoPrompts && confirmedNoPrompts, canonicalBody = canonicalBody,
         )
-        val reserved = try { store.reserve(intent) { isCurrent(context) } } catch (_: Exception) { return intentUnavailable() }
+        val reserved = try { reserveLaunchCustody(store, context, intent) } catch (_: Exception) { return intentUnavailable() }
         if (reserved is ReserveIntentResult.Retired) return staleScope()
         if (reserved is ReserveIntentResult.Unresolved) return unresolvedIntentFailure()
         if (reserved !is ReserveIntentResult.Reserved) {
@@ -1941,12 +2312,12 @@ class CollieRepository(
     }
 
     suspend fun retryAddedLauncherIntent(scope: Scope, requestId: String, expectedContext: ScopedReadContext? = null): ApiResult<AddedLauncherResponse> {
+        val context = expectedContext ?: readContext(scope) ?: return notConnected()
         val store = launchIntentStore ?: return intentUnavailable()
-        val record = runCatching { store.get(requestId) }.getOrNull() ?: return intentUnavailable()
+        val record = runCatching { getLaunchCustody(store, context, requestId) }.getOrNull() ?: return intentUnavailable()
         if (record.state != LaunchIntentState.unknown || record.intent.receiptMode != LaunchIntentReceiptMode.ownerBound || record.intent.operation != "launcher.add") {
             return ApiResult.Failure(ApiFailure.Http(409, "The saved launcher request is not retryable in this scope", "launch.request_mismatch"))
         }
-        val context = expectedContext ?: readContext(scope) ?: return notConnected()
         if (!isCurrent(context) || context.key.scope != scope) return staleScope()
         val refreshed = snapshot(scope, context)
         if (!isCurrent(context)) return staleScope()
@@ -2096,7 +2467,8 @@ class CollieRepository(
         scope: Scope? = null,
         label: String? = null,
         cwd: String? = null,
-    ): ApiResult<CreateResponse> = withResolvedWritableConnection(scope) { configured, requestScope ->
+        expectedContext: ScopedReadContext? = null,
+    ): ApiResult<CreateResponse> = withResolvedWritableConnection(scope, expectedContext) { configured, requestScope ->
         api.createWorkspace(configured, requestScope, label, cwd)
     }
 
@@ -2116,8 +2488,8 @@ class CollieRepository(
     /** Host administration deliberately drops the selected session; only the selected host crosses this boundary. */
     private fun hostOnly(scope: Scope?): Scope = Scope(host = scope?.host)
 
-    suspend fun hostIntegrations(scope: Scope? = selectedScope.value): ApiResult<HostIntegrationsResponse> =
-        withResolvedConnection(hostOnly(scope)) { configured, requestScope ->
+    suspend fun hostIntegrations(scope: Scope? = selectedScope.value, expectedContext: ScopedReadContext? = null): ApiResult<HostIntegrationsResponse> =
+        withResolvedConnection(hostOnly(scope), expectedContext) { configured, requestScope ->
             if (!configured.isPaired) return@withResolvedConnection ApiResult.Failure(ApiFailure.Http(403, "Pair this device to inspect host integrations", "pairing.required"))
             val config = api.config(configured, requestScope)
             if (config !is ApiResult.Success || config.value.hostControl?.supportsNew("integrations") != true) {
@@ -2310,8 +2682,8 @@ class CollieRepository(
             api.applyHostPluginConfigEdit(configured, requestScope, pluginId, request)
         }
 
-    suspend fun hostIntegrationStatus(scope: Scope? = selectedScope.value): ApiResult<HostIntegrationsResponse> =
-        withResolvedConnection(hostOnly(scope)) { configured, requestScope ->
+    suspend fun hostIntegrationStatus(scope: Scope? = selectedScope.value, expectedContext: ScopedReadContext? = null): ApiResult<HostIntegrationsResponse> =
+        withResolvedConnection(hostOnly(scope), expectedContext) { configured, requestScope ->
             if (!configured.isPaired) return@withResolvedConnection ApiResult.Failure(ApiFailure.Http(403, "Pair this device to inspect host integration details", "device.not_authorised"))
             val config = api.config(configured, requestScope)
             if (config !is ApiResult.Success || config.value.hostControl?.supportsNew("integrations") != true) {
@@ -2320,8 +2692,8 @@ class CollieRepository(
             api.hostIntegrationStatus(configured, requestScope)
         }
 
-    suspend fun agentManifestStatus(scope: Scope? = selectedScope.value): ApiResult<AgentManifestStatusResponse> =
-        withResolvedConnection(hostOnly(scope)) { configured, requestScope ->
+    suspend fun agentManifestStatus(scope: Scope? = selectedScope.value, expectedContext: ScopedReadContext? = null): ApiResult<AgentManifestStatusResponse> =
+        withResolvedConnection(hostOnly(scope), expectedContext) { configured, requestScope ->
             if (!configured.isPaired) return@withResolvedConnection ApiResult.Failure(ApiFailure.Http(403, "Pair this device to inspect agent manifests", "device.not_authorised"))
             val config = api.config(configured, requestScope)
             if (config !is ApiResult.Success || config.value.hostControl?.supportsNew("agentManifests") != true) {
@@ -2330,8 +2702,8 @@ class CollieRepository(
             api.agentManifestStatus(configured, requestScope)
         }
 
-    suspend fun planHostOperation(intent: HostOperationIntent, scope: Scope? = selectedScope.value): ApiResult<HostOperationPlanResponse> =
-        withResolvedConnection(hostOnly(scope)) { configured, requestScope ->
+    suspend fun planHostOperation(intent: HostOperationIntent, scope: Scope? = selectedScope.value, expectedContext: ScopedReadContext? = null): ApiResult<HostOperationPlanResponse> =
+        withResolvedConnection(hostOnly(scope), expectedContext) { configured, requestScope ->
             if (!configured.isPaired) return@withResolvedConnection ApiResult.Failure(ApiFailure.Http(403, "Pair this device before planning host changes", "pairing.required"))
             val config = api.config(configured, requestScope)
             if (config !is ApiResult.Success || config.value.hostControl?.supportsNew(intent.capability) != true) {
@@ -2340,8 +2712,8 @@ class CollieRepository(
             api.planHostOperation(configured, requestScope, intent)
         }
 
-    suspend fun applyHostOperation(intent: HostOperationIntent, request: HostOperationRequest, scope: Scope? = selectedScope.value): ApiResult<HostOperationResponse> =
-        withResolvedWritableConnection(hostOnly(scope)) { configured, requestScope ->
+    suspend fun applyHostOperation(intent: HostOperationIntent, request: HostOperationRequest, scope: Scope? = selectedScope.value, expectedContext: ScopedReadContext? = null): ApiResult<HostOperationResponse> =
+        withResolvedWritableConnection(hostOnly(scope), expectedContext) { configured, requestScope ->
             if (!configured.isPaired || !writesAllowed(requestScope)) return@withResolvedWritableConnection ApiResult.Failure(ApiFailure.Http(403, "Pair and authorize this device before changing host integrations", "device.not_authorised"))
             val config = api.config(configured, requestScope)
             if (config !is ApiResult.Success || config.value.hostControl?.supportsNew(intent.capability) != true) {
@@ -2355,7 +2727,8 @@ class CollieRepository(
         command: String,
         scope: Scope? = null,
         besidePaneId: String? = null,
-    ): ApiResult<CreateResponse> = withResolvedWritableConnection(scope) { configured, requestScope ->
+        expectedContext: ScopedReadContext? = null,
+    ): ApiResult<CreateResponse> = withResolvedWritableConnection(scope, expectedContext) { configured, requestScope ->
         require(command.isNotBlank())
         api.launch(configured, requestScope, command, besidePaneId)
     }
@@ -2420,7 +2793,7 @@ class CollieRepository(
             plannedWorktreePath = plan?.path, plannedWorktreeBranch = plan?.branch,
             confirmedNoPrompts = force, canonicalBody = body,
         )
-        val reserved = try { store.reserve(intent) { isCurrent(context) } } catch (_: Exception) { return intentUnavailable() }
+        val reserved = try { reserveLaunchCustody(store, context, intent) } catch (_: Exception) { return intentUnavailable() }
         if (reserved is ReserveIntentResult.Retired) return staleScope()
         if (reserved is ReserveIntentResult.Unresolved) return unresolvedIntentFailure()
         if (reserved !is ReserveIntentResult.Reserved) return ApiResult.Failure(ApiFailure.Http(409, "This request ID is already bound to a saved intent", "operation.request_mismatch"))
@@ -2429,12 +2802,12 @@ class CollieRepository(
 
     /** Deliberate same-ID replay; the owner returns its durable receipt without dispatching twice. */
     suspend fun retryWorktreeRemovalIntent(scope: Scope, requestId: String, expectedContext: ScopedReadContext? = null): ApiResult<WorktreeRemoveResponse> {
+        val context = expectedContext ?: readContext(scope) ?: return notConnected()
         val store = launchIntentStore ?: return intentUnavailable()
-        val record = runCatching { store.get(requestId) }.getOrNull() ?: return intentUnavailable()
+        val record = runCatching { getLaunchCustody(store, context, requestId) }.getOrNull() ?: return intentUnavailable()
         if (record.state != LaunchIntentState.unknown || record.intent.operation != "worktree.remove" || record.intent.targetIdentity.isNullOrBlank()) {
             return ApiResult.Failure(ApiFailure.Http(409, "The saved removal request is not unresolved in this scope", "operation.request_mismatch"))
         }
-        val context = expectedContext ?: readContext(scope) ?: return notConnected()
         if (!isCurrent(context) || context.requestScope != scope) return staleScope()
         if (!intentMatches(record.intent, context, "worktree.remove")) return ApiResult.Failure(ApiFailure.Http(409, "The saved removal belongs to a different owner or scope", "operation.request_mismatch"))
         when (val readiness = intentReceiptReadiness(context, scope)) {
@@ -2467,7 +2840,7 @@ class CollieRepository(
                 } else if (result.value.validFor(workspaceId, frozen.force, frozen.requestId) &&
                     (record.intent.plannedWorktreePath == null || result.value.path == record.intent.plannedWorktreePath && result.value.branch == record.intent.plannedWorktreeBranch)) {
                     val reference = "control-op:${frozen.requestId}"
-                    if (launchIntentStore?.transition(frozen.requestId, record.intent.bodySha256, LaunchIntentState.succeeded, reference) == null) intentUnknown() else result
+                    if (launchIntentStore?.let { transitionLaunchCustody(it, record, LaunchIntentState.succeeded, reference) } == null) intentUnknown() else result
                 } else {
                     persistIntentState(record, LaunchIntentState.unknown); intentUnknown()
                 }
@@ -2499,8 +2872,8 @@ class CollieRepository(
             if (context != null && (!isCurrent(context) || it !== context.connection)) staleScope() else api.transcribe(it, audio)
         }
 
-    suspend fun notificationPreferences(): ApiResult<NotifyPreferences> =
-        withConnection(block = api::notificationPreferences)
+    suspend fun notificationPreferences(expectedContext: ScopedReadContext? = null): ApiResult<NotifyPreferences> =
+        withConnection(expectedContext = expectedContext, block = api::notificationPreferences)
 
     /** The catalog is always owned by the connected lead; never label it as a peer's provenance. */
     suspend fun cacheRules(scope: Scope = selectedScope.value, subjectIdentity: String? = activeSubject, etag: String? = null, expectedContext: ScopedReadContext? = null): ApiResult<CacheRulesResponse> {
@@ -2515,40 +2888,42 @@ class CollieRepository(
     suspend fun setCacheWatch(address: PaneAddress, on: Boolean, expectedContext: ScopedReadContext? = null): ApiResult<CacheWatchResponse> =
         withConnection(address.scope, address.paneId, expectedContext) { api.setCacheWatch(it, address, on) }
 
-    suspend fun cacheWatchList(): ApiResult<CacheWatchListResponse> =
-        withConnection(block = api::cacheWatchList)
+    suspend fun cacheWatchList(expectedContext: ScopedReadContext? = null): ApiResult<CacheWatchListResponse> =
+        withConnection(expectedContext = expectedContext, block = api::cacheWatchList)
 
-    suspend fun forgetCacheWatch(id: String): ApiResult<CacheWatchListResponse> =
-        withConnection { api.forgetCacheWatch(it, id) }
+    suspend fun forgetCacheWatch(id: String, expectedContext: ScopedReadContext? = null): ApiResult<CacheWatchListResponse> =
+        withConnection(expectedContext = expectedContext) { api.forgetCacheWatch(it, id) }
 
     suspend fun setNotificationPreferences(
         patch: NotifyPreferencesPatch,
-    ): ApiResult<NotifyPreferences> = withDeviceOwnedConnection {
+        expectedContext: ScopedReadContext? = null,
+    ): ApiResult<NotifyPreferences> = withDeviceOwnedConnection(expectedContext) {
         api.setNotificationPreferences(it, patch)
     }
 
-    suspend fun setNotificationSnooze(snoozedUntil: Long?): ApiResult<NotificationState> =
-        withDeviceOwnedConnection { api.setNotificationSnooze(it, snoozedUntil) }
+    suspend fun setNotificationSnooze(snoozedUntil: Long?, expectedContext: ScopedReadContext? = null): ApiResult<NotificationState> =
+        withDeviceOwnedConnection(expectedContext) { api.setNotificationSnooze(it, snoozedUntil) }
 
-    suspend fun checkForUpdates(): ApiResult<UpdateInfo> = withConnection(block = api::checkForUpdates)
+    suspend fun checkForUpdates(expectedContext: ScopedReadContext? = null): ApiResult<UpdateInfo> = withConnection(expectedContext = expectedContext, block = api::checkForUpdates)
 
-    suspend fun updateState(): ApiResult<UpdateCheckResponse> = withConnection(block = api::updateState)
+    suspend fun updateState(expectedContext: ScopedReadContext? = null): ApiResult<UpdateCheckResponse> = withConnection(expectedContext = expectedContext, block = api::updateState)
 
-    suspend fun standbyUpdate(): ApiResult<StandbyUpdateResponse> = withConnection(block = api::standbyUpdate)
+    suspend fun standbyUpdate(expectedContext: ScopedReadContext? = null): ApiResult<StandbyUpdateResponse> = withConnection(expectedContext = expectedContext, block = api::standbyUpdate)
 
     suspend fun startUpdate(
         target: String,
         major: Boolean,
         peersOnly: Boolean = false,
-    ): ApiResult<UpdateStartResponse> = withWritableConnection {
+        expectedContext: ScopedReadContext? = null,
+    ): ApiResult<UpdateStartResponse> = withWritableConnection(expectedContext = expectedContext) {
         require(target.isNotBlank())
         api.startUpdate(it, target, major, peersOnly)
     }
 
-    suspend fun snoozeUpdate(): ApiResult<UpdateInfo> = withDeviceOwnedConnection(block = api::snoozeUpdate)
+    suspend fun snoozeUpdate(expectedContext: ScopedReadContext? = null): ApiResult<UpdateInfo> = withDeviceOwnedConnection(expectedContext, block = api::snoozeUpdate)
 
-    suspend fun dismissUpdate(version: String, scope: UpdateDismissalScope): ApiResult<UpdateInfo> =
-        withDeviceOwnedConnection {
+    suspend fun dismissUpdate(version: String, scope: UpdateDismissalScope, expectedContext: ScopedReadContext? = null): ApiResult<UpdateInfo> =
+        withDeviceOwnedConnection(expectedContext) {
             require(version.isNotBlank())
             if (!it.isPaired) return@withDeviceOwnedConnection ApiResult.Failure(
                 ApiFailure.Protocol("Pair this device before dismissing an update notice"),
@@ -2722,13 +3097,24 @@ class CollieRepository(
         return processConnectionResult(actor, result)
     }
 
-    suspend fun disconnect() {
-        invalidateAuthority(AuthorityInvalidation.DISCONNECTED, change = {
-            connectionStore.clear()
-            mutableScope.value = Scope()
-            activeSubject = null
-            true
-        })
+
+
+    /** Retire only the credential presented by an original confirmation, never a successor. */
+    suspend fun disconnect(expected: ScopedReadContext): Boolean {
+        val transition = synchronized(readAdmissionLock) {
+            if (!isCurrent(expected)) return false
+            val committed = connectionStore.captureCommitted() ?: return false
+            if (committed.connection !== expected.connection || committed.incarnationId != expected.connectionIncarnation)
+                return false
+            prepareAuthorityTransitionLocked {
+                if (!connectionStore.compareAndSet(committed, null)) false else {
+                    mutableScope.value = Scope()
+                    activeSubject = null
+                    true
+                }
+            }
+        } ?: return false
+        return completeAuthorityTransition(AuthorityInvalidation.DISCONNECTED, transition)
     }
 
     fun demoteToReadOnly() {
@@ -2737,7 +3123,19 @@ class CollieRepository(
     }
 
     private fun demoteToReadOnly(expected: ScopedReadContext) {
-        invalidateAuthority(AuthorityInvalidation.PAIRING_RETIRED, change = {
+        val coordinator = ownerAdmissionCoordinator
+        val target = ownerAdmissionTarget(expected)
+        if (coordinator != null && target != null) {
+            val work = synchronized(readAdmissionLock) {
+                if (!isCurrent(expected)) return
+                // Proven denial closes every original lane before encryption/disk can block.
+                val closed = coordinator.closeOwner(target.projection, target.witness,
+                    OwnerAdmissionCloseReason.PAIRING_RETIRED, permanent = true) ?: return
+                retireCredentialLocked(expected)
+                closed
+            }
+            work?.let(coordinator::deliver)
+        } else invalidateAuthority(AuthorityInvalidation.PAIRING_RETIRED, change = {
             retireCredentialLocked(expected)
         })
     }
@@ -2749,11 +3147,14 @@ class CollieRepository(
         val committed = connectionStore.captureCommitted()
         if (original.committedStore && (committed == null || committed.incarnationId != original.connectionIncarnation ||
             committed.connection !== expected)) return false
-        val replacement = Connection(expected.origin, expected.label, null)
+        // Registry projections keep saved-server metadata separate from the active credential.
+        // Retire only the exact committed credential; never publish a synthetic tokenless owner.
+        val replacement: Connection? = if (connectionStore is ServerConnectionStore) null
+            else Connection(expected.origin, expected.label, null)
         var failure: CredentialRetirementFailure? = null
         val replaced = try {
             if (original.committedStore) connectionStore.compareAndSet(committed!!, replacement)
-            else connectionStore.compareAndSet(expected, replacement)
+            else connectionStore.compareAndSet(expected, requireNotNull(replacement))
         } catch (_: Exception) {
             failure = CredentialRetirementFailure.PERSISTENCE_FAILED
             false
@@ -2841,7 +3242,7 @@ class CollieRepository(
         if (!deviceOwnedAdmission()) return ApiResult.Failure(ApiFailure.Http(403, "device not authorised for sensitive layout data", "device.not_authorised"))
         // `mutation=true` with the device-owned actor branch rechecks this factor immediately before
         // transport, without requiring the separate terminal write grant.
-        return withConnectionOf(context.connection, scope, subject, mutation = true, expectedContext = context, deviceRead = true, block = block)
+        return withConnectionOf(context.connection, scope, subject, mutation = true, expectedContext = context, deviceRead = true, trackRead = true, block = block)
     }
 
     private suspend fun <T> withScopedLayoutWrite(
@@ -2864,9 +3265,10 @@ class CollieRepository(
         mutation: Boolean = false,
         expectedContext: ScopedReadContext? = null,
         deviceRead: Boolean = false,
+        trackRead: Boolean = !mutation,
         block: suspend (Connection) -> ApiResult<T>,
     ): ApiResult<T> = withConnectionOfTarget(
-        configured, readTarget(scope, expectedContext = expectedContext), mutation, expectedContext != null && !deviceRead, deviceRead, block,
+        configured, readTarget(scope, expectedContext = expectedContext), mutation, expectedContext != null && !deviceRead, deviceRead, trackRead, block,
     )
 
     private suspend fun <T> withConnectionOf(
@@ -2876,10 +3278,11 @@ class CollieRepository(
         mutation: Boolean = false,
         expectedContext: ScopedReadContext? = null,
         deviceRead: Boolean = false,
+        trackRead: Boolean = !mutation,
         block: suspend (Connection) -> ApiResult<T>,
     ): ApiResult<T> = withConnectionOfTarget(
         configured, readTarget(scope, subjectIdentity, expectedContext, useSelectedSubject = false),
-        mutation, expectedContext != null && !deviceRead, deviceRead, block,
+        mutation, expectedContext != null && !deviceRead, deviceRead, trackRead, block,
     )
 
     /** Child jobs cancel reads; writes discard stale replies without claiming dispatch failed. */
@@ -2889,8 +3292,10 @@ class CollieRepository(
         mutation: Boolean,
         checkWriteAuthority: Boolean,
         deviceRead: Boolean,
+        trackRead: Boolean,
         block: suspend (Connection) -> ApiResult<T>,
     ): ApiResult<T> = try { coroutineScope {
+        if (disposed.get()) return@coroutineScope staleScope()
         target ?: return@coroutineScope notConnected()
         val context = target.context
         val requestScope = target.scope
@@ -2914,7 +3319,7 @@ class CollieRepository(
         }
         val coroutineContext = currentCoroutineContext()
         val job = coroutineContext[Job]!!
-        if (!mutation) {
+        if (trackRead) {
             beforeReadAdmissionForTesting()
             val admitted = synchronized(readAdmissionLock) {
                 if (!isCurrent(context)) false else {
@@ -2953,6 +3358,7 @@ class CollieRepository(
         if (!isCurrent(context)) return staleScope()
         beforeConnectionResultPublicationForTesting()
         var transition: AuthorityTransition? = null
+        var ownerClose: OwnerAdmissionCloseWork? = null
         var reason = AuthorityInvalidation.ACCESS_FROZEN
         val publishedResult: ApiResult<T> = synchronized(readAdmissionLock) {
             if (!isCurrent(context)) return staleScope()
@@ -2962,7 +3368,18 @@ class CollieRepository(
                 is ApiResult.Failure -> null
             }
             val authority = responseAuthority?.let { "${it.leadId}/${it.epoch}" }
-            if (authority != null && observedLeadAuthority != null && observedLeadAuthority != authority) {
+            val ownerTarget = ownerAdmissionTarget(context)
+            val coordinator = ownerAdmissionCoordinator
+            if (authority != null && ownerTarget != null && coordinator != null) {
+                ownerClose = coordinator.observeControlAuthority(ownerTarget.projection, ownerTarget.witness, authority)
+                if (ownerClose != null) {
+                    if (requestJob != null) scopeJobs.remove(requestJob)
+                    staleScope()
+                } else {
+                    observedLeadAuthority = authority
+                    result
+                }
+            } else if (authority != null && observedLeadAuthority != null && observedLeadAuthority != authority) {
                 if (requestJob != null) scopeJobs.remove(requestJob)
                 reason = AuthorityInvalidation.LEAD_CHANGED
                 transition = prepareAuthorityTransitionLocked {
@@ -2979,28 +3396,47 @@ class CollieRepository(
                     if (requestJob != null) scopeJobs.remove(requestJob)
                 }
                 reason = if (pairingRetired) AuthorityInvalidation.PAIRING_RETIRED else AuthorityInvalidation.ACCESS_FROZEN
-                transition = prepareAuthorityTransitionLocked(
-                    refusal = AuthorityRefusal.from(result.error),
-                    change = {
-                        if (pairingRetired) {
-                            // Only the failed incarnation may be removed, before callbacks/ACK.
-                            // Store CAS also fences direct store.save outside the repository lock.
-                            if (!retireCredentialLocked(context)) return@prepareAuthorityTransitionLocked false
-                        } else if (!matchesCommitted(context)) return@prepareAuthorityTransitionLocked false
-                        accessFailure = result.error
-                        true
-                    },
-                    // Ordinary transport/unsupported failures settle visibly on the same read actor.
-                    // Access refusals retire all previously admitted reads before a fresh refresh.
-                    retiresReadActor = pairingRetired || accessFrozen,
-                )
-                if (transition == null) staleScope() else result
+                if ((pairingRetired || accessFrozen) && ownerTarget != null && coordinator != null) {
+                    if (pairingRetired) {
+                        // A proven denial is already authoritative, even if local persistence
+                        // blocks or fails. Close only the exact still-committed original owner.
+                        ownerClose = coordinator.closeOwner(ownerTarget.projection, ownerTarget.witness,
+                            OwnerAdmissionCloseReason.PAIRING_RETIRED, permanent = true,
+                            refusal = AuthorityRefusal.from(result.error))
+                        if (ownerClose == null || !retireCredentialLocked(context)) return@synchronized staleScope()
+                    } else {
+                        if (!matchesCommitted(context)) return@synchronized staleScope()
+                        ownerClose = coordinator.closeOwner(ownerTarget.projection, ownerTarget.witness,
+                            OwnerAdmissionCloseReason.ACCESS_FROZEN, refusal = AuthorityRefusal.from(result.error))
+                    }
+                    if (ownerClose == null) staleScope() else {
+                        if (requestJob != null) scopeJobs.remove(requestJob)
+                        result
+                    }
+                } else {
+                    transition = prepareAuthorityTransitionLocked(
+                        refusal = AuthorityRefusal.from(result.error),
+                        change = {
+                            if (pairingRetired) {
+                                // Only the failed incarnation may be removed, before callbacks/ACK.
+                                if (!retireCredentialLocked(context)) return@prepareAuthorityTransitionLocked false
+                            } else if (!matchesCommitted(context)) return@prepareAuthorityTransitionLocked false
+                            accessFailure = result.error
+                            true
+                        },
+                        // Ordinary transport/unsupported failures settle visibly on the same read actor.
+                        // Access refusals retire all previously admitted reads before a fresh refresh.
+                        retiresReadActor = pairingRetired || accessFrozen,
+                    )
+                    if (transition == null) staleScope() else result
+                }
             } else {
                 if (authority != null) observedLeadAuthority = authority
                 result
             }
         }
         transition?.let { completeAuthorityTransition(reason, it) }
+        ownerClose?.let { ownerAdmissionCoordinator?.deliver(it) }
         return publishedResult
     }
 
@@ -3008,10 +3444,12 @@ class CollieRepository(
         (accessFailure as? ApiFailure.Http)?.status !in setOf(401, 403)
 
     /** Device-owned preferences keep read admission; saved/offline authority cannot dispatch writes. */
-    private suspend fun <T> withDeviceOwnedConnection(block: suspend (Connection) -> ApiResult<T>): ApiResult<T> {
+    private suspend fun <T> withDeviceOwnedConnection(expectedContext: ScopedReadContext? = null, block: suspend (Connection) -> ApiResult<T>): ApiResult<T> {
+        if (disposed.get()) return staleScope()
         if (!deviceOwnedAdmission()) return staleScope()
         val configured = connection.value ?: return notConnected()
-        return withConnectionOf(configured, mutation = true, block = block)
+        return withConnectionOf(configured, mutation = true, expectedContext = expectedContext,
+            deviceRead = expectedContext != null, block = block)
     }
 
     private suspend fun <T> withWritableConnection(

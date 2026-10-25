@@ -33,12 +33,14 @@ class PackTakeoverActivityTest {
     private val dispatcher = StandardTestDispatcher()
     private val controllers = mutableListOf<org.robolectric.android.controller.ActivityController<PackActivity>>()
     private val context = ApplicationProvider.getApplicationContext<Context>()
+    private lateinit var savedFixture: LegacyActivityFixture
     private val original = Connection(CollieOrigin("https://collie.example/mount/"), "phone", "private-bearer")
     @Before fun before() {
         Dispatchers.setMain(dispatcher)
+        savedFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext())
         context.getSharedPreferences("collie_takeover_v1", Context.MODE_PRIVATE).edit().clear().commit()
     }
-    @After fun after() { Dispatchers.resetMain() }
+    @After fun after() { savedFixture.close(); Dispatchers.resetMain() }
     private class Store(initial: Connection) : ConnectionStore {
         override val connection = MutableStateFlow<Connection?>(initial)
         override fun save(connection: Connection) { this.connection.value = connection }
@@ -61,8 +63,13 @@ class PackTakeoverActivityTest {
         }
         override suspend fun takeover(connection: Connection): ApiResult<TakeoverResponse> { posts++; return result }
     }
-    private fun screen(repository: CollieRepository): org.robolectric.android.controller.ActivityController<PackActivity> =
-        Robolectric.buildActivity(PackActivity::class.java).also { it.get().repositoryForTests = repository; controllers += it }.create().start().resume()
+    private fun screen(repository: CollieRepository): org.robolectric.android.controller.ActivityController<PackActivity> {
+        val owner = savedFixture.installRepository(repository)
+        val intent = owner.envelope(NavigationTarget(NavigationTargetKind.CREW))
+            .putOn(android.content.Intent(context, PackActivity::class.java))
+        return Robolectric.buildActivity(PackActivity::class.java, intent)
+            .also { controllers += it }.create().start().resume()
+    }
 
     private fun screenTest(block: suspend TestScope.() -> Unit) = runTest(dispatcher) {
         try { block() }
@@ -80,9 +87,11 @@ class PackTakeoverActivityTest {
     }
 
     @Test fun coldLeadingAndUnavailableStandbyNeverEnableOrDispatchTakeover() = screenTest {
+        val api = Api()
+        val repository = CollieRepository(api, Store(original), OriginValidator())
         for (state in listOf("cold", "leading", "unavailable")) {
-            val api = Api().also { it.state = state; it.unavailable = state == "unavailable" }
-            val controller = screen(CollieRepository(api, Store(original), OriginValidator()))
+            api.state = state; api.unavailable = state == "unavailable"
+            val controller = screen(repository)
             runCurrent()
             assertFalse(controller.get().findViewById<Button>(R.id.pack_takeover_button).isEnabled)
             controller.get().findViewById<Button>(R.id.pack_takeover_button).performClick(); runCurrent()
@@ -128,7 +137,8 @@ class PackTakeoverActivityTest {
         ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
         Shadows.shadowOf(Looper.getMainLooper()).idle(); runCurrent()
         assertEquals(2, api.healthCalls); assertEquals(0, api.posts)
-        store.save(Connection(original.origin, "replacement", "replacement-bearer"))
+        val retired = savedFixture.owner.replaceCredential(Connection(original.origin, "replacement", "replacement-bearer"))
+        assertTrue(retired.mutation is com.lateapex.collie.data.RegistryMutationResult.Committed)
         api.healthGate!!.complete(Unit); runCurrent()
         assertEquals(0, api.posts); assertFalse(DeputyTakeoverGuard(context).pending(original))
         controller.pause().stop().destroy()

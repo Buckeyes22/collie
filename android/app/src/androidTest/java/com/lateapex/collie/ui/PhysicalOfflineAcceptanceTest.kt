@@ -41,6 +41,8 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class PhysicalOfflineAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     @Test fun selectedOfflinePhaseUsesRealNativeUiAndCurrentPair() {
         val args = InstrumentationRegistry.getArguments()
         val originText = args.getString("liveOrigin")
@@ -54,7 +56,7 @@ class PhysicalOfflineAcceptanceTest {
 
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Offline acceptance is confined to the isolated completion app", BuildConfig.APPLICATION_ID.endsWith(".completiontest"))
-        val connection = app.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("The existing controlled completion pairing must remain installed", connection?.isPaired == true)
         assertEquals("The installed pairing must match the exact supplied origin", expectedOrigin, connection?.origin)
 
@@ -63,7 +65,7 @@ class PhysicalOfflineAcceptanceTest {
             session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
         )
         val address = PaneAddress(scope, CONTROLLED_PANE_ID)
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val preferences = NativePreferences(app)
         val store = preferences.offlineContentStore
         val phase = args.getString("offlinePhase")?.trim()
@@ -76,7 +78,7 @@ class PhysicalOfflineAcceptanceTest {
             "reconnect" -> verifyReconnect(app, address, repository, store)
             "optout" -> optOut(app, store)
         }
-        assertTrue("The acceptance phase must preserve the exact installed pairing", app.container.connectionStore.connection.value === connection)
+        assertTrue("The acceptance phase must preserve the exact installed pairing", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
     }
 
     /** Retained Codex transcript phase; each invocation runs while the real bridge is in one state. */
@@ -103,7 +105,7 @@ class PhysicalOfflineAcceptanceTest {
 
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         assertTrue("Offline Chat acceptance is confined to the isolated completion app", BuildConfig.APPLICATION_ID.endsWith(".completiontest"))
-        val connection = app.container.connectionStore.connection.value
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("The existing controlled completion pairing must remain installed", connection?.isPaired == true)
         assertEquals("The installed pairing must match the exact supplied origin", expectedOrigin, connection?.origin)
         val scope = Scope(
@@ -111,7 +113,7 @@ class PhysicalOfflineAcceptanceTest {
             session = args.getString("liveSession")?.trim()?.takeIf(String::isNotEmpty),
         )
         val address = PaneAddress(scope, CODEX_PANE_ID)
-        val repository = app.container.repository
+        val repository = PhysicalFixturePaths.repository(app)
         val preferences = NativePreferences(app)
         val store = preferences.offlineContentStore
         when (phase) {
@@ -120,7 +122,7 @@ class PhysicalOfflineAcceptanceTest {
             "reconnect" -> verifyCodexChatReconnect(app, address, root!!, sessionId, connection!!, repository, store)
             "optout" -> optOutCodexChat(store)
         }
-        assertTrue("The Chat phase must preserve the exact installed pairing", app.container.connectionStore.connection.value === connection)
+        assertTrue("The Chat phase must preserve the exact installed pairing", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
     }
 
     private fun prepareCodexChat(
@@ -137,14 +139,16 @@ class PhysicalOfflineAcceptanceTest {
 
         ActivityScenario.launch<PaneActivity>(codexPaneIntent(app, address)).use { scenario ->
             await(scenario, "live Codex pane and actual retained Chat reply are available") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 state.pane?.paneId == address.paneId && hasExactLiveCodexPane(state, address, root) && state.savedCopy == null &&
                     hasVendorReply(state.transcript) &&
                     repository.readSource.value is ReadSourceState.Live && store.storageUsage().second > 0
             }
             var acceptedActor: ScopedReadContext? = null
             scenario.onActivity { activity ->
-                val vm = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java]
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val vm = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java)
                 val state = vm.state.value
                 val actor = requireNotNull(state.paneReadContext) { "Live Codex pane must have its accepted actor" }
                 acceptedActor = actor
@@ -155,9 +159,10 @@ class PhysicalOfflineAcceptanceTest {
                 assertTrue("The real transcript response was retained under native one-day consent", store.storageUsage().second > 0)
             }
             val actor = requireNotNull(acceptedActor)
-            verifyLiveCodexChat(repository, address, actor, sessionId)
+            verifyLiveCodexChat(PhysicalFixturePaths.actorRepository(app, actor), address, actor, sessionId)
             ensureTranscriptVisible(scenario)
             scenario.onActivity { activity ->
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
                 assertTrue("The actual native Chat transcript renders the real reply", visibleText(activity.findViewById(R.id.transcript_body)).contains(EXPECTED_CODEX_REPLY))
             }
         }
@@ -173,7 +178,8 @@ class PhysicalOfflineAcceptanceTest {
         assertTrue("The completed online phase retained encrypted Chat content", store.available && store.storageUsage().second > 0)
         ActivityScenario.launch<PaneActivity>(codexPaneIntent(app, address)).use { scenario ->
             await(scenario, "native Codex transcript restores from encrypted offline copy") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 state.pane?.paneId == address.paneId && state.savedCopy != null && state.savedCopy.scope.subject == address.paneId &&
                     hasVendorReply(state.transcript) &&
                     repository.readSource.value is ReadSourceState.SavedCopy &&
@@ -183,7 +189,8 @@ class PhysicalOfflineAcceptanceTest {
             }
             ensureTranscriptVisible(scenario)
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val currentPairActor = requireNotNull(repository.readContext(address.scope, address.paneId)) {
                     "The native pane must retain a local actor for exact paired-custody comparison"
                 }
@@ -208,7 +215,7 @@ class PhysicalOfflineAcceptanceTest {
                 assertTrue("Offline native Chat UI shows the retained vendor reply", visibleText(activity.findViewById(R.id.transcript_body)).contains(EXPECTED_CODEX_REPLY))
             }
         }
-        assertTrue("Offline verification makes no session switch", app.container.connectionStore.connection.value === connection)
+        assertTrue("Offline verification makes no session switch", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
     }
 
     private fun verifyCodexChatReconnect(
@@ -219,13 +226,15 @@ class PhysicalOfflineAcceptanceTest {
         assertEquals("Reconnect retains the operator's one-day selection", OfflineContentStore.Retention.ONE_DAY, store.retention)
         ActivityScenario.launch<PaneActivity>(codexPaneIntent(app, address)).use { scenario ->
             await(scenario, "real Codex transcript returns as a fresh live read") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 state.pane?.paneId == address.paneId && hasExactLiveCodexPane(state, address, root) && state.savedCopy == null && state.canWrite &&
                     hasVendorReply(state.transcript) && repository.readSource.value is ReadSourceState.Live
             }
             var acceptedActor: ScopedReadContext? = null
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val actor = requireNotNull(state.paneReadContext) { "Reconnect needs a fresh accepted pane actor" }
                 acceptedActor = actor
                 assertOriginalChatActor(app, repository, actor, connection, address)
@@ -235,9 +244,10 @@ class PhysicalOfflineAcceptanceTest {
                 assertTrue("The actual Codex reply is still present after reconnect", hasVendorReply(state.transcript))
             }
             val actor = requireNotNull(acceptedActor)
-            verifyLiveCodexChat(repository, address, actor, sessionId)
+            verifyLiveCodexChat(PhysicalFixturePaths.actorRepository(app, actor), address, actor, sessionId)
             ensureTranscriptVisible(scenario)
             scenario.onActivity { activity ->
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
                 assertTrue("Reconnect native Chat UI shows the real reply", visibleText(activity.findViewById(R.id.transcript_body)).contains(EXPECTED_CODEX_REPLY))
             }
         }
@@ -254,8 +264,8 @@ class PhysicalOfflineAcceptanceTest {
         app: CollieApplication, repository: com.lateapex.collie.data.CollieRepository,
         actor: ScopedReadContext, connection: com.lateapex.collie.domain.Connection, address: PaneAddress,
     ) {
-        assertTrue("The accepted Codex pane read actor is current", repository.isCurrent(actor))
-        assertSame("The original installed pair remains selected", connection, app.container.connectionStore.connection.value)
+        assertTrue("The accepted Codex pane read actor is current", PhysicalFixturePaths.actorRepository(app, actor).isCurrent(actor))
+        assertSame("The original installed pair remains selected", connection, PhysicalFixturePaths.connectionStore(app).connection.value)
         assertEquals("Chat actor is bound to the exact host/session/pane", address.scope, actor.requestScope)
         assertEquals("Chat actor is bound to the exact Codex pane", address.paneId, actor.key.subjectIdentity)
         assertTrue("The actor has committed paired custody", actor.committedStore && actor.connection === connection)
@@ -295,12 +305,15 @@ class PhysicalOfflineAcceptanceTest {
         scenario.onActivity { activity -> needsSwitch = !activity.findViewById<View>(R.id.transcript_body).isShown }
         if (needsSwitch) onView(withId(R.id.body_mode_switch)).perform(click())
         await(scenario, "the normal Pane body switch shows native Chat") { activity ->
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
             activity.findViewById<View>(R.id.transcript_body).isShown
         }
     }
 
-    private fun codexPaneIntent(app: CollieApplication, address: PaneAddress) = Intent(app, PaneActivity::class.java)
-        .putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
+    private fun codexPaneIntent(app: CollieApplication, address: PaneAddress) = PhysicalFixturePaths.ownedIntent(
+        Intent(app, PaneActivity::class.java), PhysicalFixturePaths.lane(app).owner,
+        NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId),
+    ).putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
         .putExtra(PaneActivity.EXTRA_AGENT, "codex")
         .putExtra(PaneActivity.EXTRA_HOST, address.scope.host)
         .putExtra(PaneActivity.EXTRA_SESSION, address.scope.session)
@@ -343,9 +356,10 @@ class PhysicalOfflineAcceptanceTest {
         selectRetention(OfflineContentStore.Retention.ONE_DAY, store)
         await("native one-day opt-in is persisted") { store.retention == OfflineContentStore.Retention.ONE_DAY }
 
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent(app, address)).use { scenario ->
             await(scenario, "live dashboard is accepted and retained") { activity ->
-                val vm = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java]
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val vm = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
                 val state = vm.state.value
                 dashboardContainsAddress(activity, repository, address) &&
                     state.snapshot != null && state.savedCopy == null &&
@@ -353,6 +367,7 @@ class PhysicalOfflineAcceptanceTest {
                     activity.findViewById<View>(R.id.pane_list).isShown && store.storageUsage().second >= 1
             }
             scenario.onActivity { activity ->
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
                 val state = assertDashboardScopeAndPane(activity, repository, address)
                 assertNotNull("Dashboard must display a successful live snapshot", state.snapshot)
                 assertTrue("Live dashboard must not be labelled as saved copy", state.savedCopy == null)
@@ -362,17 +377,19 @@ class PhysicalOfflineAcceptanceTest {
 
         ActivityScenario.launch<PaneActivity>(paneIntent(app, address)).use { scenario ->
             await(scenario, "controlled stock pane returns actual live content and is retained") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID) == address.paneId &&
                     state.pane?.paneId == address.paneId && state.savedCopy == null &&
                     repository.readSource.value is ReadSourceState.Live && store.storageUsage().second >= 2
             }
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 assertEquals("The saved pane must be the exact controlled stock pane", address.paneId, state.pane?.paneId)
                 assertTrue("Pane mirror must be read from the actual server", state.pane != null && state.savedCopy == null)
                 assertTrue("Successful live pane response must be retained on this phone", store.storageUsage().second >= 2)
-                assertTrue("Live response must retain its current actor", state.paneReadContext?.let(repository::isCurrent) == true)
+                assertTrue("Live response must retain its current actor", state.paneReadContext?.let { PhysicalFixturePaths.isCurrentActivityActor(activity, it) } == true)
             }
         }
         assertEquals("Prepare phase must leave the shipped one-day policy selected", OfflineContentStore.Retention.ONE_DAY, preferences.offlineContentStore.retention)
@@ -389,15 +406,17 @@ class PhysicalOfflineAcceptanceTest {
 
         // Do not call repository HTTP APIs here: the parent stops the actual backend before this
         // phase. The screen itself must restore the encrypted read as explicitly read-only.
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent(app, address)).use { scenario ->
             await(scenario, "dashboard presents saved-copy read-only state offline") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
                 dashboardContainsAddress(activity, repository, address) &&
                     state.savedCopy != null && repository.readSource.value is ReadSourceState.SavedCopy &&
                     activity.findViewById<View>(R.id.dashboard_read_only_banner).isShown &&
                     activity.findViewById<View>(R.id.pane_list).isShown
             }
             scenario.onActivity { activity ->
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
                 val state = assertDashboardScopeAndPane(activity, repository, address)
                 assertNotNull("Dashboard saved copy provenance must be visible", state.savedCopy)
                 assertTrue("Saved dashboard must never carry live write authority", !state.writeAuthorized && !repository.writesAllowed())
@@ -406,7 +425,8 @@ class PhysicalOfflineAcceptanceTest {
 
         ActivityScenario.launch<PaneActivity>(paneIntent(app, address)).use { scenario ->
             await(scenario, "pane mirror restores as saved copy without controls") { activity ->
-                val vm = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java]
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val vm = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java)
                 val state = vm.state.value
                 state.savedCopy != null && state.pane?.paneId == address.paneId &&
                     repository.readSource.value is ReadSourceState.SavedCopy &&
@@ -415,7 +435,8 @@ class PhysicalOfflineAcceptanceTest {
                     !activity.findViewById<View>(R.id.send_button).isEnabled
             }
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 assertEquals("Offline pane must show the actual retained pane", address.paneId, state.pane?.paneId)
                 assertNotNull("Pane provenance must identify the displayed saved copy", state.savedCopy)
                 assertFalse("A saved mirror must never enable pane writes", state.canWrite)
@@ -435,15 +456,17 @@ class PhysicalOfflineAcceptanceTest {
         store: OfflineContentStore,
     ) {
         assertEquals("Reconnect must preserve the operator's one-day choice", OfflineContentStore.Retention.ONE_DAY, store.retention)
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        ActivityScenario.launch<DashboardActivity>(dashboardIntent(app, address)).use { scenario ->
             await(scenario, "dashboard recovers fresh live snapshot after backend returns") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value
                 dashboardContainsAddress(activity, repository, address) &&
                     state.snapshot != null && state.savedCopy == null && state.writeAuthorized &&
                     repository.readSource.value is ReadSourceState.Live &&
                     !activity.findViewById<View>(R.id.dashboard_read_only_banner).isShown
             }
             scenario.onActivity { activity ->
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
                 val state = assertDashboardScopeAndPane(activity, repository, address)
                 assertNotNull("Reconnect must use a fresh dashboard response", state.snapshot)
                 assertTrue("Fresh live dashboard must replace the saved-copy state", state.savedCopy == null && state.writeAuthorized)
@@ -451,12 +474,14 @@ class PhysicalOfflineAcceptanceTest {
         }
         ActivityScenario.launch<PaneActivity>(paneIntent(app, address)).use { scenario ->
             await(scenario, "pane recovers fresh live response after backend returns") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 state.pane?.paneId == address.paneId && state.savedCopy == null && state.canWrite &&
                     repository.readSource.value is ReadSourceState.Live
             }
             scenario.onActivity { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 assertEquals("Reconnect must read the exact controlled pane", address.paneId, state.pane?.paneId)
                 assertTrue("A fresh live pane must replace the offline copy", state.savedCopy == null && state.canWrite)
                 assertTrue("Pane writes may be admitted only after the live response", repository.writesAllowed(address.scope, address.paneId))
@@ -474,23 +499,25 @@ class PhysicalOfflineAcceptanceTest {
     }
 
     private fun selectRetention(value: OfflineContentStore.Retention, store: OfflineContentStore) {
+        val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
         val control = when (value) {
             OfflineContentStore.Retention.OFF -> R.id.settings_offline_retention_off
             OfflineContentStore.Retention.ONE_DAY -> R.id.settings_offline_retention_one_day
             OfflineContentStore.Retention.SEVEN_DAYS -> R.id.settings_offline_retention_seven_days
         }
-        ActivityScenario.launch<SettingsActivity>(SettingsActivity::class.java).use { scenario ->
+        ActivityScenario.launch<SettingsActivity>(settingsIntent(app)).use { scenario ->
             onView(withId(control)).perform(scrollTo(), click())
             await(scenario, "native retention setting action completes") { store.retention == value }
         }
     }
 
     private fun dashboardContainsAddress(
-        activity: MainActivity,
+        activity: DashboardActivity,
         repository: com.lateapex.collie.data.CollieRepository,
         address: PaneAddress,
     ): Boolean {
-        val viewModel = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java]
+        val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+        val viewModel = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
         return viewModel.currentScope == address.scope && repository.selectedScope.value == address.scope &&
             viewModel.state.value.panes.any {
                 it.paneId == address.paneId && it.host == address.scope.host && it.session == address.scope.session
@@ -498,11 +525,12 @@ class PhysicalOfflineAcceptanceTest {
     }
 
     private fun assertDashboardScopeAndPane(
-        activity: MainActivity,
+        activity: DashboardActivity,
         repository: com.lateapex.collie.data.CollieRepository,
         address: PaneAddress,
     ): MainUiState {
-        val viewModel = androidx.lifecycle.ViewModelProvider(activity)[MainViewModel::class.java]
+        val repository = PhysicalFixturePaths.existingActivityDestination(activity).repository
+        val viewModel = PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java)
         assertEquals("Dashboard must use the exact supplied host/session scope", address.scope, viewModel.currentScope)
         assertEquals("Repository selection must match the exact supplied host/session scope", address.scope, repository.selectedScope.value)
         val state = viewModel.state.value
@@ -513,19 +541,55 @@ class PhysicalOfflineAcceptanceTest {
         return state
     }
 
-    private fun paneIntent(app: CollieApplication, address: PaneAddress) = Intent(app, PaneActivity::class.java)
-        .putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
+    private fun paneIntent(app: CollieApplication, address: PaneAddress) = PhysicalFixturePaths.ownedIntent(
+        Intent(app, PaneActivity::class.java), PhysicalFixturePaths.lane(app).owner,
+        NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId),
+    ).putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
         .putExtra(PaneActivity.EXTRA_AGENT, "shell")
         .putExtra(PaneActivity.EXTRA_HOST, address.scope.host)
         .putExtra(PaneActivity.EXTRA_SESSION, address.scope.session)
         .putExtra(PaneActivity.EXTRA_TITLE, "Controlled stock acceptance shell")
 
+    private fun dashboardIntent(app: CollieApplication, address: PaneAddress) = PhysicalFixturePaths.ownedIntent(
+        Intent(app, DashboardActivity::class.java), PhysicalFixturePaths.lane(app).owner,
+        NavigationTarget(NavigationTargetKind.SERVER_HOME, address.scope),
+    )
+
+    private fun settingsIntent(app: CollieApplication) = Intent(app, SettingsActivity::class.java)
+
+    private fun assertRoutedActivityOwner(activity: android.app.Activity) {
+        val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
+        if (activity is SettingsActivity) {
+            assertFalse("Phone-local retention Settings must carry no server destination envelope", activity.intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION))
+            assertNotNull("The actual phone-local retention control remains present", activity.findViewById<View>(R.id.settings_offline_retention_off))
+            return
+        }
+        val destination = PhysicalFixturePaths.existingActivityDestination(activity as androidx.appcompat.app.AppCompatActivity)
+        val addressed = requireNotNull(destination.target)
+        val (target, actor) = when (activity) {
+            is DashboardActivity -> NavigationTarget(NavigationTargetKind.SERVER_HOME, addressed.scope) to
+                PhysicalFixturePaths.existingViewModel(activity, MainViewModel::class.java).state.value.originalReadContext
+            is PaneActivity -> NavigationTarget(
+                NavigationTargetKind.PANE,
+                Scope(activity.intent.getStringExtra(PaneActivity.EXTRA_HOST)?.trim()?.takeIf(String::isNotEmpty),
+                    activity.intent.getStringExtra(PaneActivity.EXTRA_SESSION)?.trim()?.takeIf(String::isNotEmpty)),
+                subjectId = requireNotNull(activity.intent.getStringExtra(PaneActivity.EXTRA_PANE_ID)),
+            ) to PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext
+            is SettingsActivity -> NavigationTarget(NavigationTargetKind.SERVER_SETTINGS, addressed.scope) to null
+            else -> error("Unexpected physical offline Activity ${activity.javaClass.simpleName}")
+        }
+        PhysicalFixturePaths.assertActivityOwner(activity, PhysicalFixturePaths.lane(app).owner, target, actor)
+    }
+
     private fun <T : android.app.Activity> await(scenario: ActivityScenario<T>, checkpoint: String, ready: (T) -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + WAIT_MS
         while (SystemClock.uptimeMillis() < deadline) {
             var matched = false
-            scenario.onActivity { matched = ready(it) }
-            if (matched) return
+            scenario.onActivity { activity -> matched = ready(activity) }
+            if (matched) {
+                scenario.onActivity { activity -> assertRoutedActivityOwner(activity) }
+                return
+            }
             SystemClock.sleep(100)
         }
         throw AssertionError("Physical offline acceptance timed out: $checkpoint")

@@ -28,6 +28,12 @@ import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class AgentCatalogActivityTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(androidx.test.core.app.ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test
     fun rendersVersionAndExactCurrentOwnerObservationCounts() {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
@@ -38,7 +44,7 @@ class AgentCatalogActivityTest {
             override fun save(connection: Connection) { this.connection.value = connection }
             override fun clear() { connection.value = null }
         }
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun agentCapabilities(connection: Connection, scope: Scope) = ApiResult.Success(
                 AgentCapabilitiesResponse(
                     schema = 1,
@@ -63,9 +69,7 @@ class AgentCatalogActivityTest {
             )
         }
         val repository = CollieRepository(api, store, app.container.originValidator)
-        val field = app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-        val original = app.container.repository
-        field.set(app.container, repository)
+        legacyActivityFixture.installRepository(repository)
         val controller = Robolectric.buildActivity(
             AgentCatalogActivity::class.java,
             AgentCatalogActivity.intent(app, Scope(host = "peer", session = "project")),
@@ -82,7 +86,6 @@ class AgentCatalogActivityTest {
             assertEquals(1, (0 until content.childCount).count { content.getChildAt(it) is ViewGroup })
         } finally {
             controller.pause().stop().destroy()
-            field.set(app.container, original)
         }
     }
 

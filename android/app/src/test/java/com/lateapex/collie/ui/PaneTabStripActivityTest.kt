@@ -26,6 +26,11 @@ import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 class PaneTabStripActivityTest {
+    private lateinit var destinations: LegacyActivityFixture
+    @Before fun installDestinations() {
+        destinations = LegacyActivityFixture(ApplicationProvider.getApplicationContext())
+    }
+    @org.junit.After fun closeDestinations() { destinations.close() }
     private val context: Context = ApplicationProvider.getApplicationContext()
 
     @Before

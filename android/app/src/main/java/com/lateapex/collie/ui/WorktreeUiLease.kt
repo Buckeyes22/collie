@@ -37,14 +37,17 @@ internal class WorktreeUiLease(
         if (!active.get()) registration?.close()
     }
 
-    fun current(): Boolean = active.get() && context?.let(repository::isCurrent) == true
+    fun current(): Boolean = active.get() && owner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
+        context?.let(repository::isCurrent) == true
 
     /** Only a current, deliberate main-thread continuation may attach copied data. */
     fun handoff(dialog: Dialog) { check(Looper.myLooper() == Looper.getMainLooper()); handoffs.add(dialog) }
 
     fun bind(dialog: Dialog, body: View? = null, dismissed: () -> Unit = {}): Boolean {
         check(Looper.myLooper() == Looper.getMainLooper())
-        if (!active.get() || context != null && !current()) { wipe(dialog, body); return false }
+        if (!active.get() || !owner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) || context != null && !current()) {
+            close(); wipe(dialog, body); return false
+        }
         if (dialogs.size >= MAX_COPIES) { close(); wipe(dialog, body); return false }
         dialogs += dialog to body
         dialog.setOnDismissListener {
@@ -92,15 +95,37 @@ internal class WorktreeUiLease(
     private fun wipe(dialog: Dialog, body: View?, dismiss: Boolean = true) {
         fun clear(view: View) {
             view.contentDescription = null
-            view.setOnClickListener(null)
+            if (view is android.widget.AdapterView<*>) {
+                // AdapterView rejects ordinary click listeners and direct child removal. Clear
+                // its supported item callbacks and adapter after scrubbing rendered private rows.
+                if (view !is android.widget.Spinner) view.onItemClickListener = null
+                view.onItemLongClickListener = null
+                view.onItemSelectedListener = null
+            } else view.setOnClickListener(null)
             if (view is TextView) { view.text = ""; view.hint = "" }
             if (view is ViewGroup) {
                 for (index in 0 until view.childCount) clear(view.getChildAt(index))
-                view.removeAllViews()
+                if (view is android.widget.AdapterView<*>) view.adapter = null
+                else view.removeAllViews()
             }
         }
         body?.let(::clear)
         dialog.window?.decorView?.let(::clear)
+        // AlertController stores copies even before show() inflates the window. A refused
+        // late result must erase these too, or a retained dialog could reveal them later.
+        if (dialog is androidx.appcompat.app.AlertDialog) {
+            dialog.listView?.adapter = null
+            dialog.setTitle("")
+            dialog.setMessage(null)
+            dialog.setView(null)
+            for (which in listOf(android.content.DialogInterface.BUTTON_POSITIVE,
+                android.content.DialogInterface.BUTTON_NEGATIVE, android.content.DialogInterface.BUTTON_NEUTRAL)) {
+                dialog.setButton(which, "", null as android.content.DialogInterface.OnClickListener?)
+            }
+        }
+        dialog.setOnCancelListener(null)
+        dialog.setOnShowListener(null)
+        dialog.setOnKeyListener(null)
         if (dismiss) dialog.dismiss()
     }
     companion object {

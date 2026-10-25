@@ -24,6 +24,7 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.lateapex.collie.R
 import com.lateapex.collie.data.CollieRepository
+import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.network.ApiFailure
 import com.lateapex.collie.network.ApiResult
 import com.lateapex.collie.network.DeviceRecord
@@ -32,7 +33,6 @@ import com.lateapex.collie.network.NotifyPreferences
 import com.lateapex.collie.network.NotifyPreferencesPatch
 import com.lateapex.collie.network.CacheWatchListResponse
 import com.lateapex.collie.network.CrewStatusResponse
-import com.lateapex.collie.network.PairResult
 import com.lateapex.collie.network.UpdateCheckResponse
 import java.text.DateFormat
 import java.util.Date
@@ -69,6 +69,8 @@ internal class SettingsMutationControlGate {
         busy = value
         controls.entries.forEach { (view, enabled) -> view.isEnabled = enabled && !value }
     }
+
+    fun clear() { controls.clear(); busy = false }
 }
 
 /** A server switch is controlled state: a tap dispatches the proposed value but paints the last
@@ -93,8 +95,6 @@ internal class SettingsServerControls(
     private val repository: CollieRepository,
     private val onConnection: (SettingsConnectionPresentation) -> Unit,
     private val onSpeechCapability: (Boolean) -> Unit,
-    initialPairCode: String? = null,
-    private var importedPairing: LinkImportHandoff.Prepared? = null,
     focusDevices: Boolean = false,
     private val onRevealDevices: (card: View, focusTarget: View?) -> Unit = { _, _ -> },
 ) : DefaultLifecycleObserver {
@@ -113,30 +113,53 @@ internal class SettingsServerControls(
     private lateinit var packSummary: TextView
     private lateinit var status: TextView
     private val mutationGate = SettingsMutationControlGate()
-    private var pairCodeDraft = initialPairCode.orEmpty()
     private var importedRetirement: AutoCloseable? = null
-    private fun importedPairingCurrent(): Boolean {
-        val original = importedPairing ?: return true
-        val candidate = original.candidate as? LinkImportCoordinator.Candidate.Pairing ?: return false
-        return original.owner.current(activity.application as com.lateapex.collie.CollieApplication) &&
-            repository.connection.value?.origin == candidate.origin
-    }
-    private fun clearRetiredImportedPairing() {
-        if (importedPairing != null && !importedPairingCurrent()) {
-            importedPairing = null
-            pairCodeDraft = ""
-            pairFormView?.code?.text?.clear()
+    private var revokeConfirming: String? = null
+    private var devicesRevealPending = focusDevices
+    private var refreshing = false
+    private var presentationActor: ScopedReadContext? = null
+    private var presentationCaptured = false
+    private var presentationGeneration = 0L
+    private var presentationActive = true
+    private var needsRebind = false
+    private var destroyed = false
+
+    private fun presentationCurrent(generation: Long = presentationGeneration,
+        actor: ScopedReadContext? = presentationActor): Boolean = !destroyed && presentationActive &&
+        generation == presentationGeneration && actor != null && actor === presentationActor && repository.isCurrent(actor)
+
+    private fun scrubView(view: View) {
+        view.contentDescription = null
+        view.setOnClickListener(null)
+        if (view is CompoundButton) view.setOnCheckedChangeListener(null)
+        if (view is TextView) { view.text = ""; view.hint = "" }
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) scrubView(view.getChildAt(index))
+            view.removeAllViews()
         }
     }
-    private var pairLabelDraft = ""
-    // The devices card is rebuilt on every refresh, and the form with it; a refused code's message
-    // has to outlive that rebuild or the operator never sees it.
-    private var pairOutcome: Pair<String, Boolean>? = null
-    private var pairFormView: PairFormView? = null
-    private var revokeConfirming: String? = null
-    private var devicesRevealPending = focusDevices || initialPairCode != null
-    private var pairNameFocusPending = initialPairCode != null
-    private var refreshing = false
+
+    private fun clearChildren(view: ViewGroup) {
+        for (index in 0 until view.childCount) scrubView(view.getChildAt(index))
+        view.removeAllViews()
+    }
+
+    /** GUI acknowledgment runs after repository admission has been released. Scrub detached rows
+     * too, so a retained old button or EditText cannot keep private copies or callbacks. */
+    private fun clearPrivateCopies() {
+        presentationGeneration++
+        presentationActive = false
+        refreshing = false
+        parent.removeCallbacks(poll)
+        scrubView(parent)
+        pairingHost?.takeIf { it !== parent }?.let(::scrubView)
+        revokeConfirming = null; pairingCard = null
+        bridgeSaysUnpaired = false; devicesRevealPending = false
+        mutationGate.clear()
+        onConnection(SettingsConnectionPresentation(text(R.string.settings_parity_bridge_connecting), false,
+            text(R.string.settings_parity_unknown), null))
+        onSpeechCapability(false)
+    }
     private val poll = object : Runnable {
         override fun run() {
             refresh()
@@ -150,18 +173,19 @@ internal class SettingsServerControls(
      */
     fun bind(parent: LinearLayout, pairingHost: LinearLayout = parent) {
         this.parent = parent
-        parent.removeAllViews()
-        if (pairingHost !== parent) pairingHost.removeAllViews()
-        if (pairLabelDraft.isBlank()) pairLabelDraft = repository.connection.value?.label.orEmpty()
+        if (!presentationCaptured) {
+            presentationCaptured = true
+            presentationActor = repository.readContext()
+        }
+        clearChildren(parent)
+        if (pairingHost !== parent) clearChildren(pairingHost)
         this.pairingHost = pairingHost
         pairingCard = null
-        var pairFormForEntry: PairFormView? = null
         if (needsPairing()) {
-            pairFormForEntry = ensurePairingCard()
+            ensurePairingCard()
             if (devicesRevealPending) {
-                onRevealDevices(pairingCard!!, if (pairNameFocusPending) pairFormForEntry.label else pairingCard!!)
+                onRevealDevices(pairingCard!!, pairingCard)
                 devicesRevealPending = false
-                pairNameFocusPending = false
             }
         }
         notifyCard = card().also {
@@ -217,15 +241,20 @@ internal class SettingsServerControls(
             )
             devicesDescription = (heading.getChildAt(1) as LinearLayout).getChildAt(1) as TextView
             it.addView(heading)
+            // An empty setup lane still presents the inert device-list surface. Rendering a
+            // fetched result replaces it; its presence grants no read or mutation actor.
+            it.addView(LinearLayout(activity).apply {
+                id = R.id.settings_devices_list
+                orientation = LinearLayout.VERTICAL
+            })
             parent.addView(it)
         }
         if (devicesRevealPending) {
             // A QR arrival scrolls now but the pair form's name field only exists when the phone is
             // unpaired; a read-only-banner arrival focuses the devices card itself, matching the web
             // fragment route.
-            onRevealDevices(devicesCard, if (pairNameFocusPending) pairFormForEntry?.label else devicesCard)
+            onRevealDevices(devicesCard, devicesCard)
             devicesRevealPending = false
-            pairNameFocusPending = false
         }
         packCard = navigationCard(
             title = text(R.string.settings_pack_title),
@@ -244,6 +273,9 @@ internal class SettingsServerControls(
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         parent.addView(status)
+        if (importedRetirement == null) importedRetirement = presentationActor?.let { actor ->
+            repository.onFilesActorRetired(actor) { withMainCustodyAck { clearPrivateCopies() } }
+        }
         activity.lifecycle.addObserver(this)
     }
 
@@ -252,51 +284,65 @@ internal class SettingsServerControls(
     }
 
     override fun onStart(owner: LifecycleOwner) {
-        if (importedRetirement == null) importedRetirement = repository.onAuthorityRetired {
-            activity.runOnUiThread { clearRetiredImportedPairing() }
+        if (destroyed) return
+        if (presentationActor == null || presentationActor?.let(repository::isCurrent) == true) {
+            presentationActive = true
+            if (needsRebind) { needsRebind = false; bind(parent, pairingHost ?: parent) }
+        } else if (presentationActor != null) {
+            clearPrivateCopies()
+            return
         }
-        clearRetiredImportedPairing()
+        needsRebind = false
         parent.removeCallbacks(poll)
         refresh()
         schedulePollIfConnected()
     }
 
     override fun onStop(owner: LifecycleOwner) {
-        parent.removeCallbacks(poll)
+        clearPrivateCopies()
+        needsRebind = true
     }
 
     override fun onDestroy(owner: LifecycleOwner) {
         importedRetirement?.close()
         importedRetirement = null
-        parent.removeCallbacks(poll)
+        destroyed = true
+        clearPrivateCopies()
         owner.lifecycle.removeObserver(this)
     }
 
     private suspend fun refreshNow() {
-        if (refreshing) return
+        val actor = presentationActor ?: return
+        val generation = presentationGeneration
+        if (refreshing || !presentationCurrent(generation, actor)) return
         refreshing = true
         try {
             showStatus(text(R.string.settings_refreshing))
             coroutineScope {
-                val devices = async { repository.devices() }
-                val prefs = async { repository.notificationPreferences() }
-                val cacheWatches = async { repository.cacheWatchList() }
-                val snapshot = async { repository.snapshot() }
-                val update = async { repository.updateState() }
-                val pack = async { repository.crew() }
-                val config = async { repository.config() }
-                val connection = repository.connection.value
-                val health = async { connection?.let { repository.probe(it.origin.value, it.label) } }
+                val devices = async { repository.devices(actor) }
+                val prefs = async { repository.notificationPreferences(actor) }
+                val cacheWatches = async { repository.cacheWatchList(actor) }
+                val snapshot = async { repository.snapshot(actor.requestScope, actor) }
+                val update = async { repository.updateState(actor) }
+                val pack = async { repository.crew(actor) }
+                val config = async { repository.config(actor.requestScope, actor) }
+                val health = async { repository.health(actor) }
                 val snapshotResult = snapshot.await()
-                renderDevices(devices.await(), repository.writesAllowed())
-                renderNotify(prefs.await())
-                renderCacheWatchList(cacheWatches.await())
-                val snoozedUntil = (snapshotResult as? ApiResult.Success)?.value?.notifications?.snoozedUntil
-                renderSnooze(snoozeCard, snoozedUntil)
-                renderUpdate(update.await())
-                renderPack(pack.await())
+                val devicesResult = devices.await()
+                val prefsResult = prefs.await()
+                val watchesResult = cacheWatches.await()
+                val updateResult = update.await()
+                val packResult = pack.await()
                 val configResult = config.await()
                 val healthResult = health.await()
+                if (!presentationCurrent(generation, actor)) return@coroutineScope
+                renderDevices(devicesResult, repository.writesAllowed())
+                renderNotify(prefsResult)
+                renderCacheWatchList(watchesResult)
+                val snoozedUntil = (snapshotResult as? ApiResult.Success)?.value?.notifications?.snoozedUntil
+                renderSnooze(snoozeCard, snoozedUntil)
+                renderUpdate(updateResult)
+                renderPack(packResult)
                 val snapshotValue = (snapshotResult as? ApiResult.Success)?.value
                 val device = snapshotValue?.device
                 val access = device?.let {
@@ -326,14 +372,16 @@ internal class SettingsServerControls(
                 showStatus(null)
             }
         } finally {
-            refreshing = false
+            if (generation == presentationGeneration) refreshing = false
         }
     }
 
     private fun unpaired(): Boolean = repository.connection.value?.isPaired == false
 
     private fun addNotifyRows(card: LinearLayout, prefs: NotifyPreferences?) {
-        while (card.childCount > 1) card.removeViewAt(card.childCount - 1)
+        while (card.childCount > 1) {
+            scrubView(card.getChildAt(card.childCount - 1)); card.removeViewAt(card.childCount - 1)
+        }
         val rows = listOf(
             Triple(R.id.settings_notify_blocked_switch, text(R.string.settings_notify_needs_input), prefs?.blocked),
             Triple(R.id.settings_notify_done_switch, text(R.string.settings_notify_finished), prefs?.done),
@@ -351,7 +399,7 @@ internal class SettingsServerControls(
                     R.id.settings_notify_machines_switch -> NotifyPreferencesPatch(machines = next)
                     else -> NotifyPreferencesPatch(cache = next)
                 }
-                mutate(text(R.string.settings_notify_updating)) { repository.setNotificationPreferences(patch) }
+                mutate(text(R.string.settings_notify_updating)) { actor -> repository.setNotificationPreferences(patch, actor) }
             })
             if (index < rows.lastIndex) card.addView(divider())
         }
@@ -368,7 +416,7 @@ internal class SettingsServerControls(
     }
 
     internal fun renderCacheWatchList(result: ApiResult<CacheWatchListResponse>?) {
-        cacheWatchRows.removeAllViews()
+        clearChildren(cacheWatchRows)
         when (result) {
             null -> cacheWatchRows.addView(message(text(R.string.settings_cache_watches_loading)))
             is ApiResult.Failure -> {
@@ -396,12 +444,13 @@ internal class SettingsServerControls(
                             minHeight = dp(48)
                             contentDescription = text(R.string.settings_cache_watches_open, entry.label)
                             setOnClickListener {
-                                activity.startActivity(Intent(activity, PaneActivity::class.java).apply {
+                                if (!presentationCurrent()) return@setOnClickListener
+                                activity.startActivity(activity.putOnServerDestination(Intent(activity, PaneActivity::class.java).apply {
                                     putExtra(PaneActivity.EXTRA_PANE_ID, address.paneId)
                                     putExtra(PaneActivity.EXTRA_HOST, address.scope.host)
                                     putExtra(PaneActivity.EXTRA_SESSION, address.scope.session)
                                     putExtra(PaneActivity.EXTRA_TITLE, entry.label)
-                                })
+                                }, NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)))
                             }
                         })
                     } else {
@@ -415,7 +464,7 @@ internal class SettingsServerControls(
                             progress = text(R.string.settings_cache_watches_forgetting),
                             target = status,
                             onSuccess = { refresh() },
-                            action = { repository.forgetCacheWatch(entry.id) },
+                            action = { actor -> repository.forgetCacheWatch(entry.id, actor) },
                         )
                     })
                     cacheWatchRows.addView(row)
@@ -426,7 +475,9 @@ internal class SettingsServerControls(
     }
 
     private fun renderSnooze(card: LinearLayout, until: Long?) {
-        while (card.childCount > 1) card.removeViewAt(card.childCount - 1)
+        while (card.childCount > 1) {
+            scrubView(card.getChildAt(card.childCount - 1)); card.removeViewAt(card.childCount - 1)
+        }
         card.addView(divider())
         val active = until != null && until > System.currentTimeMillis()
         card.addView(TextView(activity).apply {
@@ -445,7 +496,7 @@ internal class SettingsServerControls(
         }
         if (active) {
             actions.addView(actionButton(R.id.settings_snooze_resume, text(R.string.settings_snooze_resume)) {
-                mutate(text(R.string.settings_snooze_resuming)) { repository.setNotificationSnooze(null) }
+                mutate(text(R.string.settings_snooze_resuming)) { actor -> repository.setNotificationSnooze(null, actor) }
             })
         } else {
             listOf(
@@ -454,8 +505,8 @@ internal class SettingsServerControls(
                 Triple(R.id.settings_snooze_240, text(R.string.settings_snooze_240), 240L),
             ).forEach { (id, label, minutes) ->
                 actions.addView(actionButton(id, label) {
-                    mutate(text(R.string.settings_snoozing_notifications)) {
-                        repository.setNotificationSnooze(System.currentTimeMillis() + minutes * 60_000)
+                    mutate(text(R.string.settings_snoozing_notifications)) { actor ->
+                        repository.setNotificationSnooze(System.currentTimeMillis() + minutes * 60_000, actor)
                     }
                 }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
             }
@@ -471,38 +522,36 @@ internal class SettingsServerControls(
     private fun needsPairing(): Boolean = unpaired() || bridgeSaysUnpaired
 
     /** Builds the pairing card at the top of the page the first time it is needed. */
-    private fun ensurePairingCard(): PairFormView {
-        pairingCard?.let { return pairFormView ?: pairForm().also { pairFormView = it } }
-        val form = pairForm().also { pairFormView = it }
-        pairingCard = card().also {
+    private fun ensurePairingCard(): View {
+        pairingCard?.let { return it }
+        val view = card().also {
             it.id = R.id.settings_parity_pairing_card
-            // A one-time pairing code is not a credential to store: Bitwarden's "Save password?"
-            // dialog took focus after pairing (S25 Ultra, 2026-09-11). The setup form does the same.
-            it.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            it.addView(header(
-                text(R.string.settings_pair_phone),
-                text(R.string.settings_phone_not_paired),
-                R.drawable.ic_history_user,
-            ))
+            it.addView(header(text(R.string.settings_pair_phone), text(R.string.settings_phone_not_paired), R.drawable.ic_history_user))
             it.addView(divider())
-            it.addView(form.root)
+            it.addView(actionButton(R.id.settings_pair_button, text(R.string.ms029_repair), primary = true) {
+                activity.openSavedPairingReview()
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(12)
+            })
         }
-        // The host sits above Appearance, which carries no top margin of its own.
-        (pairingHost ?: parent).addView(
-            pairingCard,
-            0,
+        pairingCard = view
+        (pairingHost ?: parent).addView(view, 0,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = activity.resources.getDimensionPixelSize(R.dimen.collie_card_gap)
-            },
-        )
-        return form
+            })
+        return view
     }
 
     internal fun renderDevices(result: ApiResult<DevicesResponse>, writesAllowed: Boolean) {
         if (result is ApiResult.Success) bridgeSaysUnpaired = result.value.enforced && result.value.current == null
         if (needsPairing()) ensurePairingCard()
         pairingCard?.isVisible = needsPairing()
-        while (devicesCard.childCount > 1) devicesCard.removeViewAt(devicesCard.childCount - 1)
+        while (devicesCard.childCount > 1) {
+            scrubView(devicesCard.getChildAt(devicesCard.childCount - 1)); devicesCard.removeViewAt(devicesCard.childCount - 1)
+        }
         devicesCard.addView(divider())
         val list = LinearLayout(activity).apply {
             id = R.id.settings_devices_list
@@ -527,114 +576,6 @@ internal class SettingsServerControls(
             list.addView(divider())
         }
         devicesCard.addView(list)
-    }
-
-    private data class PairFormView(val root: View, val code: EditText, val label: EditText)
-
-    private fun pairForm(): PairFormView {
-        val form = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(14))
-        }
-        val codeLayout = com.google.android.material.textfield.TextInputLayout(
-            activity,
-            null,
-            com.google.android.material.R.attr.textInputOutlinedStyle,
-        ).apply {
-            id = R.id.settings_pair_input_layout
-            hint = text(R.string.settings_pair_code)
-            helperText = text(R.string.settings_pair_code_hint)
-        }
-        val code = com.google.android.material.textfield.TextInputEditText(codeLayout.context).apply {
-            id = R.id.settings_pair_code
-            isSaveEnabled = false
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            isSingleLine = true
-            maxEms = 12
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            filters = arrayOf(InputFilter.AllCaps())
-            setText(pairCodeDraft)
-            doAfterTextChanged { pairCodeDraft = it?.toString().orEmpty() }
-        }
-        codeLayout.addView(code)
-        val labelLayout = com.google.android.material.textfield.TextInputLayout(
-            activity,
-            null,
-            com.google.android.material.R.attr.textInputOutlinedStyle,
-        ).apply {
-            setPadding(0, dp(8), 0, 0)
-            hint = text(R.string.device_label_hint)
-        }
-        val label = com.google.android.material.textfield.TextInputEditText(labelLayout.context).apply {
-            id = R.id.settings_pair_label
-            isSingleLine = true
-            filters = arrayOf(InputFilter.LengthFilter(com.lateapex.collie.domain.DeviceLabel.MAX_CHARS))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setText(pairLabelDraft)
-            doAfterTextChanged { pairLabelDraft = it?.toString().orEmpty() }
-        }
-        labelLayout.addView(label)
-        // The outcome is reported under the form itself. The shared status line sits at the end
-        // of the server controls, below the connection card, where a refused code went unseen.
-        val outcome = TextView(activity).apply {
-            id = R.id.settings_pair_status
-            textSize = 12f
-            setPadding(dp(4), dp(8), dp(4), 0)
-            isVisible = false
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            pairOutcome?.let { (message, error) -> showStatus(message, error, target = this) }
-        }
-        fun report(message: String?, error: Boolean = false) {
-            pairOutcome = message?.let { it to error }
-            showStatus(message, error, target = outcome)
-        }
-        val submit = actionButton(R.id.settings_pair_button, text(R.string.pair_and_connect), primary = true) {
-            if (!importedPairingCurrent()) {
-                clearRetiredImportedPairing()
-                report(text(R.string.link_import_expired), error = true)
-                return@actionButton
-            }
-            val originalImport = importedPairing
-            val origin = repository.connection.value?.origin
-            if (origin == null || code.text.isNullOrBlank() || label.text.isNullOrBlank()) {
-                report(text(R.string.settings_pair_fields_required), error = true)
-                return@actionButton
-            }
-            val submittedLabel = label.text.toString()
-            val submittedCode = code.text.toString()
-            mutate(
-                progress = text(R.string.settings_pairing_phone),
-                target = outcome,
-                onFailure = { report(it, error = true) },
-                onSuccess = { result ->
-                    when (result) {
-                        is PairResult.Paired -> {
-                            pairCodeDraft = ""
-                            pairLabelDraft = ""
-                            pairOutcome = null
-                            refresh()
-                        }
-                        is PairResult.Refused -> report(text(R.string.pairing_refused, result.reason), error = true)
-                    }
-                },
-            ) {
-                repository.pair(origin.value, submittedLabel, submittedCode,
-                    admission = originalImport?.let { original -> { original.owner.current(activity.application as com.lateapex.collie.CollieApplication) &&
-                        (original.candidate as? LinkImportCoordinator.Candidate.Pairing)?.origin == origin } })
-            }
-        }
-        form.addView(codeLayout)
-        form.addView(labelLayout)
-        // 12dp above, as the setup screen spaces the same button from the same fields.
-        form.addView(
-            submit,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(12)
-            },
-        )
-        form.addView(outcome)
-        return PairFormView(form, code, label)
     }
 
     private fun deviceRow(device: DeviceRecord, writesAllowed: Boolean): View {
@@ -674,23 +615,21 @@ internal class SettingsServerControls(
                         showStatus(text(R.string.pairing_storage_retained), error = true)
                     } else if (device.current) {
                         activity.startActivity(
-                            Intent(activity, MainActivity::class.java).addFlags(
-                                Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP,
-                            ),
+                            Intent(activity, DashboardActivity::class.java).putExtra(DashboardActivity.EXTRA_LOCAL_HOME, true),
                         )
                         activity.finish()
                     } else {
                         refresh()
                     }
                 },
-            ) { repository.revokeDevice(device.label) }
+            ) { actor -> repository.revokeDevice(device.label, actor) }
         }
         // The card is rebuilt on every refresh, so the row's confirm state is remembered by label:
         // a rebuilt row comes back still asking, instead of snapping back to "Revoke" a second
         // after the tap (S25 Ultra, 2026-09-10).
         fun renderChoice(confirming: Boolean) {
             revokeConfirming = if (confirming) device.label else revokeConfirming?.takeIf { it != device.label }
-            controls.removeAllViews()
+            clearChildren(controls)
             if (confirming) {
                 controls.addView(actionButton(View.generateViewId(), text(R.string.settings_cancel)) { renderChoice(false) })
                 controls.addView(actionButton(View.generateViewId(), text(
@@ -773,7 +712,11 @@ internal class SettingsServerControls(
             setBackgroundResource(R.drawable.bg_settings_navigation_press)
             isClickable = true
             isFocusable = true
-            setOnClickListener { activity.startActivity(Intent(activity, activityClass)) }
+            setOnClickListener {
+                if (!presentationCurrent()) return@setOnClickListener
+                val kind = if (activityClass == UpdatesActivity::class.java) NavigationTargetKind.SERVER_SETTINGS else NavigationTargetKind.CREW
+                activity.startActivity(activity.putOnServerDestination(Intent(activity, activityClass), kind))
+            }
         }
         row.addView(AppCompatImageView(activity).apply {
             setImageResource(
@@ -809,17 +752,21 @@ internal class SettingsServerControls(
         target: TextView = status,
         onFailure: ((String) -> Unit)? = null,
         onSuccess: suspend (T) -> Unit = { refresh() },
-        action: suspend () -> ApiResult<T>,
+        action: suspend (ScopedReadContext) -> ApiResult<T>,
     ) {
-        if (mutationGate.busy) return
+        val actor = presentationActor ?: return
+        val generation = presentationGeneration
+        if (mutationGate.busy || !presentationCurrent(generation, actor)) return
         mutationGate.setBusy(true)
         showStatus(progress, target = target)
         activity.lifecycleScope.launch {
             val result = try {
-                action()
+                if (!presentationCurrent(generation, actor)) return@launch
+                action(actor)
             } finally {
-                mutationGate.setBusy(false)
+                if (generation == presentationGeneration) mutationGate.setBusy(false)
             }
+            if (!presentationCurrent(generation, actor)) return@launch
             when (result) {
                 is ApiResult.Success -> onSuccess(result.value)
                 is ApiResult.Failure -> {
@@ -914,7 +861,7 @@ internal class SettingsServerControls(
             text = label
             isAllCaps = false
             minHeight = dp(48)
-            setOnClickListener { if (!mutationGate.busy) action() }
+            setOnClickListener { if (!mutationGate.busy && presentationCurrent()) action() }
         }, enabled)
 
     private fun divider() = View(activity).apply {
@@ -945,7 +892,7 @@ internal class SettingsServerControls(
     ).toString()
 
     private fun schedulePollIfConnected() {
-        if (repository.connection.value != null) parent.postDelayed(poll, SETTINGS_POLL_MS)
+        if (presentationCurrent()) parent.postDelayed(poll, SETTINGS_POLL_MS)
     }
 
     private companion object {

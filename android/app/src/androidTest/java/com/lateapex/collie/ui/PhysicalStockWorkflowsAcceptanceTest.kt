@@ -61,9 +61,11 @@ import java.util.UUID
 /** Opt-in real HTTPS/native UI acceptance. No fixture API, reflection, or direct mutation API. */
 @RunWith(AndroidJUnit4::class)
 class PhysicalStockWorkflowsAcceptanceTest {
+    @get:org.junit.Rule val physicalOwnerRule = PhysicalFixturePaths.ownerRule()
+
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private data class Live(val app: CollieApplication, val repository: CollieRepository,
-        val address: PaneAddress, val actor: ScopedReadContext, val root: String)
+        val address: PaneAddress, val actor: ScopedReadContext, val root: String, val owner: PhysicalFixturePaths.Owner)
 
     /**
      * Supply liveOrigin, livePaneId, liveRepoPath; optional liveHost/liveSession stay exact.
@@ -85,8 +87,9 @@ class PhysicalStockWorkflowsAcceptanceTest {
         val root = required("liveRepoPath")
         assertTrue("Only the disposable physical acceptance Git root is allowed", root.matches(PhysicalFixturePaths.datedRootPattern))
         val app = ApplicationProvider.getApplicationContext<Context>().applicationContext as CollieApplication
-        val repository = app.container.repository
-        val connection = app.container.connectionStore.connection.value
+        val owner = PhysicalFixturePaths.captureOwner(app, requireNotNull(originText))
+        val repository = PhysicalFixturePaths.repository(app)
+        val connection = PhysicalFixturePaths.connectionStore(app).connection.value
         assertTrue("Supplied liveOrigin requires its existing installed pairing", connection?.isPaired == true)
         assertEquals("Installed pairing must match the exact supplied origin and mount", OriginValidator().requireValid(requireNotNull(originText)), connection?.origin)
         val address = PaneAddress(Scope(args.getString("liveHost")?.takeIf(String::isNotBlank),
@@ -108,10 +111,10 @@ class PhysicalStockWorkflowsAcceptanceTest {
             assertNotNull("Explicit disposable pane must be present in the live snapshot", target)
             assertEquals("Disposable shell must already be in the exact fixture Git root", root, target?.cwd)
             assertTrue("Only a shell pane may receive the harmless printf acceptance command", target?.agent == "shell" || target?.kind == "shell")
-            test(Live(app, repository, address, captured, root))
+            test(Live(app, repository, address, captured, root, owner))
         } finally {
             instrumentation.runOnMainSync { repository.selectSubject(priorScope, priorSubject) }
-            assertTrue("Acceptance must preserve the installed pairing", app.container.connectionStore.connection.value === connection)
+            assertTrue("Acceptance must preserve the installed pairing", PhysicalFixturePaths.connectionStore(app).connection.value === connection)
         }
     }
 
@@ -124,6 +127,7 @@ class PhysicalStockWorkflowsAcceptanceTest {
                     activity.findViewById<EditText>(R.id.reply_input).isEnabled &&
                     activity.findViewById<TextView>(R.id.terminal_text).let { it.isShown && it.text.isNotEmpty() }
             }
+            scenario.onActivity { assertOwnedPaneActivity(live, it) }
             onView(withId(R.id.reply_input)).perform(replaceText(command))
             onView(withId(R.id.send_button)).perform(click())
             await(scenario, "standalone Unicode stdout and fixture working directory") { activity ->
@@ -160,6 +164,7 @@ class PhysicalStockWorkflowsAcceptanceTest {
         try {
             ActivityScenario.launch<PaneActivity>(paneIntent(live)).use { pane ->
                 await(pane, "native Files discovery admission") { it.findViewById<View>(R.id.files_button).isEnabled }
+            pane.onActivity { assertOwnedPaneActivity(live, it) }
                 onView(withId(R.id.files_button)).perform(click())
                 filesActivity = awaitFiles("native listed fixture source") { fileRow(it, TEXT) != null }
                 instrumentation.runOnMainSync { assertTrue("Listed text row must invoke its native handler", fileRow(filesActivity!!, TEXT)!!.performClick()) }
@@ -194,8 +199,14 @@ class PhysicalStockWorkflowsAcceptanceTest {
         assertTrue(live.repository.isCurrent(live.actor))
         var sourceActivity: FilesActivity? = null
         try {
-            ActivityScenario.launch<ChangesActivity>(ChangesActivity.intentForPane(live.app, live.address.paneId, live.address.scope, "Disposable acceptance Git")).use { scenario ->
+            ActivityScenario.launch<ChangesActivity>(PhysicalFixturePaths.ownedIntent(
+                ChangesActivity.intentForPane(live.app, live.address.paneId, live.address.scope, "Disposable acceptance Git"), live.owner,
+                NavigationTarget(NavigationTargetKind.CHANGES, live.address.scope, subjectId = live.address.paneId),
+            )).use { scenario ->
+                scenario.onActivity { PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.CHANGES, live.address.scope, subjectId = live.address.paneId), null) }
                 await(scenario, "native listed harmless Git change") { activity -> changeButton(activity) != null }
+                scenario.onActivity { assertChangesActivityOwner(live, it) }
                 scenario.onActivity { assertTrue("Git-listed file must invoke the native diff handler", changeButton(it)!!.performClick()) }
                 await(scenario, "actual harmless Unicode diff addition") { activity ->
                     visibleText(activity.findViewById(R.id.changes_content)).any { "+$CHANGE" in it }
@@ -221,10 +232,10 @@ class PhysicalStockWorkflowsAcceptanceTest {
     }
 
     @Test fun liveMirrorMasksHarmlessSyntheticPasswordWithoutChangingItsOwner() = withLive { live ->
-        val committed = requireNotNull(live.app.container.connectionStore.captureCommitted())
+        val committed = requireNotNull(PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
         assertEquals("Masking uses the original admitted committed owner", committed, live.actor.committedSnapshot)
         assertNotNull("Masking requires the actual paired incarnation", committed.incarnationId)
-        val journal = live.app.container.launchIntentStore.all()
+        val journal = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app))
         val marker = "COLLIE_MASK_${UUID.randomUUID().toString().take(8)}"
         val dummy = "COMPLETION_DUMMY_${UUID.randomUUID().toString().replace("-", "")}"
         val command = "printf '%s\\n' '$marker password=$dummy'"
@@ -235,16 +246,17 @@ class PhysicalStockWorkflowsAcceptanceTest {
         fun owner() {
             assertTrue("The original exact shell actor must remain current", live.repository.isCurrent(live.actor))
             assertEquals("The original pairing incarnation must remain committed", committed,
-                live.app.container.connectionStore.captureCommitted())
+                PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
         }
         ActivityScenario.launch<PaneActivity>(paneIntent(live)).use { scenario ->
             await(scenario, "actual owned shell mirror and native reply admission") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 state.panes.singleOrNull { it.paneId == live.address.paneId && it.host == live.address.scope.host &&
-                    it.session == live.address.scope.session }?.agent == "shell" && state.paneReadContext?.key == live.actor.key &&
+                    it.session == live.address.scope.session }?.agent == "shell" && state.paneReadContext?.key == PhysicalFixturePaths.originalActivityActor(activity).key &&
                     state.savedCopy == null && activity.findViewById<View>(R.id.send_button).isEnabled &&
                     activity.findViewById<TextView>(R.id.terminal_text).isShown
             }
+            scenario.onActivity { assertOwnedPaneActivity(live, it) }
             owner()
             onView(withId(R.id.reply_input)).perform(replaceText(command))
             owner()
@@ -270,7 +282,7 @@ class PhysicalStockWorkflowsAcceptanceTest {
         assertTrue("Masking acceptance must leave the owned Git state readable", after is ApiResult.Success)
         assertEquals("One harmless printf and masked reads must not alter repository contents",
             (before as ApiResult.Success).value.state, (after as ApiResult.Success).value.state)
-        assertEquals("Masking must not add or change a launch intent", journal, live.app.container.launchIntentStore.all())
+        assertEquals("Masking must not add or change a launch intent", journal, live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)))
     }
 
     @Test fun liveChangesLastCommitReadsOwnedHeadAndItsCommittedFileDiff() = withLive { live ->
@@ -300,12 +312,16 @@ class PhysicalStockWorkflowsAcceptanceTest {
 
         var changesActivity: ChangesActivity? = null
         try {
-            ActivityScenario.launch<ChangesActivity>(ChangesActivity.intentForPane(
-                live.app, live.address.paneId, live.address.scope, "Disposable acceptance Git",
+            ActivityScenario.launch<ChangesActivity>(PhysicalFixturePaths.ownedIntent(
+                ChangesActivity.intentForPane(live.app, live.address.paneId, live.address.scope, "Disposable acceptance Git"),
+                live.owner, NavigationTarget(NavigationTargetKind.CHANGES, live.address.scope, subjectId = live.address.paneId),
             )).use { scenario ->
+                scenario.onActivity { PhysicalFixturePaths.assertActivityOwner(it, live.owner,
+                    NavigationTarget(NavigationTargetKind.CHANGES, live.address.scope, subjectId = live.address.paneId), null) }
                 changesActivity = awaitChanges("native Changes repository and Last commit control") {
                     changeAction(it, live.app.getString(R.string.changes_last_commit)) != null
                 }
+                instrumentation.runOnMainSync { assertChangesActivityOwner(live, requireNotNull(changesActivity)) }
                 instrumentation.runOnMainSync {
                     val button = changeAction(requireNotNull(changesActivity), live.app.getString(R.string.changes_last_commit))
                     assertNotNull("Last commit must be reachable through the native Changes screen", button)
@@ -357,6 +373,7 @@ class PhysicalStockWorkflowsAcceptanceTest {
                         activity.findViewById<EditText>(R.id.reply_input).isEnabled &&
                         activity.findViewById<TextView>(R.id.terminal_text).isShown
                 }
+            scenario.onActivity { assertOwnedPaneActivity(live, it) }
                 onView(withId(R.id.reply_input)).perform(replaceText(command))
                 onView(withId(R.id.send_button)).perform(click())
                 await(scenario, "actual mirror output and confirmed printed source link") { activity ->
@@ -374,11 +391,17 @@ class PhysicalStockWorkflowsAcceptanceTest {
                 onView(withId(R.id.terminal_text)).perform(longPressText(marker))
                 scenario.onActivity { activity ->
                     val mirror = activity.findViewById<TextView>(R.id.terminal_text)
+                    val uiActor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+                    PhysicalFixturePaths.assertPaneActivityOwner(activity, live.owner,
+                        NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId))
+                    assertTrue("Native Copy requires its actual Activity lane actor", PhysicalFixturePaths.isCurrentActivityActor(activity, uiActor) &&
+                        uiActor.committedServerId == live.owner.serverId && uiActor.connectionIncarnation == live.owner.credentialIncarnation &&
+                        uiActor.key.subjectIdentity == live.address.paneId)
                     val start = minOf(mirror.selectionStart, mirror.selectionEnd)
                     val end = maxOf(mirror.selectionStart, mirror.selectionEnd)
                     assertTrue("Native long-press selects the exact live output marker", start >= 0 && end > start)
                     assertEquals(marker, mirror.text.subSequence(start, end).toString())
-                    assertTrue("Native Copy retains the exact original live pane actor", live.repository.isCurrent(live.actor))
+                    assertTrue("Native Copy retains independent backend read evidence", live.repository.isCurrent(live.actor))
                 }
                 copyExactSelectedMirrorThroughVisibleToolbar(scenario, live, marker)
                 val clipboard = live.app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -430,9 +453,9 @@ class PhysicalStockWorkflowsAcceptanceTest {
         withLive { live ->
             val url = "https://example.com/"
             val marker = "COLLIEURL${UUID.randomUUID().toString().take(8)}"
-            val connection = requireNotNull(live.app.container.connectionStore.connection.value)
-            val committed = requireNotNull(live.app.container.connectionStore.captureCommitted())
-            val launchIds = live.app.container.launchIntentStore.all().map { it.intent.requestId }.toSet()
+            val connection = requireNotNull(PhysicalFixturePaths.connectionStore(live.app).connection.value)
+            val committed = requireNotNull(PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
+            val launchIds = live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).map { it.intent.requestId }.toSet()
             val target = ChangesTarget.Pane(live.address.paneId)
             val beforeChanges = runBlocking { live.repository.changes(target, live.address.scope, ChangesLookup(), live.actor) }
             assertTrue("The owned repository is readable before this normal link exercise", beforeChanges is ApiResult.Success)
@@ -441,6 +464,7 @@ class PhysicalStockWorkflowsAcceptanceTest {
                 await(scenario, "native admission for one harmless URL printf") { activity ->
                     activity.findViewById<View>(R.id.send_button).isEnabled && activity.findViewById<EditText>(R.id.reply_input).isEnabled
                 }
+            scenario.onActivity { assertOwnedPaneActivity(live, it) }
                 onView(withId(R.id.reply_input)).perform(replaceText("printf '%s\\n' '$marker' '$url'"))
                 onView(withId(R.id.send_button)).perform(click())
                 await(scenario, "the actual fresh shell output contains a rendered exact HTTPS URLSpan") { activity ->
@@ -469,6 +493,12 @@ class PhysicalStockWorkflowsAcceptanceTest {
                     var x = -1
                     var y = -1
                     scenario.onActivity { activity ->
+                        val uiActor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+                        PhysicalFixturePaths.assertPaneActivityOwner(activity, live.owner,
+                            NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId))
+                        assertTrue("The actual native Pane actor owns the original URL tap", PhysicalFixturePaths.isCurrentActivityActor(activity, uiActor) &&
+                            uiActor.committedServerId == live.owner.serverId && uiActor.connectionIncarnation == live.owner.credentialIncarnation &&
+                            uiActor.key.subjectIdentity == live.address.paneId)
                         assertTrue("The original native Pane owns the actual URL tap", activity.hasWindowFocus() &&
                             ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).contains(activity) &&
                             live.repository.isCurrent(live.actor))
@@ -522,8 +552,8 @@ class PhysicalStockWorkflowsAcceptanceTest {
                     assertTrue("The normal URLSpan handoff must carry no headers or private Collie extras",
                         sent.extras?.keySet().orEmpty().all { it == "com.android.browser.application_id" })
                     sent.getStringExtra("com.android.browser.application_id")?.let { assertEquals(live.app.packageName, it) }
-                    assertSame("External navigation preserves the original paired credential", connection, live.app.container.connectionStore.connection.value)
-                    assertEquals("External navigation preserves the original committed pairing", committed, live.app.container.connectionStore.captureCommitted())
+                    assertSame("External navigation preserves the original paired credential", connection, PhysicalFixturePaths.connectionStore(live.app).connection.value)
+                    assertEquals("External navigation preserves the original committed pairing", committed, PhysicalFixturePaths.connectionStore(live.app).captureCommitted())
                     assertTrue("External navigation retains the original pane actor", live.repository.isCurrent(live.actor))
                     instrumentation.sendStatus(2, android.os.Bundle().apply {
                         putString("nativeExternalLink", "ACTUAL_HTTPS_ACTION_VIEW_AND_BROWSER_FOREGROUND")
@@ -552,7 +582,7 @@ class PhysicalStockWorkflowsAcceptanceTest {
                 assertEquals("External URL navigation must not change the owned repository", (beforeChanges as ApiResult.Success).value.state,
                     (afterChanges as ApiResult.Success).value.state)
                 assertTrue("External navigation creates no additional launch intent",
-                    live.app.container.launchIntentStore.all().all { it.intent.requestId in launchIds })
+                    live.app.container.launchIntentStore.all(PhysicalFixturePaths.launchRoute(live.app)).all { it.intent.requestId in launchIds })
             }
         }
     }
@@ -575,10 +605,11 @@ class PhysicalStockWorkflowsAcceptanceTest {
                 activity.findViewById<View>(R.id.send_button).isEnabled &&
                     activity.findViewById<EditText>(R.id.reply_input).isEnabled
             }
+            scenario.onActivity { assertOwnedPaneActivity(live, it) }
             onView(withId(R.id.reply_input)).perform(replaceText(command))
             onView(withId(R.id.send_button)).perform(click())
             await(scenario, "actual terminal output reaches the bounded initial window") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val summary = state.panes.singleOrNull {
                     it.paneId == live.address.paneId && it.host == live.address.scope.host && it.session == live.address.scope.session
                 }
@@ -589,12 +620,16 @@ class PhysicalStockWorkflowsAcceptanceTest {
             // ViewModel acceptance precedes background text preparation, TextView layout and
             // the posted ScrollView restore. Observe actual geometry, not ViewModel readiness alone.
             fun settledGeometry(activity: PaneActivity): List<Int>? {
-                assertTrue("Every geometry observation retains the original live pane actor", live.repository.isCurrent(live.actor))
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val uiActor = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext ?: return null
+                if (!PhysicalFixturePaths.isCurrentActivityActor(activity, uiActor) ||
+                    uiActor.committedServerId != live.owner.serverId || uiActor.connectionIncarnation != live.owner.credentialIncarnation ||
+                    uiActor.key.subjectIdentity != live.address.paneId) return null
+                assertTrue("Every geometry observation retains independent backend read evidence", live.repository.isCurrent(live.actor))
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val actor = state.paneReadContext ?: return null
-                if (state.savedCopy != null || actor.key != live.actor.key ||
-                    actor.navigationGeneration != live.actor.navigationGeneration ||
-                    actor.connection !== live.actor.connection || !live.repository.isCurrent(actor)) return null
+                if (state.savedCopy != null || actor.key != PhysicalFixturePaths.originalActivityActor(activity).key ||
+                    actor.navigationGeneration != PhysicalFixturePaths.originalActivityActor(activity).navigationGeneration ||
+                    actor.connection !== live.actor.connection || !PhysicalFixturePaths.isCurrentActivityActor(activity, actor)) return null
                 val mirror = activity.findViewById<TextView>(R.id.terminal_text)
                 val scroll = activity.findViewById<android.widget.ScrollView>(R.id.terminal_scroll)
                 val child = scroll.getChildAt(0) ?: return null
@@ -625,7 +660,7 @@ class PhysicalStockWorkflowsAcceptanceTest {
             var anchorY = 0
             var initialPrintedRows = 0
             scenario.onActivity { activity ->
-                val viewModel = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java]
+                val viewModel = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java)
                 val state = viewModel.state.value
                 val summary = state.panes.singleOrNull {
                     it.paneId == live.address.paneId && it.host == live.address.scope.host && it.session == live.address.scope.session
@@ -667,7 +702,7 @@ class PhysicalStockWorkflowsAcceptanceTest {
             priorGeometry = null
             stableSamples = 0
             await(scenario, "the expanded mirror layout and restored anchor settle within one line-height") { activity ->
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val geometry = settledGeometry(activity)
                 val mirror = activity.findViewById<TextView>(R.id.terminal_text)
                 val lines = mirror.text.toString().lineSequence().toList()
@@ -733,14 +768,20 @@ class PhysicalStockWorkflowsAcceptanceTest {
         fun originalPane(selectionRequired: Boolean = true): Rect {
             var bounds = Rect()
             scenario.onActivity { activity ->
+                val uiActor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+                PhysicalFixturePaths.assertPaneActivityOwner(activity, live.owner,
+                    NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId))
+                assertTrue("Copy requires the original current Activity-lane pane actor", PhysicalFixturePaths.isCurrentActivityActor(activity, uiActor) &&
+                    uiActor.committedServerId == live.owner.serverId && uiActor.connectionIncarnation == live.owner.credentialIncarnation &&
+                    uiActor.key.subjectIdentity == live.address.paneId)
                 assertTrue("Copy requires the original resumed native Pane", activity.hasWindowFocus() &&
                     ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).contains(activity))
                 assertTrue("Copy requires the original current pane actor", live.repository.isCurrent(live.actor))
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val actor = requireNotNull(state.paneReadContext)
                 assertTrue("Copy must retain original live custody without a saved copy", state.savedCopy == null &&
-                    actor.key == live.actor.key && actor.navigationGeneration == live.actor.navigationGeneration &&
-                    actor.connection === live.actor.connection && live.repository.isCurrent(actor))
+                    actor.key == PhysicalFixturePaths.originalActivityActor(activity).key && actor.navigationGeneration == PhysicalFixturePaths.originalActivityActor(activity).navigationGeneration &&
+                    actor.connection === live.actor.connection && PhysicalFixturePaths.isCurrentActivityActor(activity, actor))
                 if (selectionRequired) {
                     val mirror = activity.findViewById<TextView>(R.id.terminal_text)
                     val start = minOf(mirror.selectionStart, mirror.selectionEnd)
@@ -884,10 +925,13 @@ class PhysicalStockWorkflowsAcceptanceTest {
         while (SystemClock.uptimeMillis() < deadline) {
             var geometry: List<Int>? = null
             scenario.onActivity { activity ->
-                assertTrue("Printed-path readiness retains the original pane actor", live.repository.isCurrent(live.actor))
                 val resumed = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
-                val state = androidx.lifecycle.ViewModelProvider(activity)[PaneViewModel::class.java].state.value
+                val state = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value
                 val actor = state.paneReadContext
+                if (actor == null || !PhysicalFixturePaths.isCurrentActivityActor(activity, actor) ||
+                    actor.committedServerId != live.owner.serverId || actor.connectionIncarnation != live.owner.credentialIncarnation ||
+                    actor.key.subjectIdentity != live.address.paneId) return@onActivity
+                assertTrue("Printed-path readiness retains independent backend read evidence", live.repository.isCurrent(live.actor))
                 val mirror = activity.findViewById<TextView>(R.id.terminal_text)
                 val scroll = activity.findViewById<android.widget.ScrollView>(R.id.terminal_scroll)
                 val insets = ViewCompat.getRootWindowInsets(activity.window.decorView)
@@ -897,8 +941,8 @@ class PhysicalStockWorkflowsAcceptanceTest {
                 val laidOut = layout != null && layout.text.toString() == mirror.text.toString() &&
                     !mirror.isLayoutRequested && !scroll.isLayoutRequested && mirror.isShown && mirror.width > 0 && mirror.height > 0
                 val original = resumed.contains(activity) && activity.hasWindowFocus() && state.savedCopy == null &&
-                    actor != null && actor.key == live.actor.key && actor.navigationGeneration == live.actor.navigationGeneration &&
-                    actor.connection === live.actor.connection && live.repository.isCurrent(actor)
+                    actor != null && actor.key == PhysicalFixturePaths.originalActivityActor(activity).key && actor.navigationGeneration == PhysicalFixturePaths.originalActivityActor(activity).navigationGeneration &&
+                    actor.connection === live.actor.connection && PhysicalFixturePaths.isCurrentActivityActor(activity, actor)
                 diagnostic = "resumed=${resumed.map { it.javaClass.simpleName }},paneFocused=${activity.hasWindowFocus()},original=$original,imeHidden=$imeHidden,selectionEnded=$selectionEnded,laidOut=$laidOut"
                 val occurrence = clickableSpanOccurrence(mirror, path)
                 if (original && imeHidden && selectionEnded && laidOut && occurrence != null) {
@@ -940,10 +984,23 @@ class PhysicalStockWorkflowsAcceptanceTest {
         fail("Original resumed Pane and visible confirmed path did not settle after native Copy/IME close within five seconds")
     }
 
-    private fun paneIntent(live: Live) = Intent(live.app, PaneActivity::class.java)
+    private fun assertOwnedPaneActivity(live: Live, activity: PaneActivity) {
+        val actor = requireNotNull(PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext)
+        PhysicalFixturePaths.assertActivityOwner(activity, live.owner,
+            NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId), actor)
+    }
+
+    private fun assertChangesActivityOwner(live: Live, activity: ChangesActivity) {
+        val actor = requireNotNull(PhysicalFixturePaths.existingAcceptedActor(activity, "renderedActor"))
+        PhysicalFixturePaths.assertActivityOwner(activity, live.owner,
+            NavigationTarget(NavigationTargetKind.CHANGES, live.address.scope, subjectId = live.address.paneId), actor)
+    }
+
+    private fun paneIntent(live: Live) = PhysicalFixturePaths.ownedIntent(Intent(live.app, PaneActivity::class.java)
         .putExtra(PaneActivity.EXTRA_PANE_ID, live.address.paneId).putExtra(PaneActivity.EXTRA_AGENT, "shell")
         .putExtra(PaneActivity.EXTRA_HOST, live.address.scope.host).putExtra(PaneActivity.EXTRA_SESSION, live.address.scope.session)
-        .putExtra(PaneActivity.EXTRA_TITLE, "Disposable stock acceptance shell")
+        .putExtra(PaneActivity.EXTRA_TITLE, "Disposable stock acceptance shell"), live.owner,
+        NavigationTarget(NavigationTargetKind.PANE, live.address.scope, subjectId = live.address.paneId))
 
     private fun awaitFiles(checkpoint: String, ready: (FilesActivity) -> Boolean): FilesActivity {
         val deadline = SystemClock.uptimeMillis() + TIMEOUT
@@ -979,7 +1036,13 @@ class PhysicalStockWorkflowsAcceptanceTest {
         val deadline = SystemClock.uptimeMillis() + TIMEOUT
         while (SystemClock.uptimeMillis() < deadline) {
             var matched = false
-            scenario.onActivity { matched = ready(it) }
+            scenario.onActivity { activity ->
+                val admitted = if (activity is PaneActivity) {
+                    val actor = PhysicalFixturePaths.existingViewModel(activity, PaneViewModel::class.java).state.value.paneReadContext
+                    actor != null && PhysicalFixturePaths.isCurrentActivityActor(activity, actor)
+                } else true
+                matched = admitted && ready(activity)
+            }
             if (matched) return
             SystemClock.sleep(100)
         }

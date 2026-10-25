@@ -9,6 +9,7 @@ import com.lateapex.collie.domain.*
 import com.lateapex.collie.network.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -27,11 +28,17 @@ import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 class OwnedRetirementConsumersTest {
+    private lateinit var legacyActivityFixture: LegacyActivityFixture
+    @org.junit.Before fun installLegacyActivityDestinationFixture() {
+        legacyActivityFixture = LegacyActivityFixture(androidx.test.core.app.ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
+    }
+    @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
     @Test fun sameExistingMainViewModelFreshBStateSurvivesLateAReadAndAuthorityCallbacks() = existingViewModel("main")
     @Test fun sameExistingPaneViewModelFreshBBodyAndComposerSurviveLateACallbacks() = existingViewModel("pane")
     @Test fun sameExistingChangesViewModelFreshBListSurvivesLateACallbacks() = existingViewModel("changes")
     @Test fun sameExistingSpaceViewModelFreshBWorkspaceSurvivesLateACallbacks() = existingViewModel("space")
-    @Test fun sameExistingIdentityViewModelFreshBIdentitySurvivesLateACallbacks() = existingViewModel("identity")
+    @Test fun freshIdentityViewModelBIdentitySurvivesLateACallbacksWhileOriginalARefusesReplacement() = existingViewModel("identity")
     @Test fun sameExistingCacheWatchViewModelFreshBPaneAndRuleCustodySurviveLateACallbacks() = existingViewModel("cache")
 
     private fun existingViewModel(kind: String) {
@@ -58,8 +65,9 @@ class OwnedRetirementConsumersTest {
                     val pane = if (kind == "pane") PaneViewModel(f.app, address, "shell", f.repository) else null
                     val changes = if (kind == "changes") ChangesViewModel(f.app, f.repository, ChangesTarget.Workspace("workspace"), Scope()) else null
                     val space = if (kind == "space") SpaceViewModel(f.app, "workspace", Scope(), f.repository) else null
-                    val identity = if (kind == "identity") AgentIdentityViewModel(f.app, address, f.repository) else null
-                    val cache = if (kind == "cache") CacheWatchViewModel(f.app, androidx.lifecycle.SavedStateHandle(mapOf(CacheWatchViewModel.KEY_PANE_ID to "pane")), f.repository) else null
+                    val originalIdentity = if (kind == "identity") AgentIdentityViewModel(f.app, address, f.repository) else null
+                    var identity = originalIdentity
+                    val cache = if (kind == "cache") CacheWatchViewModel(f.app, address, f.repository) else null
                     fun refresh() { main?.refresh(); pane?.refresh(); changes?.refresh(); space?.refresh(); identity?.refresh(); cache?.refresh(); dispatcher.scheduler.runCurrent() }
                     fun body(): String = when (kind) {
                         "main" -> main!!.state.value.snapshot!!.workspaces.single().label
@@ -74,6 +82,14 @@ class OwnedRetirementConsumersTest {
                         assertEquals("A-private", body())
                         f.store.save(f.b)
                         assertTrue(entered.await(2, TimeUnit.SECONDS))
+                        if (originalIdentity != null) {
+                            // Identity retries retain their original credential witness. Only a
+                            // deliberate new B screen/model may admit B while A cleanup is held.
+                            originalIdentity.refresh()
+                            dispatcher.scheduler.runCurrent()
+                            assertNull(originalIdentity.state.value.identity)
+                            identity = AgentIdentityViewModel(f.app, address, f.repository)
+                        }
                         refresh()
                         assertEquals("B-private", body())
                         // These read-only screens do not request snapshot authority themselves.
@@ -95,7 +111,7 @@ class OwnedRetirementConsumersTest {
                         assertTrue(f.repository.isCurrent(b))
                         assertTrue(f.repository.writesAllowed())
                         assertTrue(f.repository.isActorRetired(f.actorA))
-                    } finally { release.countDown(); hold.close(); main?.stopPolling(); pane?.stopPolling(); space?.stopPolling(); identity?.screenStopped(); cache?.stop() }
+                    } finally { release.countDown(); hold.close(); main?.stopPolling(); pane?.stopPolling(); space?.stopPolling(); identity?.screenStopped(); originalIdentity?.screenStopped(); cache?.stop() }
                 }
             }
         } finally { Dispatchers.resetMain() }
@@ -106,44 +122,211 @@ class OwnedRetirementConsumersTest {
         Dispatchers.setMain(dispatcher)
         try {
             Fixture().use { f ->
-                val repositoryField = f.app.container.javaClass.getDeclaredField("repository").apply { isAccessible = true }
-                val previous = repositoryField.get(f.app.container)
-                repositoryField.set(f.app.container, f.repository)
+                val responseFixture = CollieRepository(f.api, f.store, f.app.container.originValidator)
+                val owner = legacyActivityFixture.installRepository(responseFixture)
+                // The persistent server caption is metadata, not the private identity body.
+                // Keep its label distinct so both positive and erasure oracles observe the body.
+                val beforeCaption = owner.record
+                val captionMutation = f.app.container.serverRegistry.updateMetadata(owner.serverId,
+                    beforeCaption.metadataRevision, ServerMetadataPatch(friendlyName = FieldUpdate.Set("Saved identity fixture")))
+                assertTrue(captionMutation is RegistryMutationResult.Committed)
+                val afterCaption = requireNotNull((captionMutation as RegistryMutationResult.Committed).capture.find(owner.serverId))
+                assertEquals("Saved identity fixture", afterCaption.savedServer.friendlyName)
+                assertSame(beforeCaption.connection, afterCaption.connection)
+                assertEquals(beforeCaption.credentialRevision, afterCaption.credentialRevision)
+                assertEquals(beforeCaption.credentialIncarnationId, afterCaption.credentialIncarnationId)
+                assertEquals(removalOriginalOwner(requireNotNull(beforeCaption.connection), beforeCaption.credentialIncarnationId),
+                    removalOriginalOwner(requireNotNull(afterCaption.connection), afterCaption.credentialIncarnationId))
+                val address = PaneAddress(Scope(), "pane")
+                val intent = AgentIdentityActivity.intent(f.app, address)
+                owner.envelope(NavigationTarget(NavigationTargetKind.AGENT, address.scope, subjectId = address.paneId)).putOn(intent)
+                val controller = org.robolectric.Robolectric.buildActivity(AgentIdentityActivity::class.java,
+                    intent).setup()
+                val activity = controller.get()
+                val repository = LegacyFixtureDependencies.activityBoundRepository(f.app.container, owner, activity)
                 val entered = CountDownLatch(1)
                 val release = CountDownLatch(1)
                 val failure = AtomicReference<Throwable?>()
-                val hold = f.repository.onReadContextRetired { event ->
-                    if (event.reason == AuthorityInvalidation.CONNECTION_CHANGED && event.owner == f.actorA.custodyOwner) {
+                val oldActor = repository.readContext()!!
+                val hold = repository.onReadContextRetired { event ->
+                    if (event.reason == AuthorityInvalidation.CONNECTION_CHANGED && event.owner == oldActor.custodyOwner) {
                         try { entered.countDown(); assertTrue(release.await(2, TimeUnit.SECONDS)) }
                         catch (error: Throwable) { failure.set(error) }
                     }
                 }
-                val controller = org.robolectric.Robolectric.buildActivity(AgentIdentityActivity::class.java,
-                    AgentIdentityActivity.intent(f.app, PaneAddress(Scope(), "pane"))).setup()
-                val activity = controller.get()
+                var successorOwner: SavedFixtureOwner? = null
+                var successorController: org.robolectric.android.controller.ActivityController<AgentIdentityActivity>? = null
+                val cleanupHook = f.app.container.serverRemovalCoordinator.beforeCleanupForTesting
+                val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
                 try {
                     dispatcher.scheduler.runCurrent()
                     assertTrue(texts(activity.window.decorView).contains("A-private"))
-                    f.store.save(f.b)
-                    assertTrue(entered.await(2, TimeUnit.SECONDS))
-                    val vm = field(activity, "viewModel") as AgentIdentityViewModel
-                    vm.refresh()
-                    dispatcher.scheduler.runCurrent()
-                    assertTrue(texts(activity.window.decorView).contains("B-private"))
-                    assertFalse(texts(activity.window.decorView).contains("A-private"))
-                    val reads = f.reads.get()
-                    release.countDown()
-                    f.finishPublication { dispatcher.scheduler.runCurrent() }
+                    // Use the existing callback-entry budget for actual original-runtime readiness,
+                    // before repair can remove it from the manager or expose a successor.
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                    val originalReady = pool.submit { f.app.container.serverRuntimeManager.awaitQueuedReconciliationForTesting() }
+                    while (!originalReady.isDone && System.nanoTime() < deadline) {
+                        shadowOf(Looper.getMainLooper()).idle()
+                        dispatcher.scheduler.runCurrent()
+                        Thread.yield()
+                    }
+                    assertTrue("The actual original runtime is ready within the existing callback-entry budget", originalReady.isDone)
+                    originalReady.get(0, TimeUnit.SECONDS)
+                    val originalRecord = owner.record
+                    val originalRuntime = requireNotNull(f.app.container.serverRuntimeManager.find(owner.serverId))
+                    assertEquals(owner.serverId, originalRuntime.owner.serverId)
+                    assertEquals(owner.credentialIncarnation, originalRuntime.owner.credentialIncarnation)
+                    assertSame(owner.connection, originalRuntime.record.connection)
+                    val originalLanes = originalRuntime.lanes().toList()
+                    assertEquals(3, originalLanes.size)
+                    val originalActivityProjection = LegacyFixtureDependencies.connectionStore(f.app.container, owner)
+                    assertSame(repository, LegacyFixtureDependencies.repository(f.app.container, owner))
+                    val originalRepositories = originalLanes.map { it.repository } + repository
+                    assertEquals(4, originalRepositories.map { it.laneId }.distinct().size)
+                    val originalProjections = originalLanes.map { it.connectionStore } + originalActivityProjection
+                    originalProjections.forEach { projection ->
+                        val committed = projection.captureServerCommitted()
+                        assertEquals(owner.serverId, committed.serverId)
+                        assertEquals(owner.credentialIncarnation, committed.credentialIncarnationId)
+                        assertSame(owner.connection, committed.connection)
+                    }
+                    val originalCustodyOwner = removalOriginalOwner(owner.connection, owner.credentialIncarnation)
+                    assertEquals(originalCustodyOwner, oldActor.custodyOwner)
+                    assertTrue("Only the captured original A actor authorizes this fixture", repository.isCurrent(oldActor))
+                    assertTrue("Repair still starts within the original callback-entry budget", System.nanoTime() < deadline)
+                    f.app.container.serverRemovalCoordinator.beforeCleanupForTesting = { step ->
+                        if (step == "original-admission") throw IllegalStateException("hold cleanup after the exact credential commit")
+                    }
+                    val replacement = owner.replaceCredential(f.b)
+                    f.app.container.serverRemovalCoordinator.beforeCleanupForTesting = cleanupHook
+                    assertTrue(replacement.mutation is RegistryMutationResult.Committed)
+                    val retirement = requireNotNull(replacement.retirement)
+                    assertFalse(retirement.complete)
+                    val bOwner = LegacyFixtureDependencies.captureCommittedSuccessor(
+                        f.app.container, owner, replacement, f.b, f.api,
+                    )
+                    successorOwner = bOwner
+                    val delivery = pool.submit<SavedServerRemovalResult> {
+                        f.app.container.serverRemovalCoordinator.retry(retirement.operationId)
+                    }
+                    try {
+                        while (entered.count != 0L && System.nanoTime() < deadline) {
+                            shadowOf(Looper.getMainLooper()).idle()
+                            dispatcher.scheduler.runCurrent()
+                            Thread.yield()
+                        }
+                        assertTrue("original A callback is held after the committed B result", entered.await(0, TimeUnit.SECONDS))
+                        assertFalse(texts(activity.window.decorView).contains("A-private"))
+                        val bIntent = AgentIdentityActivity.intent(f.app, address)
+                        bOwner.envelope(NavigationTarget(NavigationTargetKind.AGENT, address.scope, subjectId = address.paneId)).putOn(bIntent)
+                        val fresh = org.robolectric.Robolectric.buildActivity(AgentIdentityActivity::class.java, bIntent).setup()
+                        successorController = fresh
+                        dispatcher.scheduler.runCurrent()
+                        assertTrue(texts(fresh.get().window.decorView).contains("B-private"))
+                        assertFalse(texts(activity.window.decorView).contains("B-private"))
+                        val freshRepository = ActivityServerDestination.retain(fresh.get(), f.app.container).repository
+                        assertTrue("successor is usable while A's retirement callback remains held", runBlocking {
+                            freshRepository.snapshot() is ApiResult.Success
+                        })
+                    } finally {
+                        release.countDown()
+                        try {
+                            val deliveryDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                            while (!delivery.isDone && System.nanoTime() < deliveryDeadline) {
+                                shadowOf(Looper.getMainLooper()).idle()
+                                dispatcher.scheduler.runCurrent()
+                                Thread.yield()
+                            }
+                            assertTrue("Removal retry completes while Main runs the queued original-owner ACK", delivery.isDone)
+                            val delivered = delivery.get(0, TimeUnit.SECONDS)
+                            val completed = if (delivered is SavedServerRemovalResult.Pending) {
+                                assertEquals(retirement.operationId, delivered.status.operationId)
+                                assertEquals(owner.serverId, delivered.status.serverId)
+                                assertEquals("repair", delivered.status.kind)
+                                assertTrue("Only original admission/runtime cleanup may remain: ${delivered.status.pendingStep}",
+                                    delivered.status.pendingStep in setOf("original-admission", "original-runtimes"))
+                                val originalReceipt = f.app.container.serverRegistry.removalReceipts().single {
+                                    it.operationId == retirement.operationId
+                                }
+                                assertEquals(originalRecord.serverId.value, originalReceipt.serverId)
+                                assertEquals("repair", originalReceipt.kind)
+                                assertEquals(originalRecord.credentialRevision, originalReceipt.credentialRevision)
+                                assertEquals(originalRecord.credentialIncarnationId, originalReceipt.credentialIncarnation)
+                                assertEquals(originalCustodyOwner, originalReceipt.originalOwner)
+                                assertEquals(bOwner.credentialIncarnation, originalReceipt.replacementIncarnation)
+                                assertEquals(removalOriginalOwner(bOwner.connection, bOwner.credentialIncarnation),
+                                    originalReceipt.replacementOwner)
+                                val frontier = pool.submit {
+                                    f.app.container.serverRuntimeManager.awaitQueuedReconciliationForTesting()
+                                    originalProjections.forEach { it.awaitPublicationForTesting() }
+                                }
+                                while (!frontier.isDone && System.nanoTime() < deliveryDeadline) {
+                                    shadowOf(Looper.getMainLooper()).idle()
+                                    dispatcher.scheduler.runCurrent()
+                                    Thread.yield()
+                                }
+                                assertTrue("The captured original runtime/projection frontier must really ACK", frontier.isDone)
+                                frontier.get(0, TimeUnit.SECONDS)
+                                assertTrue("The same original delivery budget still permits one local cleanup retry",
+                                    System.nanoTime() < deliveryDeadline)
+                                // One explicit retry of the same durable local receipt, never pairing or an effect replay.
+                                val retry = pool.submit<SavedServerRemovalResult> {
+                                    f.app.container.serverRemovalCoordinator.retry(retirement.operationId)
+                                }
+                                while (!retry.isDone && System.nanoTime() < deliveryDeadline) {
+                                    shadowOf(Looper.getMainLooper()).idle()
+                                    dispatcher.scheduler.runCurrent()
+                                    Thread.yield()
+                                }
+                                assertTrue("One exact-receipt local retry finishes within the original delivery budget", retry.isDone)
+                                retry.get(0, TimeUnit.SECONDS)
+                            } else delivered
+                            assertTrue("The entire cleanup stays within the original two-second delivery deadline",
+                                System.nanoTime() < deliveryDeadline)
+                            assertTrue("Original receipt ${retirement.operationId} returned $completed; " +
+                                "cleanupFailure=${f.app.container.serverRemovalCoordinator.lastCleanupFailureForTesting}",
+                                completed is SavedServerRemovalResult.Completed)
+                            val completedStatus = (completed as SavedServerRemovalResult.Completed).status
+                            assertEquals(retirement.operationId, completedStatus.operationId)
+                            assertEquals(owner.serverId, completedStatus.serverId)
+                            assertEquals("repair", completedStatus.kind)
+                            assertTrue(completedStatus.complete)
+                            assertTrue(f.app.container.serverRegistry.removalReceipts().single {
+                                it.operationId == retirement.operationId
+                            }.complete)
+                            originalRepositories.forEach {
+                                assertTrue("Every captured original A repository completes disposal", it.disposalComplete)
+                            }
+                            assertNotSame(originalRuntime, f.app.container.serverRuntimeManager.find(owner.serverId))
+                            dispatcher.scheduler.runCurrent()
+                        } finally { pool.shutdownNow() }
+                    }
                     assertNull(failure.get())
-                    assertTrue(texts(activity.window.decorView).contains("B-private"))
+                    assertTrue(repository.isActorRetired(oldActor))
                     assertFalse(texts(activity.window.decorView).contains("A-private"))
+                    assertFalse(texts(activity.window.decorView).contains("B-private"))
+                    assertTrue("Fresh B's actual private body survives the completed old A callbacks",
+                        texts(successorController!!.get().window.decorView).contains("B-private"))
+                    val freshRepository = ActivityServerDestination.retain(successorController!!.get(), f.app.container).repository
+                    val current = freshRepository.readContext()!!
+                    assertTrue(freshRepository.isCurrent(current))
+                    assertEquals(bOwner.credentialIncarnation, current.connectionIncarnation)
+                    val reads = f.reads.get()
+                    dispatcher.scheduler.runCurrent()
                     assertEquals(reads, f.reads.get())
-                } finally { release.countDown(); hold.close(); controller.pause().stop().destroy(); repositoryField.set(f.app.container, previous) }
+                } finally {
+                    pool.shutdownNow()
+                    f.app.container.serverRemovalCoordinator.beforeCleanupForTesting = cleanupHook
+                    release.countDown(); hold.close()
+                    successorController?.pause()?.stop()?.destroy()
+                    controller.pause().stop().destroy()
+                    runCatching { successorOwner?.remove() }
+                }
             }
         } finally { Dispatchers.resetMain() }
     }
 
-    @Test fun actualAppContainerCallbackRetiresOnlyOriginalPersistedAndVolatileDraftOwner() {
+    @Test fun exactSharedStoreRetirementRemovesOnlyOriginalPersistedAndVolatileDraftOwner() {
         Fixture().use { f ->
             val preferences = f.app.container.nativePreferences
             val old = f.actorA.custodyOwner
@@ -163,12 +346,10 @@ class OwnedRetirementConsumersTest {
                 preferences.savePaneDraft(keyB, "B-private", ownerB)
                 val largeB = "B".repeat(NativePreferences.MAX_PERSISTED_DRAFT_CHARS + 1)
                 preferences.savePaneDraft(keyLargeB, largeB, ownerB)
-                // This is the ACTUAL AppContainer listener captured from its initialized repository,
-                // exercised with the immutable event published by a real encrypted store transition.
-                @Suppress("UNCHECKED_CAST")
-                val actual = field(f.app.container.repository, "authorityInvalidations") as List<(AuthorityRetirement) -> Unit>
-                assertTrue(actual.isNotEmpty())
-                actual.first().invoke(captured.get())
+                // The direct repository unit produced an immutable original-owner retirement.
+                // Apply it through the exact shared production store contract rather than
+                // borrowing a process-global AppContainer repository callback.
+                NativePreferences(f.app).retireSensitiveContent(requireNotNull(captured.get()?.owner))
                 assertEquals("", NativePreferences(f.app).paneDraft(keyA))
                 assertEquals("", NativePreferences(f.app).paneDraft(keyLargeA))
                 assertEquals("B-private", NativePreferences(f.app).paneDraft(keyB))
@@ -234,7 +415,7 @@ class OwnedRetirementConsumersTest {
         val a = Connection(CollieOrigin("https://owned-consumers.fixture/"), "A-private", "paired-a")
         val b = Connection(a.origin, "B-private", "paired-b")
         val reads = AtomicInteger()
-        val api = object : CollieApi by app.container.api {
+        val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun refresh(connection: Connection, scope: Scope) = ApiResult.Success(ActionResponse(true), 200).also { reads.incrementAndGet() }
             override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("agentIdentity" to true))), 200).also { reads.incrementAndGet() }
             override suspend fun pane(connection: Connection, address: PaneAddress, lines: Int, etag: String?, markSeen: Boolean) =

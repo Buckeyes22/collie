@@ -18,7 +18,7 @@ import java.security.spec.ECGenParameterSpec
 /** Generated disposable keys and a real pinned TLS socket. This is controlled issuer evidence,
  * never evidence that an operator's live identity provider implements DPoP. */
 internal class ProxyHttpsFixture(private val issuerWithoutSlash: Boolean = false) : java.io.Closeable {
-    val context: Context = ApplicationProvider.getApplicationContext()
+    val context: Context = IsolatedAuthorityTestContext(ApplicationProvider.getApplicationContext())
     val server = MockWebServer()
     val pair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
     val issuerPair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()

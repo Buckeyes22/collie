@@ -33,7 +33,7 @@ class CommittedAcknowledgementCustodyTest {
         val a = Connection(CollieOrigin("https://ack.fixture/"), "A", "paired-a")
         val b = Connection(a.origin, "B", "paired-b")
         store.save(a)
-        val repository = CollieRepository(app.container.api, store, app.container.originValidator)
+        val repository = CollieRepository(com.lateapex.collie.network.UnavailableFixtureApi, store, app.container.originValidator)
         val vm = PaneViewModel(app, PaneAddress(paneId = "pane"), "codex", repository)
         fun settle() {
             val done = CountDownLatch(1)

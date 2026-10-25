@@ -7,6 +7,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 
 /** Display custody only; this value is never a ScopedReadContext or a dispatch credential. */
 @Serializable
@@ -14,10 +17,16 @@ data class RetainedReadScope(
     val owner: ScopedCustodyOwner,
     val incarnation: String,
     val host: String?, val session: String?, val subject: String?, val viewAll: Boolean = false,
+    /** Optional saved-server route. Absent means the original untagged legacy custody format. */
+    val savedServerRoute: SavedServerCustodyRoute? = null,
 ) {
     val target: String get() = RetainedReadDatabase.digest(Json.encodeToString(serializer(), this))
     init {
         require(incarnation.matches(Regex("[a-fA-F0-9-]{36}")))
+        require(savedServerRoute == null || savedServerRoute.originalScopedCustodyOwner == owner &&
+            savedServerRoute.credentialIncarnation == incarnation) {
+            "Saved-server route must preserve the scope's exact original owner and incarnation"
+        }
         require(listOfNotNull(host, session, subject).all { it.isNotBlank() && it.length <= 512 && it.none { c -> Character.isISOControl(c) } })
     }
     override fun toString(): String = "RetainedReadScope(<redacted>)"
@@ -43,8 +52,10 @@ internal class LocalDraftCustody(
             address.scope.host.orEmpty(), address.scope.session.orEmpty(), address.paneId)
         // Old ordinary keys start with a canonical HTTPS origin or '|'. This version prefix is
         // disjoint, and length framing is injective even when accepted identifiers contain '|'.
-        return if (components.none { it.contains('|') } && !address.scope.viewAll) components.joinToString("|")
+        val legacy = if (components.none { it.contains('|') } && !address.scope.viewAll) components.joinToString("|")
         else "draft:v2:" + components.joinToString("") { "${it.length}:$it" } + (if (address.scope.viewAll) "1" else "0")
+        val route = scope?.savedServerRoute ?: return legacy
+        return "draft:server-route:v1:${route.routeHash}:$legacy"
     }
     override fun toString(): String = "LocalDraftCustody(<redacted>)"
 }
@@ -93,7 +104,8 @@ class OfflineContentStore(
         if (!success) draftRetirementUnavailable = true
         return success
     }
-    internal fun draftTargetAllowed(scope: RetainedReadScope): Boolean = database.targetAllowed(scope.target)
+    internal fun draftTargetAllowed(scope: RetainedReadScope): Boolean = database.targetAllowed(scope.target) &&
+        (scope.savedServerRoute?.let(database::routeAllowed) != false)
     internal fun legacyDraftAllowed(scope: RetainedReadScope): Boolean = database.legacyAllowed(scope.target)
     fun onReadsCleared(listener: (Long) -> Unit): AutoCloseable { clearListeners += listener; return AutoCloseable { clearListeners -= listener } }
     internal fun isDisplayCurrent(copy: SavedCopyProvenance): Boolean = readClearRevision.get() == copy.clearRevision
@@ -104,11 +116,41 @@ class OfflineContentStore(
     fun storageUsage(): Pair<Long, Int> = database.usage()
     val available: Boolean get() = database.isAvailable() && !draftRetirementUnavailable
 
+    internal fun reconcileLegacyExact(source: StartupMigrationSource): StartupMigrationStepResult =
+        database.reconcileLegacyExact(source) { row ->
+            try {
+                val route = requireNotNull(source.importedRoute)
+                if (row.kind == "read") {
+                    val payload = json.parseToJsonElement(row.payload) as JsonObject
+                    val old = json.decodeFromJsonElement(RetainedReadScope.serializer(), requireNotNull(payload["scope"]))
+                    require(old.savedServerRoute == null && old.owner == route.originalScopedCustodyOwner &&
+                        old.incarnation == route.credentialIncarnation && old.target == row.target && recordKey(old) == row.key)
+                    // Decode the whole existing format too; unknown/malformed content is quarantined.
+                    if (old.subject == null) json.decodeFromString(SavedDashboardContent.serializer(), row.payload)
+                    else json.decodeFromString(SavedPaneContent.serializer(), row.payload)
+                    val mapped = old.copy(savedServerRoute = route)
+                    val next = JsonObject(payload + ("scope" to json.encodeToJsonElement(RetainedReadScope.serializer(), mapped)))
+                    RetainedReadDatabase.MigrationTarget(recordKey(mapped), mapped.target, next.toString())
+                } else {
+                    val old = json.decodeFromString(SavedDraft.serializer(), row.payload)
+                    require(old.owner == route.ownerHash && old.text.length <= 8192 && draftKey(old.key, old.owner, null) == row.key)
+                    val scope = requireNotNull(legacyDraftScope(old.key, source))
+                    require(scope.target == row.target)
+                    val mapped = scope.copy(savedServerRoute = route)
+                    val key = migratedPaneDraftStorageKey(old.key, route)
+                    RetainedReadDatabase.MigrationTarget(draftKey(key, old.owner, route), mapped.target,
+                        json.encodeToString(SavedDraft.serializer(), old.copy(key = key)))
+                }
+            } catch (_: Exception) { null }
+        }
+
     fun chooseRetention(value: Retention): Boolean = clearDisplay { database.choose("reads", value.ordinal, "read") }
     fun chooseDrafts(enabled: Boolean): Boolean = changed(database.choose("drafts", if (enabled) 1 else 0, if (enabled) null else "draft"))
     fun clearReads(): Boolean = clearDisplay(database::clearReads)
     fun clearDrafts(): Boolean = changed(database.clearDrafts())
     fun retireOwner(owner: ScopedCustodyOwner): Boolean = changed(database.retireOwner(owner.storageIdentity))
+    /** Retires only rows carrying this exact route and owner witness. */
+    fun retireSavedServer(route: SavedServerCustodyRoute): Boolean = changed(database.retireRoute(route))
     fun retirePane(scope: RetainedReadScope): Boolean = changed(database.retireTarget(scope.target))
     internal fun passwordPane(scope: RetainedReadScope, current: () -> Boolean): Boolean {
         if (!current()) return false
@@ -136,7 +178,7 @@ class OfflineContentStore(
             sessions = snapshot.sessions.filter { validIdentity(it.name) && listOfNotNull(it.host).all(::validIdentity) }.take(128),
             servers = snapshot.servers?.filter { validIdentity(it.id) }?.take(64)?.map { it.copy(name = it.name.take(256), protocolDetail = null) },
         )
-        val key = recordKey(scope); val epoch = database.epoch(key, scope.owner.storageIdentity, scope.target, "read") ?: return false
+        val key = recordKey(scope); val epoch = database.epoch(key, scope.owner.storageIdentity, scope.target, "read", scope.savedServerRoute) ?: return false
         var payload = json.encodeToString(SavedDashboardContent.serializer(), SavedDashboardContent(scope, safe))
         while (payload.encodeToByteArray().size > PAYLOAD_BUDGET) {
             safe = when {
@@ -150,13 +192,13 @@ class OfflineContentStore(
             }
             payload = json.encodeToString(SavedDashboardContent.serializer(), SavedDashboardContent(scope, safe))
         }
-        return database.write(key, scope.owner.storageIdentity, scope.target, "read", payload, deadline(now(), DAY), DAY, epoch, current)
+        return database.write(key, scope.owner.storageIdentity, scope.target, "read", payload, deadline(now(), DAY), DAY, epoch, scope.savedServerRoute, current)
     }
 
     internal fun dashboard(scope: RetainedReadScope): RetainedCopy<SnapshotResponse>? {
         val revision = readClearRevision.get()
         if (retention == Retention.OFF) return null
-        val row = database.read(recordKey(scope), scope.owner.storageIdentity) ?: return null
+        val row = database.read(recordKey(scope), scope.owner.storageIdentity, scope.target, scope.savedServerRoute) ?: return null
         return try {
             val content = json.decodeFromString(SavedDashboardContent.serializer(), row.payload)
             if (content.scope != scope || readClearRevision.get() != revision) null else RetainedCopy(content.snapshot, SavedCopyProvenance(scope, row.capturedAt, row.expiresAt, revision))
@@ -170,7 +212,7 @@ class OfflineContentStore(
         if (pane != null && !database.allowTarget(scope.target, current)) return false
         if (pane != null && current()) publishDraftTarget(scope, false)
         if (policy == Retention.OFF || !current()) return false
-        val key = recordKey(scope); val epoch = database.epoch(key, scope.owner.storageIdentity, scope.target, "read") ?: return false
+        val key = recordKey(scope); val epoch = database.epoch(key, scope.owner.storageIdentity, scope.target, "read", scope.savedServerRoute) ?: return false
         val prior = pane(scope)?.value ?: SavedPaneContent(scope)
         val clock = now()
         var content = prior.copy(
@@ -192,14 +234,14 @@ class OfflineContentStore(
         if (payload.encodeToByteArray().size > PAYLOAD_BUDGET) return false
         val expires = maxOf(content.mirrorAt?.let { deadline(it, DAY) } ?: 0,
             content.chatAt?.let { deadline(it, policy.days * DAY) } ?: 0)
-        return database.write(key, scope.owner.storageIdentity, scope.target, "read", payload, expires, policy.days * DAY, epoch, current)
+        return database.write(key, scope.owner.storageIdentity, scope.target, "read", payload, expires, policy.days * DAY, epoch, scope.savedServerRoute, current)
     }
 
     internal fun pane(scope: RetainedReadScope): RetainedCopy<SavedPaneContent>? {
         val revision = readClearRevision.get()
         val policy = retention
         if (policy == Retention.OFF) return null
-        val row = database.read(recordKey(scope), scope.owner.storageIdentity) ?: return null
+        val row = database.read(recordKey(scope), scope.owner.storageIdentity, scope.target, scope.savedServerRoute) ?: return null
         return try {
             val content = json.decodeFromString(SavedPaneContent.serializer(), row.payload)
             if (content.scope != scope || readClearRevision.get() != revision) return null
@@ -214,21 +256,35 @@ class OfflineContentStore(
 
     internal fun saveDraft(key: String, value: String, owner: ScopedCustodyOwner, scope: RetainedReadScope? = null, current: () -> Boolean = { true }): Boolean {
         if (!draftsEnabled || value.length > 8192 || key.length > 4096 || scope == null || scope.owner != owner || scope.subject == null || scope.viewAll) return false
-        val id = draftKey(key, owner.storageIdentity); val target = scope.target
-        val epoch = database.epoch(id, owner.storageIdentity, target, "draft") ?: return false
+        val id = draftKey(key, owner.storageIdentity, scope.savedServerRoute); val target = scope.target
+        val epoch = database.epoch(id, owner.storageIdentity, target, "draft", scope.savedServerRoute) ?: return false
         return database.write(id, owner.storageIdentity, target, "draft",
-            json.encodeToString(SavedDraft.serializer(), SavedDraft(key, owner.storageIdentity, value)), deadline(now(), 2 * DAY), 2 * DAY, epoch, current)
+            json.encodeToString(SavedDraft.serializer(), SavedDraft(key, owner.storageIdentity, value)), deadline(now(), 2 * DAY), 2 * DAY, epoch,
+            scope.savedServerRoute, current)
+    }
+
+    /** Upgrade keeps the original draft deadline; importing never renews its lifetime. */
+    internal fun importLegacyDraftExact(key: String, value: String, scope: RetainedReadScope, expiresAt: Long,
+        sourceDigest: String): RetainedReadDatabase.DraftImportResult {
+        if (!draftsEnabled || value.length > 8192 || scope.savedServerRoute == null || scope.subject == null || scope.viewAll)
+            return RetainedReadDatabase.DraftImportResult.Quarantined
+        val id = draftKey(key, scope.owner.storageIdentity, scope.savedServerRoute)
+        return database.importLegacyDraftExact(id, scope.owner.storageIdentity, scope.target,
+            json.encodeToString(SavedDraft.serializer(), SavedDraft(key, scope.owner.storageIdentity, value)),
+            expiresAt, scope.savedServerRoute, sourceDigest)
     }
 
     /** Optional owner-only access is internal fixture inspection. Configured product readers
      * always pass the original exact scope; its SQL target is also authenticated in the envelope. */
     internal fun draft(key: String, owner: ScopedCustodyOwner, expectedScope: RetainedReadScope? = null): String? {
         if (!draftsEnabled || expectedScope != null && expectedScope.owner != owner) return null
-        val row = database.read(draftKey(key, owner.storageIdentity), owner.storageIdentity, expectedScope?.target) ?: return null
+        val row = database.read(draftKey(key, owner.storageIdentity, expectedScope?.savedServerRoute), owner.storageIdentity,
+            expectedScope?.target, expectedScope?.savedServerRoute) ?: return null
         return try { json.decodeFromString(SavedDraft.serializer(), row.payload).takeIf { it.key == key && it.owner == owner.storageIdentity && it.text.length <= 8192 }?.text }
         catch (_: Exception) { null }
     }
-    internal fun removeDraft(key: String, owner: ScopedCustodyOwner): Boolean = database.retireRecord(draftKey(key, owner.storageIdentity))
+    internal fun removeDraft(key: String, owner: ScopedCustodyOwner, route: SavedServerCustodyRoute? = null): Boolean =
+        database.retireRecord(draftKey(key, owner.storageIdentity, route))
 
     private fun displayPane(pane: PaneSummary): PaneSummary = PaneSummary(
         paneId = pane.paneId, workspaceId = pane.workspaceId, workspaceLabel = pane.workspaceLabel.take(256),
@@ -251,7 +307,11 @@ class OfflineContentStore(
     private fun validPaneIdentity(pane: PaneSummary): Boolean = listOf(pane.paneId, pane.workspaceId, pane.tabId).all(::validIdentity) &&
         listOfNotNull(pane.host, pane.session).all(::validIdentity)
     private fun recordKey(scope: RetainedReadScope): String = RetainedReadDatabase.digest("read:${scope.target}")
-    private fun draftKey(key: String, owner: String): String = RetainedReadDatabase.digest("draft:$owner:$key")
+    private fun draftKey(key: String, owner: String, route: SavedServerCustodyRoute?): String =
+        if (route == null) RetainedReadDatabase.digest("draft:$owner:$key")
+        else RetainedReadDatabase.digest(com.lateapex.collie.domain.CanonicalOwnedKey.encode(
+            "draft-key-v2", listOf(owner, route.routeHash, key),
+        ))
     private fun deadline(captured: Long, age: Long): Long = Math.addExact(captured, age)
     private fun tail(value: String, bytes: Int): String {
         val data = value.encodeToByteArray(); if (data.size <= bytes) return value

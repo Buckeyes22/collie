@@ -26,6 +26,7 @@ import com.lateapex.collie.network.PaneSummary
 import com.lateapex.collie.network.WorkspaceSummary
 import com.lateapex.collie.network.validForPane
 import com.lateapex.collie.data.ScopedReadContext
+import com.lateapex.collie.data.savedServerCustodyRoute
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -37,9 +38,11 @@ import java.util.UUID
 
 /** Native, one-action-at-a-time pane layout controls. Plans have encrypted pending-operation custody; credentials stay in the connection store. */
 class LayoutActivity : AppCompatActivity() {
-    private val repository get() = (application as CollieApplication).container.repository
+    private val destination by lazy { ActivityServerDestination.retain(this, (application as CollieApplication).container) }
+    private val repository get() = destination.repository
     private lateinit var address: PaneAddress
     @Volatile private var actor: ScopedReadContext? = null
+    private var originalActor: ScopedReadContext? = null
     private lateinit var content: LinearLayout
     @Volatile private var pendingId: String? = null
     @Volatile private var pendingPlan: String? = null
@@ -75,17 +78,24 @@ class LayoutActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val paneId = intent.getStringExtra(EXTRA_PANE_ID)?.takeIf(String::isNotBlank)
+        if (!destination.available) { destination.showUnavailable(this); return }
+        val addressed = destination.target
+        if (addressed != null && addressed.kind != NavigationTargetKind.LAYOUT) { destination.showUnavailable(this); return }
+        val paneId = (addressed?.subjectId ?: intent.getStringExtra(EXTRA_PANE_ID))?.takeIf(String::isNotBlank)
         if (paneId == null) { finish(); return }
-        address = PaneAddress(Scope(intent.getStringExtra(EXTRA_HOST), intent.getStringExtra(EXTRA_SESSION)), paneId)
+        val scope = addressed?.scope ?: Scope(intent.getStringExtra(EXTRA_HOST), intent.getStringExtra(EXTRA_SESSION))
+        if (addressed != null && (addressed.subjectId != paneId || addressed.scope != scope)) { destination.showUnavailable(this); return }
+        address = PaneAddress(scope, paneId)
         actor = repository.readContext(address.scope, paneId)
+        if (actor == null || !repository.isCurrent(actor!!)) { destination.showUnavailable(this); return }
+        originalActor = actor
         authorityRegistration = repository.onAuthorityRetired { retireAuthorityAndAcknowledge(it) }
         loadPendingIntent()
         val scroll = ScrollView(this)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(16), dp(20), dp(24)) }
         scroll.addView(content)
         setContentView(scroll)
-        title = getString(R.string.pane_layout_title)
+        title = destination.ownerDisplayName?.let { "${getString(R.string.pane_layout_title)} · $it" } ?: getString(R.string.pane_layout_title)
         if (pendingId != null) {
             showUnknown(getString(R.string.pane_layout_recovered_unknown))
         } else loadLayout()
@@ -183,7 +193,7 @@ class LayoutActivity : AppCompatActivity() {
     private fun loadLayout() {
         val captured = actor ?: run { showRetired(); return }
         if (!repository.isCurrent(captured)) { showMessage(getString(R.string.pane_layout_stale)); return }
-        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(captured, address.paneId)
+        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(captured, address.paneId, captured.savedServerCustodyRoute())
         val unresolved = (application as CollieApplication).container.paneLayoutIntentStore.unresolved(owner)
         if (unresolved != null) {
             pendingId = unresolved.requestId; pendingPlan = unresolved.planToken; pendingAction = unresolved.actionJson
@@ -479,7 +489,7 @@ class LayoutActivity : AppCompatActivity() {
         if (busy) return
         val captured = actor ?: return showMessage(getString(R.string.pane_layout_unavailable))
         if (!repository.isCurrent(captured)) return showMessage(getString(R.string.pane_layout_stale))
-        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(captured, address.paneId)
+        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(captured, address.paneId, captured.savedServerCustodyRoute())
         val unresolved = (application as CollieApplication).container.paneLayoutIntentStore.unresolved(owner)
         if (unresolved != null) {
             pendingId = unresolved.requestId; pendingPlan = unresolved.planToken; pendingAction = unresolved.actionJson
@@ -521,7 +531,7 @@ class LayoutActivity : AppCompatActivity() {
                         plan.effects["focusChanges"]?.toString()?.let { "focusChanges=$it" },
                     ).joinToString(" · ")
                     val confirmation = if (planEffects.isEmpty()) effect else "$effect\n$planEffects"
-                    val dialog = AlertDialog.Builder(this@LayoutActivity).setTitle(R.string.pane_layout_confirm_title).setMessage(confirmation)
+                    val dialog = AlertDialog.Builder(this@LayoutActivity).setTitle(R.string.pane_layout_confirm_title).setMessage(withOwner(confirmation))
                         .setNegativeButton(R.string.pane_action_cancel) { _, _ -> if (actorIsCurrent(captured)) busy = false }
                         .setPositiveButton(R.string.pane_layout_confirm) { _, _ ->
                             if (actorIsCurrent(captured)) dispatch(requestId, plan.planToken, action, kind, captured,
@@ -541,7 +551,7 @@ class LayoutActivity : AppCompatActivity() {
         if (!actorIsCurrent(captured)) return
         pendingId = id; pendingPlan = plan; pendingAction = kotlinx.serialization.json.Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), action)
         pendingSourceTabId = sourceTabId; pendingSourceWorkspaceId = sourceWorkspaceId
-        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(captured, address.paneId)
+        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(captured, address.paneId, captured.savedServerCustodyRoute())
         val frozen = com.lateapex.collie.data.PaneLayoutIntent(owner, captured.key.connectionGeneration, captured.key.leadEpoch,
             id, plan, pendingAction!!, sourceTabId, sourceWorkspaceId)
         var reservation: com.lateapex.collie.data.PaneLayoutReservation = com.lateapex.collie.data.PaneLayoutReservation.Unavailable
@@ -689,7 +699,7 @@ class LayoutActivity : AppCompatActivity() {
 
     private fun loadPendingIntent() {
         val context = actor ?: return
-        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId)
+        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId, context.savedServerCustodyRoute())
         val row = (application as CollieApplication).container.paneLayoutIntentStore.unresolved(owner) ?: return
         pendingId = row.requestId; pendingPlan = row.planToken; pendingAction = row.actionJson
         pendingSourceTabId = row.sourceTabId; pendingSourceWorkspaceId = row.sourceWorkspaceId
@@ -697,7 +707,7 @@ class LayoutActivity : AppCompatActivity() {
     private fun markPendingUnknown(context: ScopedReadContext, id: String) {
         if (actorIsCurrent(context)) recoverySnapshotReady = false
         (application as CollieApplication).container.paneLayoutIntentStore.markUnknown(
-            com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId), id)
+            com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId, context.savedServerCustodyRoute()), id)
     }
     private fun acknowledgeCurrentActor(context: ScopedReadContext, acknowledgement: () -> Boolean): Boolean =
         synchronized(custodyLock) {
@@ -707,13 +717,13 @@ class LayoutActivity : AppCompatActivity() {
     private fun clearPendingIntent(context: ScopedReadContext, id: String): Boolean =
         acknowledgeCurrentActor(context) {
             (application as CollieApplication).container.paneLayoutIntentStore.resolve(
-                com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId), id)
+                com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId, context.savedServerCustodyRoute()), id)
         }
     private fun retainUnknown(context: ScopedReadContext, id: String) {
         val store = (application as CollieApplication).container.paneLayoutIntentStore
-        store.markUnknown(com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId), id)
+        store.markUnknown(com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId, context.savedServerCustodyRoute()), id)
         if (!actorIsCurrent(context)) return
-        store.unresolved(com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId))?.let {
+        store.unresolved(com.lateapex.collie.data.PaneLayoutIntentOwner.from(context, address.paneId, context.savedServerCustodyRoute()))?.let {
             pendingId = it.requestId; pendingPlan = it.planToken; pendingAction = it.actionJson
             pendingSourceTabId = it.sourceTabId; pendingSourceWorkspaceId = it.sourceWorkspaceId
         }
@@ -784,7 +794,7 @@ class LayoutActivity : AppCompatActivity() {
             if (captured != null && actorIsCurrent(captured)) reconcile(id)
         }) }
         val store = (application as CollieApplication).container.paneLayoutIntentStore
-        val owner = captured?.let { com.lateapex.collie.data.PaneLayoutIntentOwner.from(it, address.paneId) }
+        val owner = captured?.let { com.lateapex.collie.data.PaneLayoutIntentOwner.from(it, address.paneId, it.savedServerCustodyRoute()) }
         val storageRecovery = owner != null && pendingId?.let { store.needsRecovery(owner, it) } == true
         if (storageRecovery) content.addView(text(getString(R.string.pane_layout_storage_recovery)))
         if (!storageRecovery && pendingId != null && pendingPlan != null && pendingAction != null && controlReady && recoverySnapshotReady &&
@@ -804,7 +814,7 @@ class LayoutActivity : AppCompatActivity() {
                     if (!actorIsCurrent(captured) || pendingId != id) return@button
                     val dialog = AlertDialog.Builder(this)
                         .setTitle(R.string.pane_layout_recover_storage)
-                        .setMessage(R.string.pane_layout_storage_recovery_warning)
+                        .setMessage(withOwner(getString(R.string.pane_layout_storage_recovery_warning)))
                         .setNegativeButton(R.string.pane_action_cancel, null)
                         .setPositiveButton(R.string.pane_layout_recover_storage) { _, _ ->
                             if (actorIsCurrent(captured) && pendingId == id) {
@@ -824,11 +834,11 @@ class LayoutActivity : AppCompatActivity() {
     private fun confirmAbandon(captured: ScopedReadContext?, id: String) {
         if (captured == null || !actorIsCurrent(captured)) return
         val store = (application as CollieApplication).container.paneLayoutIntentStore
-        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(captured, address.paneId)
+        val owner = com.lateapex.collie.data.PaneLayoutIntentOwner.from(captured, address.paneId, captured.savedServerCustodyRoute())
         if (store.unresolved(owner)?.requestId != id) { loadLayout(); return }
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.pane_layout_abandon_title)
-            .setMessage(R.string.pane_layout_abandon_warning)
+            .setMessage(withOwner(getString(R.string.pane_layout_abandon_warning)))
             .setNegativeButton(R.string.pane_action_cancel) { _, _ -> if (actorIsCurrent(captured)) showUnknown(getString(R.string.pane_layout_recovered_unknown)) }
             .setPositiveButton(R.string.pane_layout_abandon) { _, _ ->
                 if (!actorIsCurrent(captured)) return@setPositiveButton
@@ -907,7 +917,17 @@ class LayoutActivity : AppCompatActivity() {
         dialog?.let(::wipeDialog)
         // Repository acquisition can itself retire authority. It runs outside custody locks;
         // publish only if no off-main retirement/post failure intervened during acquisition.
-        val candidate = repository.readContext(address.scope, address.paneId)
+        val candidate = originalActor?.let { original ->
+            fun sameOwner(fresh: ScopedReadContext): Boolean = fresh.laneId === original.laneId &&
+                fresh.connection === original.connection && fresh.connectionIncarnation == original.connectionIncarnation &&
+                fresh.committedServerId == original.committedServerId
+            val admitted = repository.readContext()
+            if (admitted == null || !sameOwner(admitted) || !repository.isCurrent(admitted)) null
+            else {
+                repository.selectSubject(address.scope, address.paneId)
+                repository.readContext(address.scope, address.paneId)?.takeIf { sameOwner(it) && repository.isCurrent(it) }
+            }
+        }
         val accepted = synchronized(custodyLock) {
             if (disposalRequested || pendingRetirements.isNotEmpty() || custodyGeneration.get() != generation) false
             else { actor = candidate; true }
@@ -928,6 +948,7 @@ class LayoutActivity : AppCompatActivity() {
     private fun showMessage(message: String) { content.tag = null; content.removeAllViews(); content.addView(text(message).apply { sendAccessibilityEvent(AccessibilityEvent.TYPE_ANNOUNCEMENT) }) }
     private fun text(value: String) = TextView(this).apply { text = value; textSize = 16f; setPadding(0, dp(10), 0, dp(10)) }
     private fun button(label: String, action: () -> Unit) = MaterialButton(this).apply { text = label; minHeight = dp(48); contentDescription = label; setOnClickListener { action() } }
+    private fun withOwner(message: String): String = destination.ownerDisplayName?.let { "$message\n\nServer: $it" } ?: message
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
     companion object {
