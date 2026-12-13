@@ -6,7 +6,10 @@ import android.view.WindowManager
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
+import com.lateapex.collie.domain.CollieOrigin
+import com.lateapex.collie.domain.Connection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,11 +19,7 @@ import org.junit.runner.RunWith
 class PaneComposerDeviceTest {
     @Test
     fun everyComposerDoorIsWiredAndDisplayOpensInFlow() {
-        val intent = Intent(ApplicationProvider.getApplicationContext(), PaneActivity::class.java)
-            .putExtra(PaneActivity.EXTRA_PANE_ID, "device-test")
-            .putExtra(PaneActivity.EXTRA_AGENT, "opencode")
-
-        ActivityScenario.launch<PaneActivity>(intent).use { scenario ->
+        withDevicePane { scenario ->
             scenario.onActivity { activity ->
                 assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
                 listOf(
@@ -35,5 +34,20 @@ class PaneComposerDeviceTest {
                 assertEquals(View.GONE, dock.visibility)
             }
         }
+    }
+}
+
+/** A bare pane Intent now displays the unavailable-owner screen, not the composer. */
+internal fun withDevicePane(check: (ActivityScenario<PaneActivity>) -> Unit) {
+    val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+    val api = NativeInteractionTest.InteractionApi()
+    val connection = Connection(CollieOrigin("https://interaction.invalid/native-ui/"), "Device pane", "fixture-only")
+    NativeSavedOwnerFixture.create(app, connection, api).use { owner ->
+        val id = api.summary.paneId
+        val intent = Intent(app, PaneActivity::class.java)
+            .putExtra(PaneActivity.EXTRA_PANE_ID, id)
+            .putExtra(PaneActivity.EXTRA_AGENT, api.summary.agent)
+        owner.envelope(NavigationTarget(NavigationTargetKind.PANE, subjectId = id)).putOn(intent)
+        ActivityScenario.launch<PaneActivity>(intent).use(check)
     }
 }

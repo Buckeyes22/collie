@@ -46,6 +46,7 @@
     <string name="tab_transfer_new_workspace">New workspace and tab</string>
     <string name="tab_transfer_default_label">Transferred tab</string>
     <string name="tab_transfer_workspace_name">Workspace name</string>
+    <string name="tab_transfer_workspace_name_invalid">Enter a workspace name with 1 to 128 characters and no control characters.</string>
     <string name="tab_transfer_new_workspace_title">Name the destination workspace</string>
     <string name="tab_transfer_choose_workspace">Choose another workspace</string>
     <string name="tab_transfer_no_other_workspace">No other workspace is available in this host and session.</string>
@@ -653,11 +654,11 @@ Command: %2$s</string>
     <string name="files_show_ignored">Show ignored</string>
     <string name="files_find_hint">Find in source</string>
     <string name="files_find_next">Find next</string>
+    <string name="files_no_match">No match in the displayed source.</string>
     <string name="files_line_hint">Line</string>
     <string name="files_go_line">Go</string>
     <string name="files_loading">Loading Files…</string>
     <string name="files_no_entries">This folder is empty.</string>
-    <string name="files_binary">This is a binary file. A safe native preview is unavailable.</string>
     <string name="files_truncated">The server returned a bounded excerpt. Open Source to inspect the available text.</string>
     <string name="files_unavailable">Files are unavailable for this target.</string>
     <string name="files_unsupported">This server does not support Files.</string>

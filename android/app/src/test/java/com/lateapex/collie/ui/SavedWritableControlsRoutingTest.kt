@@ -116,6 +116,42 @@ class SavedWritableControlsRoutingTest {
         }
     }
 
+    @Test fun missingConfigDirectoryProducesAReviewablePreparationPlanOnTheSameSavedOwner() {
+        MultiEndpointHttpsFixture().use { https ->
+            val app = configuredApplication(https)
+            val owner = insert(app, https.endpoints[0])
+            insert(app, https.endpoints[1])
+            val requests = serveControls(https.endpoints[0], authorized = true, plugin = true, missingConfig = true)
+            val envelope = ServerNavigationEnvelope(owner.serverId,
+                NavigationTarget(NavigationTargetKind.PLUGIN_CONFIG, scope, subjectId = "demo-plugin", resourceId = "demo-plugin"),
+                owner.credentialIncarnationId)
+            val controller = Robolectric.buildActivity(PluginConfigActivity::class.java,
+                envelope.putOn(PluginConfigActivity.intent(app, scope, "demo-plugin"))).create().start().resume()
+            try {
+                val activity = controller.get()
+                val prepare = activity.getString(R.string.plugin_config_prepare_dirs)
+                await { findButton(activity.window.decorView, prepare)?.isEnabled == true }
+                assertTrue(findButton(activity.window.decorView, prepare)!!.performClick())
+                await { showingDialog(activity.getString(R.string.plugin_config_prepare_title)) }
+                val review = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+                assertTrue(review.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick())
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+                assertFalse(review.isShowing)
+                val observed = requests.toList()
+                val listing = observed.indexOfFirst { it.path.endsWith("/demo-plugin/config") }
+                val grant = observed.indexOfFirst { it.path.endsWith("/api/snapshot") }
+                val plan = observed.indexOfFirst { it.path.endsWith("/demo-plugin/config/prepare/plan") }
+                assertTrue(listing >= 0 && grant > listing && plan > grant)
+                assertEquals(1, observed.count { it.method == "POST" })
+                assertTrue(observed.all { it.authorization == "Bearer ${https.endpoints[0].identity.token}" })
+                assertEquals(0, https.endpoints[1].server.requestCount)
+            } finally {
+                controller.pause().stop().destroy()
+                app.container.serverRuntimeManager.close()
+            }
+        }
+    }
+
     @Test fun readOnlySavedPluginConfigCanBeReadButItsEditorCannotSave() {
         MultiEndpointHttpsFixture().use { https ->
             val app = configuredApplication(https)
@@ -328,6 +364,7 @@ class SavedWritableControlsRoutingTest {
         authorized: Boolean,
         integration: Boolean = false,
         plugin: Boolean = false,
+        missingConfig: Boolean = false,
     ): ConcurrentLinkedQueue<ObservedRequest> {
         val observed = ConcurrentLinkedQueue<ObservedRequest>()
         endpoint.server.dispatcher = object : Dispatcher() {
@@ -351,6 +388,11 @@ class SavedWritableControlsRoutingTest {
                         val now = System.currentTimeMillis()
                         """{"ok":true,"operation":{"schema":1,"requestId":"$requestId","state":"succeeded","capability":"integrationInstall","targetIdentity":"integration:codex","at":$now,"updatedAt":$now}}"""
                     }
+                    missingConfig && path.endsWith("/demo-plugin/config") -> return MockResponse.Builder().code(428)
+                        .setHeader("Content-Type", "application/json")
+                        .body("""{"ok":false,"code":"plugin_config_prepare_required","effect":"Create directories"}""").build()
+                    missingConfig && path.endsWith("/demo-plugin/config/prepare/plan") && method == "POST" ->
+                        """{"ok":true,"plan":{"token":"00000000-0000-0000-0000-000000000001","expiresAt":${System.currentTimeMillis() + 30_000},"pluginId":"demo-plugin","effect":"Prepare directories"}}"""
                     plugin && path.endsWith("/api/host/plugins") -> plugins()
                     plugin && path.endsWith("/api/host/plugins/demo-plugin/actions") -> """{"ok":true,"actions":[]}"""
                     plugin && path.endsWith("/api/host/plugins/demo-plugin/logs") -> """{"ok":true,"logs":[]}"""

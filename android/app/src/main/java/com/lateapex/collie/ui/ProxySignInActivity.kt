@@ -44,7 +44,7 @@ class ProxySignInActivity : AppCompatActivity() {
                 setPadding(24, 24, 24, 24)
                 accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
             }
-            setContentView(status)
+            setSafeContentView(status)
             lifecycleScope.launch { callbackModel.status.collect { status.setText(it) } }
             return
         }
@@ -69,7 +69,7 @@ class ProxySignInActivity : AppCompatActivity() {
         }
         column.addView(copyKey)
         column.addView(status); column.addView(profile); column.addView(import); column.addView(signIn)
-        setContentView(ScrollView(this).apply { addView(column) })
+        setSafeContentView(ScrollView(this).apply { addView(column) })
         retirement = repository.onReadContextRetired { event ->
             // Compare the COPY owner again on Main, after a possible fresh B import/refresh.
             // Cancellation and ACK remain outside repository/store/private custody locks.

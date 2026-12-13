@@ -313,42 +313,6 @@ internal class SettingsLocalPreferences(
         return row
     }
 
-    private fun choiceButton(
-        @IdRes id: Int,
-        title: String,
-        entries: List<String>,
-        selected: Int,
-        onSelected: (Int) -> Unit,
-    ): MaterialButton {
-        var current = selected
-        val button = MaterialButton(activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-            this.id = id
-            text = entries.getOrNull(selected).orEmpty()
-            isAllCaps = false
-        }
-        button.setOnClickListener {
-            val dialog = CollieBottomSheetDialog(activity, title)
-            val list = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-            entries.forEachIndexed { index, entry ->
-                list.addView(MaterialButton(activity, null, android.R.attr.borderlessButtonStyle).apply {
-                    text = if (index == current) text(R.string.settings_parity_selected_choice, entry) else entry
-                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    isAllCaps = false
-                    minHeight = dp(48)
-                    setOnClickListener {
-                        button.text = entry
-                        current = index
-                        dialog.dismiss()
-                        onSelected(index)
-                    }
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
-            }
-            dialog.setSheetContent(list)
-            dialog.show()
-        }
-        return button
-    }
-
     private fun card() = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundResource(R.drawable.bg_pane_card)

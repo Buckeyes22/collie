@@ -314,6 +314,7 @@ class PaneActivity : AppCompatActivity() {
         window.prepareEdgeToEdgeContent()
         binding = ActivityPaneBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        configureResponsivePaneHeader()
         binding.root.isFocusableInTouchMode = true
         binding.root.requestFocus()
         window.applySafeContentInsets(binding.root)
@@ -582,7 +583,8 @@ class PaneActivity : AppCompatActivity() {
         }
         binding.terminalScroll.setOnTouchListener { _, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
+                // A selectable child can handle DOWN before ScrollView intercepts the drag.
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
                     confirmHandler.removeCallbacks(clearTerminalUserScrolling)
                     terminalUserScrolling = true
                 }
@@ -598,6 +600,23 @@ class PaneActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) { viewModel.state.collect(::render) }
         }
+    }
+
+    internal fun configureResponsivePaneHeader(
+        widthDp: Int = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt(),
+        fontScale: Float = resources.configuration.fontScale,
+    ) {
+        val stacked = widthDp <= 360 || fontScale >= 1.5f
+        binding.paneHeader.orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        binding.paneHeaderTitleRow.layoutParams = LinearLayout.LayoutParams(
+            if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else 0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            if (stacked) 0f else 1f,
+        )
+        binding.paneHeaderActionsRow.layoutParams = LinearLayout.LayoutParams(
+            if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { gravity = if (stacked) Gravity.END else Gravity.CENTER_VERTICAL }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -804,7 +823,7 @@ class PaneActivity : AppCompatActivity() {
         }
         terminalDraftTakeOver.setOnClickListener { takeOverTerminalDraft() }
         noEchoType.setOnClickListener {
-            if (noEchoPrompt == null || semanticSurface?.ownsKeyboard == true) return@setOnClickListener
+            if (noEchoPrompt == null || semanticSurface?.ownsKeyboard == true || composerMediaBusy || speechRecorder.isRecording) return@setOnClickListener
             replyInput.text?.clear()
             persistPaneDraft("")
             if (!showDrawer(ComposerDrawer.NONE)) return@setOnClickListener
@@ -995,7 +1014,7 @@ class PaneActivity : AppCompatActivity() {
     }
 
     private fun handleSelectedDocument(uri: android.net.Uri, context: com.lateapex.collie.data.ScopedReadContext) {
-        if (composerMediaBusy || directTyping || terminalWriteBlock() != null || semanticSurface?.ownsKeyboard == true || noEchoPrompt != null) return
+        if (composerMediaBusy || speechRecorder.isRecording || currentState.sending || directTyping || terminalWriteBlock() != null || semanticSurface?.ownsKeyboard == true || noEchoPrompt != null) return
         val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             val owner = currentCoroutineContext().job
             try {
@@ -1095,7 +1114,7 @@ class PaneActivity : AppCompatActivity() {
     }
 
     private fun handleSelectedImage(uri: android.net.Uri, context: com.lateapex.collie.data.ScopedReadContext) {
-        if (composerMediaBusy || directTyping || terminalWriteBlock() != null || semanticSurface?.ownsKeyboard == true ||
+        if (composerMediaBusy || speechRecorder.isRecording || currentState.sending || directTyping || terminalWriteBlock() != null || semanticSurface?.ownsKeyboard == true ||
             noEchoPrompt != null) return
         lifecycleScope.launch {
             if (!repository.isCurrent(context)) return@launch
@@ -1139,6 +1158,7 @@ class PaneActivity : AppCompatActivity() {
 
     private fun startSpeechRecording(expectedContext: com.lateapex.collie.data.ScopedReadContext?) {
         if (speechAvailability !is SpeechAvailability.Available || composerMediaBusy || speechRecorder.isRecording ||
+            pendingAttachment != null || !binding.replyInput.text.isNullOrBlank() || zenMode ||
             currentState.sending || directTyping || semanticSurface?.ownsKeyboard == true || noEchoPrompt != null ||
             terminalWriteBlock() != null
         ) return
@@ -1193,12 +1213,12 @@ class PaneActivity : AppCompatActivity() {
         val guarded = ComposerMedia.enforceHandsFreeGuard(
             result,
             HandsFreeGuard(
-                draftEmpty = binding.replyInput.text?.toString().orEmpty().trim().isEmpty(),
+                draftEmpty = pendingAttachment == null && binding.replyInput.text.isNullOrBlank(),
                 composerReady = currentState.composerReady,
                 canWrite = terminalWriteBlock() == null,
                 sending = currentState.sending,
                 directTyping = directTyping,
-                overlayOpen = drawer != ComposerDrawer.NONE || binding.findBar.isVisible || paneActionInFlight ||
+                overlayOpen = zenMode || drawer != ComposerDrawer.NONE || binding.findBar.isVisible || paneActionInFlight ||
                     semanticSurface?.ownsKeyboard == true || noEchoPrompt != null,
                 activityHasFocus = hasWindowFocus(),
             ),
@@ -1262,14 +1282,20 @@ class PaneActivity : AppCompatActivity() {
         val terminalWritable = terminalWriteBlock() == null
         val dialogPresent = semanticSurface?.ownsKeyboard == true
         val noEcho = noEchoPrompt != null
-        val micPrimary = pendingAttachment == null && speechAvailability !is SpeechAvailability.Hidden && !directTyping &&
-            replyInput.text?.toString().orEmpty().trim().isEmpty()
-        attachImageButton.isEnabled = terminalWritable && hasPane && !currentState.sending && !composerMediaBusy &&
+        // Editing a draft during capture must never replace the only Stop button with Send.
+        val recording = speechRecorder.isRecording
+        val mediaPending = recording || composerMediaBusy
+        val micPrimary = recording || (pendingAttachment == null && speechAvailability !is SpeechAvailability.Hidden &&
+            !directTyping && replyInput.text.isNullOrBlank())
+        typeModeButton.isEnabled = terminalWritable && hasPane && (!currentState.sending || directTyping) &&
+            !dialogPresent && !mediaPending
+        noEchoType.isEnabled = noEcho && typeModeButton.isEnabled
+        attachImageButton.isEnabled = terminalWritable && hasPane && !currentState.sending && !mediaPending &&
             !directTyping && !dialogPresent && !noEcho
         speechButton.isVisible = micPrimary
         sendButton.isVisible = !micPrimary
         if (!directTyping) {
-            sendButton.isEnabled = terminalWritable && hasPane && !currentState.sending && !composerMediaBusy &&
+            sendButton.isEnabled = terminalWritable && hasPane && !currentState.sending && !mediaPending &&
                 (currentState.composerReady || takenOverTerminalDraft != null) && !dialogPresent && !noEcho
         }
         speechButton.isEnabled = speechRecorder.isRecording ||
@@ -2024,12 +2050,11 @@ class PaneActivity : AppCompatActivity() {
         replyInput.isEnabled = terminalWritable && (directTyping || !state.sending && !ordinaryInputBlocked)
         composerChrome.isVisible = !zenMode && (hasPane || !state.loading)
         keysModeButton.isEnabled = terminalWritable && !state.sending && hasPane
-        typeModeButton.isEnabled = terminalWritable && hasPane && (!state.sending || directTyping) && !dialogPresent
         quickModeButton.isEnabled = terminalWritable && !state.sending && hasPane && !ordinaryInputBlocked
         agentModeButton.isVisible = state.commands.isNotEmpty()
         agentModeButton.isEnabled = terminalWritable && !state.sending && hasPane && !ordinaryInputBlocked
         renderComposerMediaControls()
-        renderComposerNotices(state)
+        renderComposerNotices()
         renderPaneNavigation(state)
         if (renderedKeyPresets != state.keyPresets) bindExpandedKeys(state.keyPresets)
         switcherHandle.isVisible = !replyInput.hasFocus() && !directTyping && state.panes.isNotEmpty()
@@ -2712,7 +2737,7 @@ class PaneActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderComposerNotices(state: PaneUiState) = with(binding) {
+    private fun renderComposerNotices() = with(binding) {
         val draft = stableTerminalDraft
         terminalDraftNotice.isVisible = draft != null && noEchoPrompt == null && semanticSurface?.ownsKeyboard != true
         terminalDraftText.text = draft?.let { getString(R.string.pane_terminal_draft, it.text) }.orEmpty()
@@ -2722,8 +2747,6 @@ class PaneActivity : AppCompatActivity() {
         val prompt = noEchoPrompt
         noEchoNotice.isVisible = prompt != null && !directTyping
         noEchoText.text = prompt?.let { getString(R.string.pane_no_echo_prompt, it) }.orEmpty()
-        val canType = PaneWriteGate.block(address, state) == null && state.pane != null && !state.sending
-        noEchoType.isEnabled = prompt != null && canType
         noEchoDismiss.isEnabled = prompt != null
     }
 
@@ -2755,7 +2778,7 @@ class PaneActivity : AppCompatActivity() {
     private fun sendReplyWithConfirmation(draft: String) {
         // Media results are rebased into this draft. Do not submit an earlier draft while a
         // pending upload or transcription can still add content that success would clear.
-        if (composerMediaBusy) return
+        if (composerMediaBusy || speechRecorder.isRecording) return
         if (semanticSurface?.ownsKeyboard == true) {
             showTransientMessage(getString(R.string.pane_dialog_owns_input))
             return
@@ -2972,7 +2995,7 @@ class PaneActivity : AppCompatActivity() {
 
     private fun setDirectTyping(active: Boolean, announce: Boolean = true) {
         with(binding) {
-            if (directTyping == active) return
+            if (directTyping == active || active && (composerMediaBusy || speechRecorder.isRecording)) return
             resetDestructiveConfirm(render = false)
             if (active) {
                 if (semanticSurface?.ownsKeyboard == true) {
@@ -3015,7 +3038,7 @@ class PaneActivity : AppCompatActivity() {
                 (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
                     .hideSoftInputFromWindow(replyInput.windowToken, 0)
             }
-            renderComposerNotices(currentState)
+            renderComposerNotices()
             renderComposerMediaControls()
             renderPendingSent()
         }
@@ -3928,8 +3951,7 @@ class PaneActivity : AppCompatActivity() {
             currentState.requestedLines,
         ).action == PaneBufferAction.SHOW_HISTORY
         val dialog = CollieBottomSheetDialog(this, getString(R.string.pane_actions))
-        lateinit var renderActions: () -> Unit
-        renderActions = {
+        fun renderActions() {
             val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             content.addView(messageText(
                 TopologyStatus.describe(currentState.mux, currentState.lastSuccessAt, System.currentTimeMillis()),
@@ -3974,7 +3996,7 @@ class PaneActivity : AppCompatActivity() {
                 }
                 if (rename.visible) {
                     content.addView(sheetActionButton(getString(R.string.pane_action_rename)) {
-                        showRenameCurrentPane(dialog, renderActions)
+                        showRenameCurrentPane(dialog) { showPaneActions(anchor) }
                     }.apply { isEnabled = rename.enabled })
                 }
                 if (close.visible) {
@@ -4718,6 +4740,10 @@ class PaneActivity : AppCompatActivity() {
     }
 
     private fun setZenMode(active: Boolean) = with(binding) {
+        if (active && speechRecorder.isRecording) {
+            showTransientMessage(getString(R.string.pane_recording))
+            return@with
+        }
         zenMode = active
         if (active && findBar.isVisible) closeFind()
         paneHeader.isVisible = !active

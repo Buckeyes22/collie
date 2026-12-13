@@ -46,6 +46,155 @@ class LayoutHttpsFixtureApplication : CollieApplication() {
 @RunWith(RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(application = LayoutHttpsFixtureApplication::class)
 class LayoutActivityHttpsTest {
+    @Test fun invalidRatioAndUnavailableDestinationKeepRefreshReachableWithoutWriting() {
+        Fixture("valid").use { f ->
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+            val activity = controller.get()
+            f.bind(activity)
+            controller.start().resume()
+            try {
+                fun visible(id: Int) = descendants(activity.window.decorView).any { it is TextView && it.text == activity.getString(id) }
+                fun awaitControls() = awaitUi { visible(R.string.pane_layout_split_down) }
+                awaitControls()
+                click(activity, R.string.pane_layout_split_down)
+                val form = ShadowDialog.getLatestDialog() as AlertDialog
+                descendants(form.window!!.decorView).filterIsInstance<android.widget.EditText>().single().setText("1")
+                form.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+                awaitUi { visible(R.string.pane_layout_ratio_invalid) }
+                click(activity, R.string.pane_layout_refresh)
+                awaitControls()
+                click(activity, R.string.pane_layout_move_existing_tab)
+                awaitUi { visible(R.string.pane_layout_no_move_targets) }
+                click(activity, R.string.pane_layout_refresh)
+                awaitControls()
+                assertTrue(f.plans.isEmpty())
+                assertTrue(f.effects.isEmpty())
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
+
+    @Test fun everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies() {
+        Fixture("controls", withSwapTarget = true).use { f ->
+            val controller = Robolectric.buildActivity(LayoutActivity::class.java, f.layoutIntent()).create()
+            val activity = controller.get()
+            f.bind(activity)
+            controller.start().resume()
+            try {
+                fun button(label: String) = descendants(activity.window.decorView).filterIsInstance<TextView>().singleOrNull { it.text == label }
+                awaitUi { button(activity.getString(R.string.pane_layout_zoom_on))?.isEnabled == true }
+                fun preview(kind: String, gesture: () -> Unit): JsonObject {
+                    val before = ShadowDialog.getLatestDialog()
+                    val count = f.actions.size
+                    gesture()
+                    awaitUi { f.actions.size == count + 1 && ShadowDialog.getLatestDialog() !== before && ShadowDialog.getLatestDialog()?.isShowing == true }
+                    val confirmation = ShadowDialog.getLatestDialog() as AlertDialog
+                    assertEquals(activity.getString(R.string.pane_layout_confirm), confirmation.getButton(DialogInterface.BUTTON_POSITIVE).text)
+                    if (kind == "resize" || kind == "zoom") {
+                        val detail = confirmation.findViewById<TextView>(android.R.id.message)!!.text.toString()
+                        assertEquals("Target pane should appear exactly once in the effects", 1, Regex("pane-1").findAll(detail).count())
+                    }
+                    if (count == 0) confirmation.cancel()
+                    else confirmation.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
+                    shadowOf(android.os.Looper.getMainLooper()).idle()
+                    assertFalse(confirmation.isShowing)
+                    assertTrue(f.effects.isEmpty())
+                    assertNull(f.journal.unresolved(f.owner))
+                    return f.actions.last().also { assertEquals(kind, it.getValue("kind").jsonPrimitive.content) }
+                }
+                for (direction in listOf("left", "right", "up", "down")) {
+                    for ((id, kind) in listOf(R.string.pane_layout_resize to "resize", R.string.pane_layout_resize_shrink to "resize",
+                            R.string.pane_layout_swap to "swap", R.string.pane_layout_focus to "focus-direction")) {
+                        val action = preview(kind) { requireNotNull(button(activity.getString(id, direction))).performClick() }
+                        assertEquals(direction, action.getValue("direction").jsonPrimitive.content)
+                        if (kind == "resize") assertEquals(JsonPrimitive(if (id == R.string.pane_layout_resize) 0.1 else -0.1), action["amount"])
+                    }
+                }
+                for ((id, mode) in listOf(R.string.pane_layout_zoom_toggle to "toggle", R.string.pane_layout_zoom_on to "on",
+                        R.string.pane_layout_zoom_off to "off")) {
+                    val action = preview("zoom") { click(activity, id) }
+                    assertEquals(JsonPrimitive(mode), action["mode"])
+                }
+                val swap = preview("swap") {
+                    click(activity, R.string.pane_layout_swap_explicit)
+                    val form = ShadowDialog.getLatestDialog() as AlertDialog
+                    descendants(form.window!!.decorView).filterIsInstance<TextView>().single { it.text.endsWith("pane-2") }.performClick()
+                }
+                assertEquals(JsonPrimitive("pane-2"), swap["targetPaneId"])
+                for ((id, type) in listOf(
+                    R.string.pane_layout_move_new_tab to "new_tab",
+                    R.string.pane_layout_move_existing_tab to "tab",
+                    R.string.pane_layout_move_new_workspace to "new_workspace",
+                )) {
+                    val move = preview("move") {
+                        click(activity, id)
+                        val form = ShadowDialog.getLatestDialog() as AlertDialog
+                        val fields = descendants(form.window!!.decorView)
+                        val editors = fields.filterIsInstance<android.widget.EditText>()
+                        val choices = fields.filterIsInstance<android.widget.Spinner>()
+                        when (type) {
+                            "new_tab" -> {
+                                choices.single().setSelection(1)
+                                editors.single().setText("  Review  ")
+                            }
+                            "tab" -> {
+                                choices[0].setSelection(1)
+                                choices[1].setSelection(1)
+                                editors.single().setText("0.35")
+                            }
+                            "new_workspace" -> {
+                                editors[0].setText("  Project  ")
+                                editors[1].setText("  Topic  ")
+                            }
+                        }
+                        form.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+                        shadowOf(android.os.Looper.getMainLooper()).idle()
+                    }
+                    val destination = move.getValue("destination").jsonObject
+                    assertEquals(JsonPrimitive(type), destination["type"])
+                    when (type) {
+                        "new_tab" -> {
+                            assertEquals(JsonPrimitive("other"), destination["workspaceId"])
+                            assertEquals(JsonPrimitive("Review"), destination["label"])
+                        }
+                        "tab" -> {
+                            assertEquals(JsonPrimitive("pane-3"), destination["targetPaneId"])
+                            assertEquals(JsonPrimitive("tab-3"), destination["tabId"])
+                            assertEquals(JsonPrimitive("down"), destination["split"])
+                            assertEquals(JsonPrimitive(0.35), destination["ratio"])
+                        }
+                        "new_workspace" -> {
+                            assertEquals(JsonPrimitive("Project"), destination["label"])
+                            assertEquals(JsonPrimitive("Topic"), destination["tabLabel"])
+                        }
+                    }
+                }
+                for ((index, cwd) in listOf(null, "source-pane", "workspace", "advertised-folder").withIndex()) {
+                    val down = index % 2 == 0
+                    val split = preview("split") {
+                        click(activity, if (down) R.string.pane_layout_split_down else R.string.pane_layout_split_right)
+                        val form = ShadowDialog.getLatestDialog() as AlertDialog
+                        fun fields() = descendants(form.window!!.decorView)
+                        fields().filterIsInstance<android.widget.Spinner>().single().setSelection(index)
+                        fields().filterIsInstance<TextView>().single { it.text == activity.getString(R.string.pane_layout_add_env) }.performClick()
+                        val editors = fields().filterIsInstance<android.widget.EditText>()
+                        editors[0].setText("0.4")
+                        editors[1].setText("TASK_NAME")
+                        editors[2].setText("fixture")
+                        form.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+                        shadowOf(android.os.Looper.getMainLooper()).idle()
+                    }
+                    assertEquals(JsonPrimitive(if (down) "down" else "right"), split["direction"])
+                    assertEquals(JsonPrimitive(0.4), split["ratio"])
+                    assertEquals(JsonPrimitive("fixture"), split.getValue("env").jsonObject["TASK_NAME"])
+                    if (cwd == null) assertEquals(JsonNull, split["cwd"])
+                    else assertEquals(JsonPrimitive(cwd), split.getValue("cwd").jsonObject["kind"])
+                }
+                assertEquals(27, f.actions.size)
+                assertTrue(f.requests.none { it.method == "POST" && !it.url.encodedPath.endsWith("/plan") })
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
+
     @Test fun moveInitialReplyCorrelatesEverySourceAliasBeforeCleanupAndNavigation() {
         for (variant in listOf("valid", "wrong-tab", "wrong-space")) {
             Fixture(variant).use { f ->
@@ -77,6 +226,12 @@ class LayoutActivityHttpsTest {
                         assertEquals(id, f.journal.unresolved(f.owner)?.requestId)
                     }
                     assertEquals(1, f.effects.size)
+                    if (variant == "wrong-tab") {
+                        awaitUi { descendants(activity.window.decorView).any { it is TextView && it.text == activity.getString(R.string.pane_layout_retry_same_id) } }
+                        click(activity, R.string.pane_layout_retry_same_id)
+                        awaitUi { f.effects.size == 2 && f.journal.unresolved(f.owner)?.state == "unknown" }
+                        assertEquals(listOf(id, id), f.effects.toList())
+                    }
                     assertEquals(1, f.plans.size)
                     assertTrue(f.requests.all { it.headers["Authorization"] == "Bearer fixture-token" })
                     assertTrue(f.requests.filter { it.method == "POST" }.all { it.url!!.encodedPath.startsWith("/nested/api/pane/pane-1/layout/") })
@@ -164,6 +319,9 @@ class LayoutActivityHttpsTest {
                 click(activity, R.string.pane_layout_split_right)
                 val form = ShadowDialog.getLatestDialog() as AlertDialog
                 descendants(form.window!!.decorView).filterIsInstance<TextView>().first { it.text == activity.getString(R.string.pane_layout_add_env) }.performClick()
+                descendants(form.window!!.decorView).filterIsInstance<TextView>().single { it.text == activity.getString(R.string.pane_layout_remove_env) }.performClick()
+                assertEquals(1, descendants(form.window!!.decorView).filterIsInstance<android.widget.EditText>().size)
+                descendants(form.window!!.decorView).filterIsInstance<TextView>().single { it.text == activity.getString(R.string.pane_layout_add_env) }.performClick()
                 val fields = descendants(form.window!!.decorView).filterIsInstance<android.widget.EditText>()
                 assertEquals(3, fields.size)
                 fields[1].setText("PRIVATE_VALUE"); fields[2].setText("copied-private-value")
@@ -402,11 +560,12 @@ class LayoutActivityHttpsTest {
         val oldPlanReturned = java.util.concurrent.CountDownLatch(1)
         private val planHeld = java.util.concurrent.atomic.AtomicBoolean(false)
         val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val actions = CopyOnWriteArrayList<JsonObject>()
         val plans = CopyOnWriteArrayList<String>()
         val effects = CopyOnWriteArrayList<String>()
         val server = MockWebServer()
         private val json = Json { ignoreUnknownKeys = true }
-        val mux = MuxConfigResponse("herdr", capabilities = listOf("paneLayout", "paneMove", "paneSplit", "paneSwap").associateWith { true })
+        val mux = MuxConfigResponse("herdr", capabilities = listOf("paneLayout", "paneMove", "paneSplit", "paneSwap", "paneResize", "paneZoom", "paneDirectionalFocus").associateWith { true })
         val pane = PaneSummary("pane-1", "space", "space", 1, "tab", "shell", AgentStatus.IDLE, "/fixture", false)
         private val geometry = LayoutSnapshot("space", "tab", false, LayoutRect(0, 0, 80, 24), "pane-1",
             if (withSwapTarget) listOf(LayoutPane("pane-1", true, LayoutRect(0, 0, 40, 24)), LayoutPane("pane-2", false, LayoutRect(40, 0, 40, 24)))
@@ -431,9 +590,19 @@ class LayoutActivityHttpsTest {
                     val response: String = when {
                         path.endsWith("/config") -> json.encodeToString(BridgeConfigResponse(mux = mux, control = ControlCapabilityResponse(mapOf("controlOperations" to true))))
                         path.endsWith("/snapshot") -> json.encodeToString(SnapshotResponse("connected", agents = emptyList(),
-                            shellPanes = if (withSwapTarget) listOf(pane, pane.copy(paneId = "pane-2", workspaceLabel = "private-choice-label")) else listOf(pane),
-                            workspaces = emptyList(), tabs = emptyList(), device = DeviceAuthorization(true, "fixture", authorized), ts = 1))
-                        path.endsWith("/folders") -> json.encodeToString(FoldersResponse(home = "/fixture", recent = emptyList(), favourites = emptyList()))
+                            shellPanes = buildList {
+                                add(pane)
+                                if (withSwapTarget) add(pane.copy(paneId = "pane-2", workspaceLabel = "private-choice-label"))
+                                if (variant == "controls") add(pane.copy(paneId = "pane-3", workspaceId = "other",
+                                    workspaceLabel = "Other", workspaceNumber = 2, tabId = "tab-3"))
+                            },
+                            workspaces = buildList {
+                                add(WorkspaceSummary("space", 1, "Space", true, "tab", 1, 2, host = null))
+                                if (variant == "controls") add(WorkspaceSummary("other", 2, "Other", false, "tab-3", 1, 1, host = null))
+                            },
+                            tabs = emptyList(), device = DeviceAuthorization(true, "fixture", authorized), ts = 1))
+                        path.endsWith("/folders") -> json.encodeToString(FoldersResponse(home = "/fixture",
+                            recent = if (variant == "controls") listOf("/fixture/project") else emptyList(), favourites = emptyList()))
                         // PaneActivity's header reads launcher home during create. A missing healthy
                         // prerequisite would correctly freeze the actor before layout inspection.
                         path.endsWith("/launchers") -> json.encodeToString(LaunchersResponse(emptyList(), "/fixture"))
@@ -444,7 +613,42 @@ class LayoutActivityHttpsTest {
                                 check(releaseOldPlan.await(10, java.util.concurrent.TimeUnit.SECONDS))
                                 oldPlanReturned.countDown()
                             }
-                            json.encodeToString(PaneLayoutPlanResponse(true, "plan", System.currentTimeMillis() + 30_000, "move",
+                            if (variant == "controls") {
+                                val action = json.parseToJsonElement(requireNotNull(request.body).utf8()).jsonObject.getValue("action").jsonObject
+                                actions.add(action)
+                                val kind = action.getValue("kind").jsonPrimitive.content
+                                val effects = buildJsonObject {
+                                    when (kind) {
+                                        "split" -> {
+                                            put("verb", kind); put("targetPaneId", "pane-1"); put("focusChanges", false)
+                                            put("direction", action.getValue("direction")); put("ratio", action.getValue("ratio"))
+                                        }
+                                        "resize" -> {
+                                            put("verb", kind); put("targetPaneId", "pane-1")
+                                            put("direction", action.getValue("direction")); put("amount", action.getValue("amount"))
+                                        }
+                                        "zoom" -> {
+                                            put("verb", action.getValue("mode").jsonPrimitive.content + "-zoom")
+                                            put("mode", action.getValue("mode")); put("targetPaneId", "pane-1"); put("focusChanges", false)
+                                        }
+                                        "swap" -> {
+                                            put("verb", kind); put("sourcePaneId", "pane-1")
+                                            put("targetPaneId", "pane-2"); put("direction", action.getValue("direction"))
+                                        }
+                                        "focus-direction" -> {
+                                            put("verb", "focus"); put("sourcePaneId", "pane-1")
+                                            put("direction", action.getValue("direction")); put("focusChanges", true)
+                                        }
+                                        "move" -> {
+                                            put("verb", "move"); put("sourcePaneId", "pane-1")
+                                            put("destination", action.getValue("destination").jsonObject.getValue("type"))
+                                            put("focusChanges", false); put("mayCloseSourceTab", false)
+                                        }
+                                    }
+                                }
+                                json.encodeToString(PaneLayoutPlanResponse(true, "plan", System.currentTimeMillis() + 30_000, kind,
+                                    effects, PaneLayoutRead("layout", geometry)))
+                            } else json.encodeToString(PaneLayoutPlanResponse(true, "plan", System.currentTimeMillis() + 30_000, "move",
                                 buildJsonObject { put("verb", "move"); put("sourcePaneId", "pane-1"); put("destination", "new_workspace"); put("focusChanges", false); put("mayCloseSourceTab", true) }, PaneLayoutRead("layout", geometry)))
                         }
                         path.endsWith("/move") -> {

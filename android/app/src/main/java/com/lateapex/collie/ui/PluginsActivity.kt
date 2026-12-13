@@ -47,7 +47,7 @@ class PluginsActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(24)) }
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         bar.addView(MaterialButton(this).apply { setText(R.string.host_plugins_back); setOnClickListener { finish() } })
-        bar.addView(TextView(this).apply { text = listOfNotNull(destination.ownerDisplayName, getString(R.string.host_plugins_title)).joinToString(" · "); textSize = 20f; setPadding(dp(12), 0, 0, 0) })
+        bar.addView(TextView(this).apply { serverHeading(getString(R.string.host_plugins_title), destination.ownerDisplayName); textSize = 20f; setPadding(dp(12), 0, 0, 0) })
         root.addView(bar)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))

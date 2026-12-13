@@ -106,6 +106,21 @@ class DefaultStartupActivationTest {
         } finally { controller.destroy() }
     }
 
+    @Test
+    @Config(application = EmptyDefaultStartupApplication::class)
+    fun restoringFirstLaunchWithoutServersKeepsOnboardingReachable() {
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java).create(android.os.Bundle())
+        try {
+            val activity = controller.get()
+            val root = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+            assertTrue(root is android.widget.ScrollView)
+            assertTrue(text(root).contains(activity.getString(R.string.startup_servers_onboarding)))
+            assertTrue(text(root).contains(activity.getString(R.string.ms029_servers_title)))
+            assertFalse(text(root).contains(activity.getString(R.string.startup_servers_choose)))
+            assertFalse(activity.intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION))
+        } finally { controller.destroy() }
+    }
+
     private fun text(view: View): String = when (view) {
         is TextView -> view.text.toString()
         is ViewGroup -> (0 until view.childCount).joinToString(" ") { text(view.getChildAt(it)) }

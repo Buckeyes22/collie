@@ -1,6 +1,7 @@
 package com.lateapex.collie.ui
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -8,6 +9,7 @@ import android.provider.Settings
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -35,13 +37,14 @@ class NativeNotificationsActivity : AppCompatActivity() {
             if (saved != null && incarnation != null && app.serverRegistry.find(saved)?.let {
                     it.credentialIncarnationId == incarnation && it.activeConnection?.isPaired == true
                 } == true) enable(saved, incarnation)
-
         }
         refresh()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingServerId = savedInstanceState?.getString("pendingServerId")?.let(ServerId::parse)
+        pendingServerIncarnation = savedInstanceState?.getString("pendingServerIncarnation")
         window.prepareEdgeToEdgeContent()
         title = getString(R.string.native_notifications_title)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(24)) }
@@ -49,9 +52,14 @@ class NativeNotificationsActivity : AppCompatActivity() {
         content.addView(MaterialButton(this).apply {
             text = getString(R.string.native_notifications_channel_settings)
             setOnClickListener {
-                startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-                    .putExtra(Settings.EXTRA_CHANNEL_ID, com.lateapex.collie.notifications.NativePushRuntime.CHANNEL))
+                val channel = com.lateapex.collie.notifications.NativePushRuntime.CHANNEL
+                val manager = getSystemService(NotificationManager::class.java)
+                val settings = if (manager.areNotificationsEnabled() && manager.getNotificationChannel(channel) != null) {
+                    Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_CHANNEL_ID, channel)
+                } else {
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                }
+                startActivity(settings.putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
             }
         })
         val root = ScrollView(this).apply { isFillViewport = true; addView(content) }
@@ -66,6 +74,12 @@ class NativeNotificationsActivity : AppCompatActivity() {
         refresh()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("pendingServerId", pendingServerId?.value)
+        outState.putString("pendingServerIncarnation", pendingServerIncarnation)
+    }
+
     override fun onResume() { super.onResume(); refresh() }
 
     private fun refresh() {
@@ -73,22 +87,24 @@ class NativeNotificationsActivity : AppCompatActivity() {
         content.removeViews(2, (content.childCount - 2).coerceAtLeast(0))
         val capture = app.serverRegistry.capture()
         capture.records.forEach { record ->
+            // Friendly names can repeat. Include the validated endpoint in visible and spoken actions.
+            val serverLabel = "${record.savedServer.friendlyName} · ${record.normalizedBaseUrl.value}"
             val label = TextView(this).apply {
-                text = "${record.savedServer.friendlyName}\n${runtime.status(record.serverId)}"
+                text = "$serverLabel\n${runtime.status(record.serverId)}"
                 textSize = 17f
                 setPadding(0, dp(16), 0, dp(4))
             }
             content.addView(label)
-            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             actions.addView(MaterialButton(this).apply {
                 text = getString(R.string.native_notifications_enable)
-                contentDescription = "$text · ${record.savedServer.friendlyName}"
+                contentDescription = "$text · $serverLabel"
                 isEnabled = record.credentialIncarnationId != null && record.activeConnection?.isPaired == true
                 setOnClickListener { requestEnable(record.serverId, record.credentialIncarnationId) }
             })
             actions.addView(MaterialButton(this).apply {
                 text = getString(R.string.native_notifications_disable)
-                contentDescription = "$text · ${record.savedServer.friendlyName}"
+                contentDescription = "$text · $serverLabel"
                 isEnabled = record.credentialIncarnationId != null
                 setOnClickListener {
                     record.credentialIncarnationId?.let { incarnation ->
@@ -112,18 +128,19 @@ class NativeNotificationsActivity : AppCompatActivity() {
         }
     }
 
-
-
     private fun clearPendingPermission() {
         pendingServerId = null
         pendingServerIncarnation = null
     }
 
     private fun enable(serverId: ServerId, incarnation: String) {
-        lifecycleScope.launch { runtime.enable(this@NativeNotificationsActivity, serverId, incarnation); refresh() }
+        lifecycleScope.launch {
+            if (!runtime.enable(this@NativeNotificationsActivity, serverId, incarnation)) {
+                Toast.makeText(this@NativeNotificationsActivity, R.string.native_notifications_unavailable, Toast.LENGTH_LONG).show()
+            }
+            refresh()
+        }
     }
-
-
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 }

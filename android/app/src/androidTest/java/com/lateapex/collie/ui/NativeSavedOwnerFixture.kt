@@ -48,6 +48,9 @@ internal object NativeInstrumentationGuard {
     }
 }
 
+// Local fixture removal does not revoke a bridge device. Labels must also be unique on reruns.
+internal fun fixtureDeviceLabel(prefix: String) = "$prefix ${UUID.randomUUID().toString().take(12)}"
+
 /** Bounded wait for the real pairing Activity to publish its saved/result UI state. */
 internal fun awaitNativePairingDone() {
     val deadline = android.os.SystemClock.uptimeMillis() + 20_000L

@@ -1,0 +1,1065 @@
+Source	Line	Element or callback	Function or layout	Resource or binding	Declaration	Entry evidence or declaration type	Tests referencing resource (up to 5)	Follow-up probe context (sample)
+AgentCatalogActivity.kt	67	MaterialButton	onCreate		refresh = MaterialButton(this).apply {	declaration	—	—
+AgentCatalogActivity.kt	69	setOnClickListener	onCreate		setOnClickListener { load() }	JVM	—	ui.AgentCatalogControlCoverageTest.refreshButtonLoadsANewOwnerSnapshotAndKeepsTheActivityUsable
+AgentControlActivity.kt	119	button	render	agent_control_explain	button(R.string.agent_control_explain, R.id.agent_control_explain, !state.busy) { model.explain(state) }	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.shellStartsSelectedAgentThenRefreshesAndDeliversEachTypedActionOnce
+AgentControlActivity.kt	120	button	render	agent_control_census	button(R.string.agent_control_census, R.id.agent_control_census, !state.busy) { model.census(state) }	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.shellStartsSelectedAgentThenRefreshesAndDeliversEachTypedActionOnce
+AgentControlActivity.kt	129	button	render	agent_control_reconcile	button(R.string.agent_control_reconcile, R.id.agent_control_reconcile, !state.busy) { model.reconcile(state) }	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.actualNativePromptKeepsUnknownAcrossRecreationWithoutReplayAndStoppedPrivateCopiesAreWiped
+AgentControlActivity.kt	130	button	render	agent_control_abandon	button(R.string.agent_control_abandon, R.id.agent_control_abandon, !state.busy) {	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.actualNativePromptKeepsUnknownAcrossRecreationWithoutReplayAndStoppedPrivateCopiesAreWiped
+AgentControlActivity.kt	136	setNegativeButton	render	cancel,agent_control_abandon	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.agent_control_abandon) { _, _ ->	dialog declaration	AgentAutomationActivityTest	—
+AgentControlActivity.kt	136	setPositiveButton	render	cancel,agent_control_abandon	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.agent_control_abandon) { _, _ ->	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.drainUntil
+AgentControlActivity.kt	143	button	render	agent_control_clear_history	button(R.string.agent_control_clear_history, R.id.agent_control_clear_history, !state.busy && state.pending == null) { model.clearHistory(state) }	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.actualNativePromptKeepsUnknownAcrossRecreationWithoutReplayAndStoppedPrivateCopiesAreWiped
+AgentControlActivity.kt	144	button	render	agent_waits_title,agent_control_open_waits	button(R.string.agent_waits_title, R.id.agent_control_open_waits, !state.busy) {	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.shellStartsSelectedAgentThenRefreshesAndDeliversEachTypedActionOnce
+AgentControlActivity.kt	150	button	render	agent_control_refresh	button(R.string.agent_control_refresh, R.id.agent_control_refresh, !state.busy) { model.refresh() }	JVM	AgentAutomationActivityTest	—
+AgentControlActivity.kt	153	editor	renderStart	agent_control_name	val name = editor(R.string.agent_control_name, R.id.agent_control_name, 32)	declaration	AgentAutomationActivityTest	—
+AgentControlActivity.kt	154	Spinner	renderStart	agent_control_kind	val kinds = Spinner(this).apply { id = R.id.agent_control_kind; adapter = ArrayAdapter(this@AgentAutomationActivity, android.R.layout.simple_spinner_dropdown_item, NAMED_AGENT_KIND	declaration	AgentAutomationActivityTest	—
+AgentControlActivity.kt	156	editor	renderStart	agent_control_args	val args = editor(R.string.agent_control_args, R.id.agent_control_args, 16_384, multiline = true)	declaration	AgentAutomationActivityTest	—
+AgentControlActivity.kt	158	button	renderStart	agent_control_start	button(R.string.agent_control_start, R.id.agent_control_start, true) { model.act(state, NamedAgentAction.Start(name.text.toString(), kinds.selectedItem.toString(), args.text.toStri	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.shellStartsSelectedAgentThenRefreshesAndDeliversEachTypedActionOnce
+AgentControlActivity.kt	161	editor	renderAgent	agent_control_name	val name = editor(R.string.agent_control_name, R.id.agent_control_name, 32)	declaration	AgentAutomationActivityTest	—
+AgentControlActivity.kt	162	button	renderAgent	agent_control_rename	button(R.string.agent_control_rename, R.id.agent_control_rename, true) { model.act(state, NamedAgentAction.Rename(name.text.toString().ifBlank { null })) }	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.shellStartsSelectedAgentThenRefreshesAndDeliversEachTypedActionOnce
+AgentControlActivity.kt	163	button	renderAgent	agent_control_focus	button(R.string.agent_control_focus, R.id.agent_control_focus, true) { model.act(state, NamedAgentAction.Focus) }	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.shellStartsSelectedAgentThenRefreshesAndDeliversEachTypedActionOnce
+AgentControlActivity.kt	164	editor	renderAgent	agent_control_keys	val keys = editor(R.string.agent_control_keys, R.id.agent_control_keys, 1024)	declaration	AgentAutomationActivityTest	—
+AgentControlActivity.kt	165	button	renderAgent	agent_control_send_keys	button(R.string.agent_control_send_keys, R.id.agent_control_send_keys, state.screen != null) { model.act(state, NamedAgentAction.Keys(keys.text.toString().split(',').map(String::tr	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.shellStartsSelectedAgentThenRefreshesAndDeliversEachTypedActionOnce
+AgentControlActivity.kt	166	editor	renderAgent	agent_control_prompt_text	val prompt = editor(R.string.agent_control_prompt_text, R.id.agent_control_prompt_text, 16_384, multiline = true)	declaration	AgentAutomationActivityTest	—
+AgentControlActivity.kt	167	button	renderAgent	agent_control_input	button(R.string.agent_control_input, R.id.agent_control_input, state.screen != null) { model.act(state, NamedAgentAction.Input(prompt.text.toString(), keys.text.toString().split(',	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.shellStartsSelectedAgentThenRefreshesAndDeliversEachTypedActionOnce
+AgentControlActivity.kt	168	CheckBox	renderAgent	agent_control_prompt_wait	val wait = CheckBox(this).apply { text = getString(R.string.agent_control_prompt_wait); id = R.id.agent_control_prompt_wait; isSaveEnabled = false }	declaration	AgentAutomationActivityTest	—
+AgentControlActivity.kt	170	button	renderAgent	agent_control_prompt	button(R.string.agent_control_prompt, R.id.agent_control_prompt, state.screen != null && state.control?.info?.let { it.interactiveReady && !it.launchPending } == true) {	JVM	AgentAutomationActivityTest	ui.AgentAutomationActivityTest.actualNativePromptKeepsUnknownAcrossRecreationWithoutReplayAndStoppedPrivateCopiesAreWiped
+AgentControlActivity.kt	174	EditText	editor		private fun editor(label: Int, field: Int, maximum: Int, multiline: Boolean = false): EditText = EditText(this).apply {	declaration	—	—
+AgentControlActivity.kt	178	Button	button		private fun button(label: Int, field: Int, enabled: Boolean, action: () -> Unit) { content.addView(Button(this).apply { id = field; text = getString(label); isAllCaps = false; minH	declaration	—	—
+AgentControlActivity.kt	178	setOnClickListener	button		private fun button(label: Int, field: Int, enabled: Boolean, action: () -> Unit) { content.addView(Button(this).apply { id = field; text = getString(label); isAllCaps = false; minH	JVM	—	—
+AgentIdentityActivity.kt	130	Button	renderState		content.addView(Button(this).apply {	declaration	—	—
+AgentIdentityActivity.kt	134	setOnClickListener	renderState		setOnClickListener {	JVM	—	—
+AgentIdentityActivity.kt	138	Button	renderState		content.addView(Button(this).apply {	declaration	—	—
+AgentIdentityActivity.kt	141	setOnClickListener	renderState		setOnClickListener {	JVM	—	ui.AgentIdentityActivityTest.visibleIdentityCanRetryTransientFailureAndReachASecondCurrentRead
+AgentMetadataActivity.kt	115	button	buildActions	agent_metadata_refresh	actions.addView(button(getString(R.string.agent_metadata_refresh)) { refresh() })	JVM	AgentControlReceiptRoutingTest	ui.AgentControlReceiptRoutingTest.metadataRefreshAndSaveValidateAndSubmitTheEditedValues
+AgentMetadataActivity.kt	116	button	buildActions	agent_metadata_save	actions.addView(button(getString(R.string.agent_metadata_save)) { write(clear = false) })	JVM	AgentControlReceiptRoutingTest	ui.AgentControlReceiptRoutingTest.metadataRefreshAndSaveValidateAndSubmitTheEditedValues
+AgentMetadataActivity.kt	117	button	buildActions	agent_metadata_clear	actions.addView(button(getString(R.string.agent_metadata_clear)) { write(clear = true) })	JVM	AgentControlReceiptRoutingTest, AgentMetadataSavedLaneTest	—
+AgentMetadataActivity.kt	264	EditText	input		"private fun input(hintText: String, value: String = """"): EditText = EditText(this).apply { hint = hintText; setText(value); maxLines = 1; isSaveEnabled = false; importantForAutofil"	declaration	—	—
+AgentMetadataActivity.kt	265	Button	button		private fun button(label: String, action: () -> Unit): Button = Button(this).apply {	declaration	—	—
+AgentMetadataActivity.kt	268	setOnClickListener	button		text = label; setOnClickListener { if (captured != null && presentationCurrent(generation, captured)) action() }	JVM	—	—
+AgentViewActivity.kt	88	EditText	onCreate		filterInput = EditText(this).apply {	declaration	—	—
+AgentViewActivity.kt	94	EditText	onCreate		sortInput = EditText(this).apply {	declaration	—	—
+AgentViewActivity.kt	100	EditText	onCreate	agent_view_label_hint	labelInput = EditText(this).apply { hint = getString(R.string.agent_view_label_hint); maxLines = 1 }.also(column::addView)	declaration	—	—
+AgentViewActivity.kt	129	button	buildActions	agent_view_preview_local	actions.addView(button(getString(R.string.agent_view_preview_local)) { previewLocally() })	JVM	AgentControlReceiptRoutingTest	ui.AgentControlReceiptRoutingTest.viewPreviewIsLocalAndOnlyAnExplicitApplyPostsTheReviewedFilter
+AgentViewActivity.kt	130	button	buildActions	agent_view_apply_terminal	actions.addView(button(getString(R.string.agent_view_apply_terminal)) { applyTerminalView() })	JVM	AgentControlReceiptRoutingTest	ui.AgentControlReceiptRoutingTest.viewPreviewIsLocalAndOnlyAnExplicitApplyPostsTheReviewedFilter
+AgentViewActivity.kt	131	button	buildActions	agent_view_clear_terminal	actions.addView(button(getString(R.string.agent_view_clear_terminal)) { clearTerminalView() })	JVM	AgentControlReceiptRoutingTest	—
+AgentViewActivity.kt	132	button	buildActions	agent_view_refresh	actions.addView(button(getString(R.string.agent_view_refresh)) { refresh() })	JVM	AgentControlReceiptRoutingTest	ui.AgentControlReceiptRoutingTest.viewPreviewIsLocalAndOnlyAnExplicitApplyPostsTheReviewedFilter
+AgentViewActivity.kt	367	Button	button		private fun button(label: String, action: () -> Unit) = Button(this).apply {	declaration	—	—
+AgentViewActivity.kt	370	setOnClickListener	button		text = label; setOnClickListener { if (captured != null && presentationCurrent(generation, captured)) action() }	JVM	—	—
+AndroidAppUpdatesActivity.kt	79	button	onCreate	android_updates_back	content.addView(button(R.string.android_updates_back).apply {	declaration	AndroidAppUpdatesActivityTest	—
+AndroidAppUpdatesActivity.kt	80	setOnClickListener	onCreate		setOnClickListener { finish() }	JVM	—	ui.AndroidAppUpdatesActivityTest.releasePageUsesThePublicFallbackAndBackDoesNotInstall
+AndroidAppUpdatesActivity.kt	109	button	onTextChanged	android_updates_release_page	content.addView(button(R.string.android_updates_release_page).apply {	declaration	AndroidAppUpdatesActivityTest	—
+AndroidAppUpdatesActivity.kt	110	setOnClickListener	onTextChanged		setOnClickListener {	JVM	—	ui.AndroidAppUpdatesActivityTest.releasePageUsesThePublicFallbackAndBackDoesNotInstall
+AndroidAppUpdatesActivity.kt	122	button	onTextChanged	android_updates_check,android_updates_check_button	checkButton = button(R.string.android_updates_check).apply { id = R.id.android_updates_check_button }.also(content::addView)	declaration	AndroidAppUpdatesActivityTest	—
+AndroidAppUpdatesActivity.kt	123	button	onTextChanged	android_updates_download,android_updates_download_button	downloadButton = button(R.string.android_updates_download).apply { id = R.id.android_updates_download_button }.also(content::addView)	declaration	AndroidAppUpdatesActivityTest	—
+AndroidAppUpdatesActivity.kt	124	button	onTextChanged	android_updates_install,android_updates_install_button	installButton = button(R.string.android_updates_install).apply { id = R.id.android_updates_install_button }.also(content::addView)	declaration	AndroidAppUpdatesActivityTest	—
+AndroidAppUpdatesActivity.kt	125	button	onTextChanged	android_updates_cancel,android_updates_cancel_button	cancelButton = button(R.string.android_updates_cancel).apply { id = R.id.android_updates_cancel_button }.also(content::addView)	declaration	AndroidAppUpdatesActivityTest	—
+AndroidAppUpdatesActivity.kt	129	setOnClickListener	onTextChanged		checkButton.setOnClickListener(::checkForUpdate)	JVM	—	ui.AndroidAppUpdatesActivityTest.actualCanceledWorkInfoCannotPublishOverHeldExplicitCheck
+AndroidAppUpdatesActivity.kt	130	setOnClickListener	onTextChanged		downloadButton.setOnClickListener { beginDownload() }	JVM	—	—
+AndroidAppUpdatesActivity.kt	132	setOnClickListener	onTextChanged		installButton.setOnClickListener {	JVM	—	—
+AndroidAppUpdatesActivity.kt	149	setOnClickListener	onTextChanged		cancelButton.setOnClickListener {	JVM	—	ui.AndroidAppUpdatesActivityTest.cancelButtonRetiresOnlyTheDisplayedQueuedDownloadWithoutStartingAWorker
+AndroidAppUpdatesActivity.kt	363	setNegativeButton	confirmInstall	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+AndroidAppUpdatesActivity.kt	364	setPositiveButton	confirmInstall	android_updates_install	.setPositiveButton(R.string.android_updates_install) { _, _ ->	JVM	—	—
+AndroidAppUpdatesActivity.kt	502	Button	button		private fun button(label: Int) = Button(this).apply {	declaration	—	—
+AuthenticatedImageView.kt	63	setOnClickListener			setOnClickListener {	JVM	—	—
+AuthenticatedImageView.kt	207	ScaleGestureDetector	show		val detector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {	declaration	—	—
+AuthenticatedImageView.kt	208	onScale	onScale		override fun onScale(detector: ScaleGestureDetector): Boolean {	JVM	—	ui.AuthenticatedImageViewTest.fullscreenViewerZoomControlsChangeTheMatrixAndCloseReleasesItsLease
+AuthenticatedImageView.kt	215	setOnTouchListener	onScale		setOnTouchListener { target, event ->	JVM	—	ui.AuthenticatedImageViewTest.fullscreenViewerZoomControlsChangeTheMatrixAndCloseReleasesItsLease
+AuthenticatedImageView.kt	236	Button	onScale	history_image_close	val close = Button(context).apply { text = context.getString(R.string.history_image_close); setOnClickListener { dialog.dismiss() } }	declaration	AuthenticatedImageViewTest	—
+AuthenticatedImageView.kt	236	setOnClickListener	onScale	history_image_close	val close = Button(context).apply { text = context.getString(R.string.history_image_close); setOnClickListener { dialog.dismiss() } }	JVM	AuthenticatedImageViewTest	ui.AuthenticatedImageViewTest.fullscreenViewerZoomControlsChangeTheMatrixAndCloseReleasesItsLease
+AuthenticatedImageView.kt	237	Button	onScale	history_image_zoom_out	val zoomOut = Button(context).apply { text = context.getString(R.string.history_image_zoom_out) }	declaration	AuthenticatedImageViewTest	—
+AuthenticatedImageView.kt	238	Button	onScale	history_image_zoom_in	val zoomIn = Button(context).apply { text = context.getString(R.string.history_image_zoom_in) }	declaration	AuthenticatedImageViewTest	—
+AuthenticatedImageView.kt	239	setOnClickListener	onScale		zoomOut.setOnClickListener { matrix.postScale(0.8f, 0.8f, view.width / 2f, view.height / 2f); view.imageMatrix = matrix }	JVM	—	ui.AuthenticatedImageViewTest.fullscreenViewerZoomControlsChangeTheMatrixAndCloseReleasesItsLease
+AuthenticatedImageView.kt	240	setOnClickListener	onScale		zoomIn.setOnClickListener { matrix.postScale(1.25f, 1.25f, view.width / 2f, view.height / 2f); view.imageMatrix = matrix }	JVM	—	ui.AuthenticatedImageViewTest.fullscreenViewerZoomControlsChangeTheMatrixAndCloseReleasesItsLease
+CacheWatchActivity.kt	134	MaterialSwitch	onCreate		watchSwitch = MaterialSwitch(this).apply {	declaration	—	—
+CacheWatchActivity.kt	225	setOnCheckedChangeListener	render		watchSwitch.setOnCheckedChangeListener { button, checked ->	JVM	—	ui.CacheWatchViewModelTest.cacheWatchSwitchExposesItsLabelAndCheckedStateAndDisablesWhileSaving
+CacheWatchActivity.kt	402	setOnClickListener	actionText		setOnClickListener { action() }	JVM	—	ui.CacheWatchViewModelTest.activityRecreationRetainsExactCapturedPeerAddressAndRefreshUsesSameScope
+ChangesActivity.kt	78	setOnClickListener	onCreate	changesBack	binding.changesBack.setOnClickListener { onBackPressedDispatcher.onBackPressed() }	JVM	—	ui.ChangesActivityTest.largestSupportedListingMaterializesOnlyOneAccessibleFilePageAndRetainsSelection
+ChangesActivity.kt	79	setOnClickListener	onCreate	changesRefresh	binding.changesRefresh.setOnClickListener { viewModel.refresh() }	JVM	—	—
+ChangesActivity.kt	87	onBackPressedDispatcher.addCallback	onCreate		onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {	JVM	—	ui.ChangesActivityTest.workspaceReaderListsOnlyBridgeRowsAndOpensTheSelectedDiffAcrossRecreation
+ChangesActivity.kt	190	addButton	renderList	changes_last_commit	addButton(getString(R.string.changes_last_commit)) {	JVM	ChangesSourceNavigationTest, PhysicalStockWorkflowsAcceptanceTest	—
+ChangesActivity.kt	194	addButton	renderList	changes_commit_history	addButton(getString(R.string.changes_commit_history)) {	JVM	—	ui.ChangesActivityTest.verifyHistory
+ChangesActivity.kt	204	addButton	renderList	changes_last_commit	addButton(getString(R.string.changes_last_commit)) {	JVM	ChangesSourceNavigationTest, PhysicalStockWorkflowsAcceptanceTest	ui.ChangesActivityTest.verifyLatest
+ChangesActivity.kt	208	addButton	renderList	changes_commit_history	addButton(getString(R.string.changes_commit_history)) {	JVM	—	—
+ChangesActivity.kt	221	addButton	renderHistory	changes_back_to_list	addButton(getString(R.string.changes_back_to_list)) { viewModel.backToList() }	JVM	ChangesActivityTest	ui.ChangesActivityTest.verifyHistory
+ChangesActivity.kt	230	addButton	renderHistory		addButton(label) { viewModel.openHistoryCommit(history.repo, commit) }	JVM	—	—
+ChangesActivity.kt	232	addButton	renderHistory	changes_previous_commits	if (history.pageIndex > 0) addButton(getString(R.string.changes_previous_commits)) { viewModel.previousHistoryPage() }	JVM	—	—
+ChangesActivity.kt	233	addButton	renderHistory	changes_older_commits	if (page.nextOffset != null) addButton(getString(R.string.changes_older_commits)) { viewModel.nextHistoryPage() }	JVM	—	—
+ChangesActivity.kt	238	addButton	renderDetail	changes_back_to_history	if (state.history != null) addButton(getString(R.string.changes_back_to_history)) { viewModel.backToHistory() }	JVM	—	—
+ChangesActivity.kt	239	addButton	renderDetail	changes_back_to_list	else addButton(getString(R.string.changes_back_to_list)) { viewModel.backToList() }	JVM	ChangesActivityTest	—
+ChangesActivity.kt	243	addButton	renderDetail	changes_open_current_source	addButton(getString(R.string.changes_open_current_source)) {	JVM	ChangesSourceNavigationTest, PhysicalStockWorkflowsAcceptanceTest, ReadCopyRetirementTest, SavedReadActivityRoutingTest	—
+ChangesActivity.kt	289	addButton	addFile		addButton(label) {	JVM	—	—
+ChangesActivity.kt	295	addButton	addLookupControls	changes_depth_label	addButton(getString(R.string.changes_depth_label, depth)) {	JVM	ChangesActivityTest	ui.ChangesActivityTest.workspaceReaderListsOnlyBridgeRowsAndOpensTheSelectedDiffAcrossRecreation
+ChangesActivity.kt	300	setItems	addLookupControls		".setItems(arrayOf(""1"", ""2"", ""3"", ""4"")) { _, index ->"	JVM	—	ui.ChangesActivityTest.workspaceReaderListsOnlyBridgeRowsAndOpensTheSelectedDiffAcrossRecreation
+ChangesActivity.kt	303	setNegativeButton	addLookupControls	pane_action_cancel	.setNegativeButton(R.string.pane_action_cancel, null)	dialog declaration	PaneActivityTest, PaneTabStripActivityTest	—
+ChangesActivity.kt	310	MaterialSwitch	addLookupControls		val nestedSwitch = com.google.android.material.materialswitch.MaterialSwitch(this).apply {	declaration	—	—
+ChangesActivity.kt	316	setOnCheckedChangeListener	addLookupControls		setOnCheckedChangeListener { _, checked -> if (callbackCurrent(generation, actor)) viewModel.setNested(checked) }	JVM	—	ui.ChangesActivityTest.workspaceReaderListsOnlyBridgeRowsAndOpensTheSelectedDiffAcrossRecreation
+ChangesActivity.kt	394	setOnClickListener	addButton		setOnClickListener { if (callbackCurrent(generation, actor)) action() }	JVM	—	—
+ChangesActivity.kt	404	addButton	addFilePager	changes_previous_files	addButton(getString(R.string.changes_previous_files)) {	JVM	ChangesActivityTest	ui.ChangesActivityTest.largestSupportedListingMaterializesOnlyOneAccessibleFilePageAndRetainsSelection
+ChangesActivity.kt	410	addButton	addFilePager	changes_next_files	addButton(getString(R.string.changes_next_files)) {	JVM	—	—
+ChatPromptContextView.kt	34	MaterialButton			private val toggle = MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+ChatPromptContextView.kt	65	setOnClickListener			toggle.setOnClickListener {	JVM	—	—
+CollieBottomSheetDialog.kt	38	setOnClickListener		collie_sheet_close	shell.findViewById<ImageButton>(R.id.collie_sheet_close).setOnClickListener { dismiss() }	JVM+emulator	NativeInteractionTest, PhysicalWorktreeRecipeAcceptanceTest, VisualFoundationsTest	—
+DashboardActivity.kt	298	setOnClickListener	onCreate	savedPairingReviewButton	binding.savedPairingReviewButton.setOnClickListener { openServerPicker() }	JVM	—	ui.ServerManagementCompositionTest.nativeRenameColorPauseAndReorderPreserveBothCredentialsAndOriginalActor
+DashboardActivity.kt	299	setOnRefreshListener	onCreate	swipeRefresh	binding.swipeRefresh.setOnRefreshListener(viewModel::refresh)	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	300	setOnClickListener	onCreate	settingsButton	binding.settingsButton.setOnClickListener {	JVM+emulator	—	—
+DashboardActivity.kt	304	setOnClickListener	onCreate	dashboardChangesButton	binding.dashboardChangesButton.setOnClickListener { showChangesWorkspacePicker() }	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	305	setOnClickListener	onCreate	dashboardMachinesButton	binding.dashboardMachinesButton.setOnClickListener { startActivity(destination.putOn(	JVM	—	—
+DashboardActivity.kt	307	setOnClickListener	onCreate	dashboardOrganizeButton	binding.dashboardOrganizeButton.setOnClickListener {	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	312	setOnClickListener	onCreate	newWorkflowButton	binding.newWorkflowButton.setOnClickListener {	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	316	setOnClickListener	onCreate	hostSwitcher	binding.hostSwitcher.setOnClickListener { showHostSwitcher() }	emulator	—	—
+DashboardActivity.kt	317	setOnClickListener	onCreate	dashboardServersButton	binding.dashboardServersButton.setOnClickListener { openServerPicker() }	JVM	—	ui.ServerManagementCompositionTest.nativeRenameColorPauseAndReorderPreserveBothCredentialsAndOriginalActor
+DashboardActivity.kt	318	setOnClickListener	onCreate	sessionSwitcher	binding.sessionSwitcher.setOnClickListener { showSessionSwitcher() }	emulator	—	—
+DashboardActivity.kt	319	setOnClickListener	onCreate	setupSettingsButton	binding.setupSettingsButton.setOnClickListener {	JVM	—	ui.SettingsActivityTest.dashboardActionsCarryTheChosenServerToNewAndOrganize
+DashboardActivity.kt	323	setOnClickListener	onCreate	dashboardConnectionRetry	binding.dashboardConnectionRetry.setOnClickListener {	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	326	setOnClickListener	onCreate	dashboardConnectionReload	binding.dashboardConnectionReload.setOnClickListener { recreate() }	JVM	—	ui.DashboardShellActivityTest.signInBannerReloadRequestsExactlyOneActivityRecreation
+DashboardActivity.kt	327	setOnClickListener	onCreate	dashboardIdleResume	binding.dashboardIdleResume.setOnClickListener { beginCatchUp() }	JVM	—	—
+DashboardActivity.kt	328	onBackPressedDispatcher.addCallback	onCreate		onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {	JVM	—	ui.DashboardShellActivityTest.keyboardInputKeepsDashboardOpenAndBackExitsAtTheRootScope
+DashboardActivity.kt	381	MaterialButton	showStartupLocalScreen		content.addView(MaterialButton(this).apply {	declaration	—	—
+DashboardActivity.kt	383	setOnClickListener	showStartupLocalScreen		setOnClickListener {	JVM	—	StartupApplicationIntegrationTest.incompleteActualBindingSetStaysInLocalRecoveryWithoutLegacyOrSavedLanes
+DashboardActivity.kt	395	MaterialButton	showStartupLocalScreen		content.addView(MaterialButton(this).apply {	declaration	—	—
+DashboardActivity.kt	397	setOnClickListener	showStartupLocalScreen		setOnClickListener { openServerPicker() }	JVM	—	ui.SettingsActivityTest.setupGearAlsoNavigatesToSettingsActivity
+DashboardActivity.kt	400	MaterialButton	showStartupLocalScreen		content.addView(MaterialButton(this).apply {	declaration	—	—
+DashboardActivity.kt	402	setOnClickListener	showStartupLocalScreen		setOnClickListener { startActivity(Intent(this@DashboardActivity, SettingsActivity::class.java)) }	JVM	—	—
+DashboardActivity.kt	404	MaterialButton	showStartupLocalScreen		content.addView(MaterialButton(this).apply {	declaration	—	—
+DashboardActivity.kt	406	setOnClickListener	showStartupLocalScreen		setOnClickListener { startActivity(Intent(this@DashboardActivity, AndroidAppUpdatesActivity::class.java)) }	JVM	—	ui.SettingsActivityTest.setupGearAlsoNavigatesToSettingsActivity
+DashboardActivity.kt	579	setPositiveButton	showImportUnavailable	ok	.setPositiveButton(android.R.string.ok, null).show()	dialog declaration	—	—
+DashboardActivity.kt	621	sheetActionButton	showPanePinAction	pane_unpin,pane_pin	content.addView(sheetActionButton(getString(if (pinned) R.string.pane_unpin else R.string.pane_pin)) {	JVM	PhysicalPanePinsAcceptanceTest, WorktreeUiAuthorityTest	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	744	onActivityResult	onActivityResult		override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {	JVM	—	ui.DashboardShellActivityTest.pairingCancellationResultClearsPendingNavigationAndReturnsToImporter
+DashboardActivity.kt	904	dispatchTouchEvent	dispatchTouchEvent		override fun dispatchTouchEvent(event: MotionEvent): Boolean {	JVM	—	ui.DashboardShellActivityTest.dashboardTouchDownExtendsTheActiveIdleDeadline
+DashboardActivity.kt	909	dispatchKeyEvent	dispatchKeyEvent		override fun dispatchKeyEvent(event: KeyEvent): Boolean {	JVM	—	ui.DashboardShellActivityTest.keyboardInputKeepsDashboardOpenAndBackExitsAtTheRootScope
+DashboardActivity.kt	911	dispatchKeyEvent	dispatchKeyEvent		return super.dispatchKeyEvent(event)	framework delegation	—	—
+DashboardActivity.kt	1001	setOnClickListener	render		dashboardReadOnlyBanner.setOnClickListener(	JVM	—	ui.DashboardShellActivityTest.configuredReadOnlyConnectionShowsTheCanonicalPairingRemedyStrip
+DashboardActivity.kt	1012	setOnClickListener	render		dashboardReadOnlyBanner.setOnClickListener { viewModel.refresh() }	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1025	setOnClickListener	render		dashboardErrorText.setOnClickListener { showUnknownLaunchIntent(unresolvedIntent) }	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1336	setOnClickListener	bindSheetDismissOnSelection		row.setOnClickListener {	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1389	setOnClickListener	scopeRow		setOnClickListener { if (enabled) action() }	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1450	setItems	showChangesWorkspacePicker		.setItems(workspaces.map { it.label }.toTypedArray()) { _, index ->	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1458	setNegativeButton	showChangesWorkspacePicker	pane_action_cancel	.setNegativeButton(R.string.pane_action_cancel, null)	dialog declaration	PaneActivityTest, PaneTabStripActivityTest	—
+DashboardActivity.kt	1530	sheetActionButton	showNewSpace	space_mode_plain	body.addView(sheetActionButton(getString(R.string.space_mode_plain)) {	JVM	WorktreeUiAuthorityTest	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1542	sheetActionButton	showNewSpace	space_mode_worktree	body.addView(sheetActionButton(getString(R.string.space_mode_worktree)) {	JVM	NativeInteractionTest, PhysicalWorktreeRecipeAcceptanceTest, WorktreeUiAuthorityTest	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1648	sheetTextField	showPlainSpaceDialog	space_directory_optional	val cwd = sheetTextField(R.string.space_directory_optional)	declaration	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, SpaceControlCoverageTest, WorktreeUiAuthorityTest	—
+DashboardActivity.kt	1649	sheetTextField	showPlainSpaceDialog	space_label_optional	val label = sheetTextField(R.string.space_label_optional)	declaration	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, SpaceControlCoverageTest	—
+DashboardActivity.kt	1678	sheetActionButton	showPlainSpaceDialog	action_create	body.addView(sheetActionButton(getString(R.string.action_create)) {	JVM+emulator	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, PhysicalWorktreeRecipeAcceptanceTest, SpaceControlCoverageTest, WorktreeUiAuthorityTest	—
+DashboardActivity.kt	1777	sheetActionButton	loadExisting	worktree_detached	sheetActionButton(worktree.branch ?: getString(R.string.worktree_detached, worktree.path)) {	JVM+emulator	—	—
+DashboardActivity.kt	1792	sheetActionButton	loadExisting	worktree_remove_label	existing.addView(sheetActionButton(getString(R.string.worktree_remove_label, worktree.branch ?: worktree.path)) {	JVM	PhysicalWorktreeRecipeAcceptanceTest, WorktreeUiAuthorityTest	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1811	MaterialButton	loadExisting		MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+DashboardActivity.kt	1825	addOnButtonCheckedListener	loadExisting		group.addOnButtonCheckedListener { _, checkedId, isChecked ->	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	1843	sheetTextField	loadExisting	worktree_branch_name,worktree_branch_input	val branch = sheetTextField(R.string.worktree_branch_name).apply { id = R.id.worktree_branch_input }	declaration	DashboardShellActivityTest, NativeInteractionTest, PhysicalWorktreeRecipeAcceptanceTest, WorktreeUiAuthorityTest	—
+DashboardActivity.kt	1844	sheetTextField	loadExisting	worktree_base_ref	val baseRef = if (viewModel.state.value.receiptContextBound == true) sheetTextField(R.string.worktree_base_ref).apply {	declaration	PhysicalWorktreeRecipeAcceptanceTest	—
+DashboardActivity.kt	1848	sheetTextField	loadExisting	worktree_parent_folder	val folderParent = if (viewModel.state.value.receiptContextBound == true) sheetTextField(R.string.worktree_parent_folder).apply {	declaration	PhysicalWorktreeRecipeAcceptanceTest	—
+DashboardActivity.kt	1882	sheetActionButton	loadExisting	action_create	body.addView(sheetActionButton(getString(R.string.action_create)) {	emulator	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, PhysicalWorktreeRecipeAcceptanceTest, SpaceControlCoverageTest, WorktreeUiAuthorityTest	—
+DashboardActivity.kt	1995	RadioButton	showWorktreePlanConfirmation		targets.addView(RadioButton(this).apply {	declaration	—	—
+DashboardActivity.kt	2000	setOnClickListener	showWorktreePlanConfirmation		setOnClickListener { selectedChoice = index }	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	2006	sheetActionButton	showWorktreePlanConfirmation	worktree_plan_create	body.addView(sheetActionButton(getString(R.string.worktree_plan_create)) {	JVM	PhysicalWorktreeRecipeAcceptanceTest, WorktreeUiAuthorityTest	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	2051	sheetActionButton	confirmOpenWorktree	action_open	body.addView(sheetActionButton(getString(R.string.action_open)) {	JVM+emulator	NativeInteractionTest, PhysicalWorktreeRecipeAcceptanceTest, WorktreeUiAuthorityTest	—
+DashboardActivity.kt	2083	setNegativeButton	confirmRemoveWorktree	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+DashboardActivity.kt	2084	setPositiveButton	confirmRemoveWorktree	worktree_force_review	.setPositiveButton(R.string.worktree_force_review) { clicked, _ ->	JVM	WorktreeUiAuthorityTest	—
+DashboardActivity.kt	2125	setNegativeButton	showRemoveWorktreeConfirmation	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+DashboardActivity.kt	2126	setPositiveButton	showRemoveWorktreeConfirmation	worktree_remove_button	.setPositiveButton(R.string.worktree_remove_button) { clicked, _ ->	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+DashboardActivity.kt	2155	sheetActionButton	showChoiceSheet		body.addView(sheetActionButton(label) {	emulator	—	—
+DashboardActivity.kt	2166	EditText	sheetTextField		private fun sheetTextField(@androidx.annotation.StringRes hintRes: Int) = EditText(this).apply {	declaration	—	—
+DashboardActivity.kt	2178	MaterialButton	sheetActionButton		MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+DashboardActivity.kt	2183	setOnClickListener	sheetActionButton		setOnClickListener { action() }	JVM+emulator	—	—
+DashboardActivity.kt	2265	sheetActionButton	showUnknownLaunchIntent	launch_retry_same_request	val retry = sheetActionButton(getString(R.string.launch_retry_same_request)) {	JVM	DashboardShellActivityTest, PhysicalWorktreeRecipeAcceptanceTest, WorktreeUiAuthorityTest	—
+DashboardActivity.kt	2338	sheetActionButton	showUnknownLaunchIntent	launch_abandon_request	body.addView(sheetActionButton(getString(R.string.launch_abandon_request)) {	JVM	DashboardShellActivityTest, PhysicalWorktreeRecipeAcceptanceTest, WorktreeUiAuthorityTest	—
+DashboardActivity.kt	2343	setNegativeButton	showUnknownLaunchIntent	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+DashboardActivity.kt	2344	setPositiveButton	showUnknownLaunchIntent	launch_abandon_confirm	.setPositiveButton(R.string.launch_abandon_confirm) { _, _ ->	JVM	PhysicalWorktreeRecipeAcceptanceTest	—
+DirectTypingEditText.kt	41	onCreateInputConnection	onCreateInputConnection		override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {	JVM	—	ui.DirectTypingEditTextTest.compositionStaysLocalUntilOneCommit
+DirectTypingEditText.kt	87	performEditorAction	performEditorAction		override fun performEditorAction(editorAction: Int): Boolean {	JVM	—	ui.DirectTypingEditTextTest.imeSendFlushesTheCurrentCandidateBeforeTheSubmitKey
+DirectTypingEditText.kt	116	onKeyDown	onKeyDown		override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {	JVM	—	ui.PaneActivityTest.ctrlOrCommandEnterUsesTheSameGuardedReplyPathAsSend
+DirectTypingEditText.kt	130	onKeyUp	onKeyUp		override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {	JVM	—	ui.PaneActivityTest.ctrlOrCommandEnterUsesTheSameGuardedReplyPathAsSend
+DurableChatActivity.kt	182	setNegativeButton	showResolutionDialog	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+DurableChatActivity.kt	183	setPositiveButton	showResolutionDialog	durable_chat_resolve_unknown	.setPositiveButton(R.string.durable_chat_resolve_unknown) { _, _ ->	JVM	DurableChatActivityTest, PhysicalDurableControlsAcceptanceTest	—
+DurableChatActivity.kt	321	MaterialButton	buildContent		addView(MaterialButton(this@DurableChatActivity).apply {	declaration	—	—
+DurableChatActivity.kt	323	setOnClickListener	buildContent		setOnClickListener { finish() }	JVM	—	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+DurableChatActivity.kt	345	MaterialButton	buildContent		historyButton = MaterialButton(this).apply {	declaration	—	—
+DurableChatActivity.kt	347	setOnClickListener	buildContent		setOnClickListener {	JVM	—	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+DurableChatActivity.kt	371	EditText	buildContent		composer = EditText(this).apply {	declaration	—	—
+DurableChatActivity.kt	379	CheckBox	buildContent		steer = CheckBox(this).apply {	declaration	—	—
+DurableChatActivity.kt	386	MaterialButton	buildContent	durable_chat_send	sendButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_send); setOnClickListener { submitControl(stop = false) } }	declaration	DurableChatActivityTest, DurableChatResponsiveLayoutTest, PhysicalDurableControlsAcceptanceTest, PhysicalLiveReadAcceptanceTest	—
+DurableChatActivity.kt	386	setOnClickListener	buildContent	durable_chat_send	sendButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_send); setOnClickListener { submitControl(stop = false) } }	JVM	DurableChatActivityTest, DurableChatResponsiveLayoutTest, PhysicalDurableControlsAcceptanceTest, PhysicalLiveReadAcceptanceTest	—
+DurableChatActivity.kt	387	MaterialButton	buildContent	durable_chat_stop	stopButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_stop); setOnClickListener { submitControl(stop = true) } }	declaration	DurableChatActivityTest, DurableChatResponsiveLayoutTest, PhysicalDurableControlsAcceptanceTest	—
+DurableChatActivity.kt	387	setOnClickListener	buildContent	durable_chat_stop	stopButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_stop); setOnClickListener { submitControl(stop = true) } }	JVM	DurableChatActivityTest, DurableChatResponsiveLayoutTest, PhysicalDurableControlsAcceptanceTest	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+DurableChatActivity.kt	388	MaterialButton	buildContent	durable_chat_retry	retryButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_retry); isVisible = false; setOnClickListener { retryUnknown() } }	declaration	DurableChatActivityTest, PhysicalDurableControlsAcceptanceTest	—
+DurableChatActivity.kt	388	setOnClickListener	buildContent	durable_chat_retry	retryButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_retry); isVisible = false; setOnClickListener { retryUnknown() } }	JVM	DurableChatActivityTest, PhysicalDurableControlsAcceptanceTest	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+DurableChatActivity.kt	401	MaterialButton	buildContent		abandonButton = MaterialButton(this).apply {	declaration	—	—
+DurableChatActivity.kt	404	setOnClickListener	buildContent		setOnClickListener { showResolutionDialog() }	JVM	—	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+DurableChatActivity.kt	407	addTextChangedListener	buildContent		composer.addTextChangedListener(object : android.text.TextWatcher {	JVM	—	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+DurableChatActivity.kt	412	setOnCheckedChangeListener	afterTextChanged		steer.setOnCheckedChangeListener { _, _ -> updateControls() }	JVM	—	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+DurableChatActivity.kt	541	MaterialButton	updateAskCards		card.addView(MaterialButton(this).apply {	declaration	—	—
+DurableChatActivity.kt	544	setOnClickListener	updateAskCards		setOnClickListener { answer(ask.id, ask.revision, option.id) }	JVM	—	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+DurableChatActivity.kt	548	MaterialButton	updateAskCards		card.addView(MaterialButton(this).apply {	declaration	—	—
+DurableChatActivity.kt	551	setOnClickListener	updateAskCards		setOnClickListener { retryAnswer(existingPending) }	JVM	—	ui.DurableChatActivityTest.savedChatPollsTheImplicitLeadAndPreservesEditsWhileSendIsPending
+FilePreviewRenderer.kt	694	ScaleGestureDetector	disposePreview		private val detector = android.view.ScaleGestureDetector(context, object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {	declaration	—	—
+FilePreviewRenderer.kt	695	onScale	onScale		override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {	JVM	—	ui.FilePreviewRendererTest.svgPinchScalesRenderedPixelsAndDraggingRepositionsThePreviewUntilRetirement
+FilePreviewRenderer.kt	712	onTouchEvent	onTouchEvent		override fun onTouchEvent(event: android.view.MotionEvent): Boolean {	JVM	—	ui.FilePreviewRendererTest.svgPinchScalesRenderedPixelsAndDraggingRepositionsThePreviewUntilRetirement
+FilesActivity.kt	203	setOnClickListener	wipe	files_back	findViewById<View>(R.id.files_back).setOnClickListener {	JVM	FilesActivityTest, PhysicalStockWorkflowsAcceptanceTest	—
+FilesActivity.kt	206	setOnClickListener	wipe	files_retry	findViewById<Button>(R.id.files_retry).setOnClickListener { viewModel.refresh() }	JVM	FilesActivityTest, FilesEncryptedRetirementTest	ui.FilesActivityTest.backFromFailedFileReadReturnsToItsFolder
+FilesActivity.kt	207	setOnCheckedChangeListener	wipe		ignoredCheck.setOnCheckedChangeListener { _, checked -> viewModel.setIgnored(checked) }	JVM	—	ui.FilesActivityTest.ignoredFileSwitchReloadsBothListingModes
+FilesActivity.kt	208	setOnClickListener	wipe		sourceButton.setOnClickListener { showPreview = false; render(viewModel.state.value) }	JVM	—	—
+FilesActivity.kt	209	setOnClickListener	wipe		previewButton.setOnClickListener { showPreview = true; render(viewModel.state.value) }	JVM	—	—
+FilesActivity.kt	210	setOnClickListener	wipe	files_go_line,files_line	findViewById<Button>(R.id.files_go_line).setOnClickListener { scrollToLine(findViewById<EditText>(R.id.files_line).text.toString().toIntOrNull() ?: 1) }	JVM	FilesActivityTest	ui.FilesActivityTest.unsupportedAnchorOpensSearchableSourceAndFindHighlightsEachMatch
+FilesActivity.kt	211	doAfterTextChanged	wipe	files_find	findViewById<EditText>(R.id.files_find).doAfterTextChanged {	JVM+emulator	FilesActivityTest, FilesEncryptedRetirementTest	—
+FilesActivity.kt	215	setOnClickListener	wipe	files_find_next	findViewById<Button>(R.id.files_find_next).setOnClickListener { findInSource() }	JVM	FilesActivityTest	—
+FilesActivity.kt	219	onBackPressedDispatcher.addCallback	wipe		onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {	JVM	—	ui.FilesActivityTest.backFromFailedFileReadReturnsToItsFolder
+FilesActivity.kt	443	setOnClickListener	rowText		if (row.childCount > 0) setOnClickListener {	JVM	—	ui.FilesActivityTest.previewFoldsJsonAndRequiresConfirmationForExternalLinks
+FilesActivity.kt	557	Button	addFileLinks		val button = Button(this@FilesActivity).apply {	declaration	—	—
+FilesActivity.kt	560	setOnClickListener	addFileLinks		setOnClickListener {	JVM	—	—
+FilesActivity.kt	622	ClickableSpan	addExternalLinkSpans		styled.setSpan(object : ClickableSpan() {	JVM	—	ui.FilesActivityTest.previewFoldsJsonAndRequiresConfirmationForExternalLinks
+FilesActivity.kt	628	setNegativeButton	onClick	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+FilesActivity.kt	629	setPositiveButton	onClick	files_external_link_open	.setPositiveButton(R.string.files_external_link_open) { _, _ ->	JVM	—	ui.FilesActivityTest.previewFoldsJsonAndRequiresConfirmationForExternalLinks
+FilesActivity.kt	722	ClickableSpan	ownsPage		styled.setSpan(object : ClickableSpan() {	JVM	—	ui.FilesActivityTest.retainedBreadcrumbCannotReadThroughReplacementCredentialsOrAnotherPage
+FilesActivity.kt	730	ClickableSpan	onClick		styled.setSpan(object : ClickableSpan() {	JVM	—	ui.FilesActivityTest.retainedBreadcrumbCannotReadThroughReplacementCredentialsOrAnotherPage
+FilesActivity.kt	859	setOnClickListener	onBindViewHolder		holder.text.setOnClickListener { onClick(entry, admittedDirectory, admittedContext, admittedListing) }	JVM	—	—
+FolderPickerView.kt	81	MaterialButton	folderRow		val choose = MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+FolderPickerView.kt	88	setOnClickListener	folderRow		setOnClickListener { selected = value; onSelect(value) }	JVM	—	—
+FolderPickerView.kt	92	MaterialButton	folderRow		addView(MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+FolderPickerView.kt	98	setOnClickListener	folderRow		setOnClickListener { onStar(value, !starred) }	JVM	—	—
+HistoryActivity.kt	217	setOnClickListener	onCreate	historyBackButton	binding.historyBackButton.setOnClickListener { finish() }	JVM	—	ui.HistoryActivityTest.bothHistoryExitButtonsFinishTheReader
+HistoryActivity.kt	218	setOnClickListener	onCreate	historyClose	binding.historyClose.setOnClickListener { finish() }	JVM	—	ui.HistoryActivityTest.bothHistoryExitButtonsFinishTheReader
+HistoryActivity.kt	219	setOnClickListener	onCreate	historyFindOpen	binding.historyFindOpen.setOnClickListener(::openFind)	JVM	—	ui.HistoryActivityTest.systemBackClosesFindBeforeLeavingHistory
+HistoryActivity.kt	221	setOnClickListener	onCreate	historyFindClose	binding.historyFindClose.setOnClickListener { closeFind() }	JVM+emulator	—	—
+HistoryActivity.kt	222	setOnClickListener	onCreate	historyLoadOlder	binding.historyLoadOlder.setOnClickListener { growUpward() }	JVM	—	ui.HistoryActivityTest.rendersNewestSixtyThenGrowsTheInMemoryWindowByOneHundredTwenty
+HistoryActivity.kt	223	setOnClickListener	onCreate	historyRefresh	binding.historyRefresh.setOnClickListener { refreshRetainedHistory() }	JVM	—	—
+HistoryActivity.kt	227	addTextChangedListener	onCreate	historyFindQuery	binding.historyFindQuery.addTextChangedListener(simpleTextWatcher {	JVM	—	ui.HistoryActivityTest.releaseLegacyActivityDestinationFixture
+HistoryActivity.kt	231	setOnClickListener	onCreate	historyFindPrevious	binding.historyFindPrevious.setOnClickListener { stepFind(-1) }	emulator	—	—
+HistoryActivity.kt	232	setOnClickListener	onCreate	historyFindNext	binding.historyFindNext.setOnClickListener { stepFind(1) }	JVM	—	ui.HistoryActivityTest.configurationRecreationRetainsTheReaderWindowFindFocusAndExpandedTools
+HistoryActivity.kt	233	setOnEditorActionListener	onCreate	historyFindQuery	binding.historyFindQuery.setOnEditorActionListener { _, actionId, event ->	JVM	—	ui.HistoryActivityTest.transcriptFindPaintsEveryExactOccurrenceAndTheCurrentOccurrenceDistinctly
+HistoryActivity.kt	241	setOnKeyListener	onCreate	historyFindQuery	binding.historyFindQuery.setOnKeyListener { _, keyCode, event ->	emulator	—	—
+HistoryActivity.kt	249	onBackPressedDispatcher.addCallback	onCreate		onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {	JVM	—	ui.HistoryActivityTest.systemBackClosesFindBeforeLeavingHistory
+HistoryActivity.kt	259	setOnClickListener	handleOnBackPressed	historyPreviousUser	binding.historyPreviousUser.setOnClickListener { stepUserTurn(-1) }	JVM	—	ui.HistoryActivityTest.nextAndPreviousUserButtonsMoveBetweenActualUserTurns
+HistoryActivity.kt	260	setOnClickListener	handleOnBackPressed	historyNextUser	binding.historyNextUser.setOnClickListener { stepUserTurn(1) }	JVM	—	ui.HistoryActivityTest.nextAndPreviousUserButtonsMoveBetweenActualUserTurns
+HistoryActivity.kt	261	setOnScrollChangeListener	handleOnBackPressed	historyScroll	binding.historyScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->	JVM+emulator	—	—
+HistoryTurnRenderer.kt	339	setOnClickListener	onInitializeAccessibilityNodeInfo		header.setOnClickListener { if (hasContent) onToolToggle(uuid, partIndex) }	JVM	—	—
+HistoryTurnRenderer.kt	444	URLSpan	inlineText		setSpan(URLSpan(span.href), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)	declaration	—	—
+IntegrationsActivity.kt	67	MaterialButton	onCreate		toolbar.addView(MaterialButton(this).apply {	declaration	—	—
+IntegrationsActivity.kt	68	setOnClickListener	onCreate	host_integrations_back	setText(R.string.host_integrations_back); contentDescription = getString(R.string.host_integrations_back); setOnClickListener { finish() }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+IntegrationsActivity.kt	148	button	load	host_letta_install	button(R.string.host_letta_install) { confirm(HostOperationIntent(HostOperationKind.LETTA, IntegrationAction.INSTALL), scope, captured) }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+IntegrationsActivity.kt	149	button	load	host_letta_uninstall	button(R.string.host_letta_uninstall) { confirm(HostOperationIntent(HostOperationKind.LETTA, IntegrationAction.UNINSTALL), scope, captured) }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+IntegrationsActivity.kt	150	button	load	host_manifest_reload	button(R.string.host_manifest_reload) { confirm(HostOperationIntent(HostOperationKind.MANIFEST_RELOAD), scope, captured) }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+IntegrationsActivity.kt	151	button	load	host_manifest_refresh	button(R.string.host_manifest_refresh) { confirm(HostOperationIntent(HostOperationKind.MANIFEST_REFRESH), scope, captured) }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+IntegrationsActivity.kt	168	button	integrationRow		button(presentation.actionLabel) {	JVM	—	—
+IntegrationsActivity.kt	193	setNegativeButton	confirm	cancel	.setNegativeButton(android.R.string.cancel) { _, _ -> busy = false; activeDialog = null }	JVM	—	ui.PluginCopyRetirementTest.respond
+IntegrationsActivity.kt	194	setPositiveButton	confirm	host_operation_confirm	.setPositiveButton(R.string.host_operation_confirm) { _, _ -> activeDialog = null; dispatch(intent, scope, plan.token, captured, epoch) }	JVM	—	—
+IntegrationsActivity.kt	195	setOnCancelListener	confirm		.setOnCancelListener { busy = false; activeDialog = null }	JVM	—	ui.PluginCopyRetirementTest.integrationsPlanTheSelectedActionAndCancelWithoutApplyingIt
+IntegrationsActivity.kt	292	MaterialButton	button		private fun button(label: Int, action: () -> Unit): MaterialButton = MaterialButton(this).also { view ->	declaration	—	—
+IntegrationsActivity.kt	294	setOnClickListener	button		view.setOnClickListener { action() }	JVM	—	—
+LaunchRecipeActivity.kt	169	button	buildContent	recipes_reload	reloadButton = button(R.string.recipes_reload) { if (!running && !progress.isVisible) load() }	JVM+emulator	LaunchRecipeActivityTest, LaunchRecoveryRetirementTest, NativeInteractionTest	—
+LaunchRecipeActivity.kt	173	MaterialButton	buildContent		val recipesTab = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+LaunchRecipeActivity.kt	175	setOnClickListener	buildContent		setOnClickListener { showPanel(MODE_RECIPES) }	JVM	—	ui.LaunchRecipeActivityTest.disabledRecipeRowCanBeRemovedByItsOwnIdentity
+LaunchRecipeActivity.kt	177	MaterialButton	buildContent		val runTab = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+LaunchRecipeActivity.kt	179	setOnClickListener	buildContent		setOnClickListener { showPanel(MODE_RUN) }	JVM	—	ui.LaunchRecipeActivityTest.tabsRunCheckAndRecipeOptionConfirmationRequireSeparateGesturesAndReuseLostAdd
+LaunchRecipeActivity.kt	186	button	buildContent	recipes_add	addRecipeButton = button(R.string.recipes_add) { chooseRecipe() }	JVM	LaunchRecipeActivityTest	ui.LaunchRecipeActivityTest.tabsRunCheckAndRecipeOptionConfirmationRequireSeparateGesturesAndReuseLostAdd
+LaunchRecipeActivity.kt	187	button	buildContent	recipes_add_text	addTextButton = button(R.string.recipes_add_text) { chooseTypedLauncher() }	JVM	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	197	EditText	buildContent		runInput = EditText(this).apply {	declaration	—	—
+LaunchRecipeActivity.kt	205	EditText	buildContent		cwdInput = EditText(this).apply {	declaration	—	—
+LaunchRecipeActivity.kt	215	button	buildContent	recipes_check	checkButton = button(R.string.recipes_check) { scheduleCheck() }	JVM	LaunchRecipeActivityTest	ui.LaunchRecipeActivityTest.tabsRunCheckAndRecipeOptionConfirmationRequireSeparateGesturesAndReuseLostAdd
+LaunchRecipeActivity.kt	216	button	buildContent	recipes_run	runButton = button(R.string.recipes_run) { requestRun() }	JVM+emulator	LaunchRecipeActivityTest, LaunchRecoveryRetirementTest, NativeInteractionTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	222	button	buildContent	recipes_recent_clear	clearRecentButton = button(R.string.recipes_recent_clear) { confirmClearRecent() }	JVM	LaunchRecipeActivityTest	—
+LaunchRecipeActivity.kt	239	addTextChangedListener	afterTextChanged		runInput.addTextChangedListener(watcher)	JVM	—	ui.LaunchRecipeActivityTest.disabledRecipeRowCanBeRemovedByItsOwnIdentity
+LaunchRecipeActivity.kt	240	addTextChangedListener	afterTextChanged		cwdInput.addTextChangedListener(object : TextWatcher {	JVM	—	ui.LaunchRecipeActivityTest.disabledRecipeRowCanBeRemovedByItsOwnIdentity
+LaunchRecipeActivity.kt	375	button	renderRecipeRows	recipes_rename	actions.addView(button(R.string.recipes_rename) { promptRename(row.id, row.label) }.apply { isEnabled = canWrite() && !running }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParam	JVM	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	376	button	renderRecipeRows	recipes_remove	actions.addView(button(R.string.recipes_remove) { confirmRemoveLauncher(row.id, row.label) }.apply { isEnabled = canWrite() && !running }, LinearLayout.LayoutParams(0, ViewGroup.La	JVM	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	387	button	renderRecipeRows	recipes_remove	card.addView(button(R.string.recipes_remove) { confirmRemoveLauncher(off.id, off.label) }.apply { isEnabled = canWrite() && !running }, params(4))	JVM	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	ui.LaunchRecipeActivityTest.disabledRecipeRowCanBeRemovedByItsOwnIdentity
+LaunchRecipeActivity.kt	409	button	renderRecentRuns	recipes_replay_fill	actions.addView(button(R.string.recipes_replay_fill) {	JVM	LaunchRecipeActivityTest	—
+LaunchRecipeActivity.kt	414	button	renderRecentRuns	recipes_recent_remove	actions.addView(button(R.string.recipes_recent_remove) { confirmRemoveRecent(item) }.apply { isEnabled = canWrite() && !running }, LinearLayout.LayoutParams(0, ViewGroup.LayoutPara	JVM	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	427	button	showPendingIntents	recipes_retry_run	recoveryRows.addView(button(R.string.recipes_retry_run) { confirmRetryRun(saved.intent.requestId, saved.intent.canonicalBody) }.apply { isEnabled = canWrite() }, params(4))	JVM+emulator	LaunchRecipeActivityTest, LaunchRecoveryRetirementTest, NativeInteractionTest	—
+LaunchRecipeActivity.kt	431	button	showPendingIntents	recipes_retry_same_add	recoveryRows.addView(button(R.string.recipes_retry_same_add) { retryAdd(saved.intent.requestId) }.apply { isEnabled = canWrite() }, params(4))	JVM	LaunchRecipeActivityTest	ui.LaunchRecipeActivityTest.tabsRunCheckAndRecipeOptionConfirmationRequireSeparateGesturesAndReuseLostAdd
+LaunchRecipeActivity.kt	480	setNegativeButton	requestRun	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LaunchRecipeActivity.kt	481	setPositiveButton	requestRun	recipes_no_prompt_ack,recipes_run	.setPositiveButton(if (checked.noPrompts) R.string.recipes_no_prompt_ack else R.string.recipes_run) { _, _ ->	JVM+emulator	LaunchRecipeActivityTest, LaunchRecoveryRetirementTest, NativeInteractionTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	525	setNegativeButton	confirmRetryRun	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LaunchRecipeActivity.kt	526	setPositiveButton	confirmRetryRun	recipes_retry_run	.setPositiveButton(R.string.recipes_retry_run) { _, _ ->	JVM+emulator	LaunchRecipeActivityTest, LaunchRecoveryRetirementTest, NativeInteractionTest	—
+LaunchRecipeActivity.kt	572	setItems	chooseRecipe	recipes_add	"AlertDialog.Builder(this).setTitle(R.string.recipes_add).setItems(recipes.map { ""${it.label} · ${it.binary}"" }.toTypedArray()) { _, index ->"	JVM	LaunchRecipeActivityTest	ui.LaunchRecipeActivityTest.tabsRunCheckAndRecipeOptionConfirmationRequireSeparateGesturesAndReuseLostAdd
+LaunchRecipeActivity.kt	574	setNegativeButton	chooseRecipe	cancel	}.setNegativeButton(android.R.string.cancel, null).create().also { showOwnedDialog(captured, it) }	dialog declaration	—	—
+LaunchRecipeActivity.kt	581	setMultiChoiceItems	chooseRecipeOptions		AlertDialog.Builder(this).setTitle(recipe.label).setMultiChoiceItems(recipe.options.map { it.label }.toTypedArray(), checked) { _, which, value -> checked[which] = value }	JVM	—	ui.LaunchRecipeActivityTest.tabsRunCheckAndRecipeOptionConfirmationRequireSeparateGesturesAndReuseLostAdd
+LaunchRecipeActivity.kt	582	setNegativeButton	chooseRecipeOptions	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LaunchRecipeActivity.kt	583	setPositiveButton	chooseRecipeOptions	ok	.setPositiveButton(android.R.string.ok) { _, _ ->	JVM	—	ui.LaunchRecipeActivityTest.idleMain
+LaunchRecipeActivity.kt	603	setNegativeButton	submitRecipe	cancel,recipes_add_confirm	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_add_confirm) { _, _ -> action() }.create().also { showOwnedDialog(captured, it) }	dialog declaration	PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	603	setPositiveButton	submitRecipe	cancel,recipes_add_confirm	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_add_confirm) { _, _ -> action() }.create().also { showOwnedDialog(captured, it) }	JVM	PhysicalWorktreeRecipeAcceptanceTest	ui.LaunchRecipeActivityTest.idleMain
+LaunchRecipeActivity.kt	615	setItems	chooseTypedLauncher	recipes_add_text	AlertDialog.Builder(this).setTitle(R.string.recipes_add_text).setItems(kinds) { _, which ->	JVM	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	619	setNegativeButton	chooseTypedLauncher	cancel	.setNegativeButton(android.R.string.cancel, null).create().also { showOwnedDialog(captured, it) }	dialog declaration	—	—
+LaunchRecipeActivity.kt	625	EditText	typedLauncherDialog		val command = EditText(this).apply {	declaration	—	—
+LaunchRecipeActivity.kt	630	EditText	typedLauncherDialog	recipes_add_label	val labelField = EditText(this).apply { hint = getString(R.string.recipes_add_label); isSingleLine = true; filters = arrayOf(android.text.InputFilter.LengthFilter(60)) }	declaration	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	631	CheckBox	typedLauncherDialog	recipes_no_prompts	val noPrompts = CheckBox(this).apply { text = getString(R.string.recipes_no_prompts) }	declaration	—	—
+LaunchRecipeActivity.kt	634	Spinner	typedLauncherDialog		val harness = Spinner(this).apply {	declaration	—	—
+LaunchRecipeActivity.kt	642	setNegativeButton	typedLauncherDialog	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LaunchRecipeActivity.kt	643	setPositiveButton	typedLauncherDialog	recipes_add_confirm	.setPositiveButton(R.string.recipes_add_confirm, null).create().also { dialog ->	dialog declaration	PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	645	setOnClickListener	typedLauncherDialog		dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {	JVM	—	—
+LaunchRecipeActivity.kt	657	setNegativeButton	typedLauncherDialog	cancel,recipes_add_confirm	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_add_confirm) { _, _ -> send() }.create().also { showOwnedDialog(captured, it) }	dialog declaration	PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	657	setPositiveButton	typedLauncherDialog	cancel,recipes_add_confirm	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_add_confirm) { _, _ -> send() }.create().also { showOwnedDialog(captured, it) }	JVM	PhysicalWorktreeRecipeAcceptanceTest	ui.LaunchRecipeActivityTest.idleMain
+LaunchRecipeActivity.kt	712	EditText	promptRename		val input = EditText(this).apply { setText(oldLabel); setSelection(text.length); filters = arrayOf(android.text.InputFilter.LengthFilter(60)) }	declaration	—	—
+LaunchRecipeActivity.kt	713	setNegativeButton	promptRename	recipes_rename_title,cancel	"AlertDialog.Builder(this).setTitle(""${destinationLabel()} · ${getString(R.string.recipes_rename_title)}"").setView(input).setNegativeButton(android.R.string.cancel, null)"	dialog declaration	—	—
+LaunchRecipeActivity.kt	714	setPositiveButton	promptRename	recipes_rename	.setPositiveButton(R.string.recipes_rename, null).create().also { dialog ->	dialog declaration	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	716	setOnClickListener	promptRename		dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {	JVM	—	—
+LaunchRecipeActivity.kt	738	setNegativeButton	confirmRemoveLauncher	cancel,recipes_remove_confirm	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_remove_confirm) { _, _ ->	dialog declaration	PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	738	setPositiveButton	confirmRemoveLauncher	cancel,recipes_remove_confirm	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_remove_confirm) { _, _ ->	JVM	PhysicalWorktreeRecipeAcceptanceTest	ui.LaunchRecipeActivityTest.idleMain
+LaunchRecipeActivity.kt	754	setNegativeButton	confirmRemoveRecent	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LaunchRecipeActivity.kt	755	setPositiveButton	confirmRemoveRecent	recipes_recent_remove	.setPositiveButton(R.string.recipes_recent_remove) { _, _ -> removeRecent(item, captured) }	JVM	LaunchRecipeActivityTest, PhysicalWorktreeRecipeAcceptanceTest	—
+LaunchRecipeActivity.kt	775	setNegativeButton	confirmClearRecent	cancel,recipes_recent_clear	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_recent_clear) { _, _ ->	dialog declaration	LaunchRecipeActivityTest	—
+LaunchRecipeActivity.kt	775	setPositiveButton	confirmClearRecent	cancel,recipes_recent_clear	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.recipes_recent_clear) { _, _ ->	JVM	LaunchRecipeActivityTest	ui.LaunchRecipeActivityTest.idleMain
+LaunchRecipeActivity.kt	820	MaterialButton	button		private fun button(text: Int, action: () -> Unit) = MaterialButton(this).apply { setText(text); isAllCaps = false; minHeight = dp(48); setOnClickListener { action() } }	declaration	—	—
+LaunchRecipeActivity.kt	820	setOnClickListener	button		private fun button(text: Int, action: () -> Unit) = MaterialButton(this).apply { setText(text); isAllCaps = false; minHeight = dp(48); setOnClickListener { action() } }	JVM+emulator	—	—
+LauncherConfirmation.kt	25	MaterialButton	confirmLauncher		addView(MaterialButton(context).apply {	declaration	—	—
+LauncherConfirmation.kt	28	setOnClickListener	confirmLauncher		setOnClickListener {	JVM	—	—
+LayoutActivity.kt	245	refreshButton	render		content.addView(refreshButton())	declaration	—	—
+LayoutActivity.kt	249	addAction	render	pane_layout_split_right	"addAction(""paneSplit"", getString(R.string.pane_layout_split_right)) { configureSplit(""right"") }"	JVM	LayoutActivityHttpsTest	—
+LayoutActivity.kt	250	addAction	render	pane_layout_split_down	"addAction(""paneSplit"", getString(R.string.pane_layout_split_down)) { configureSplit(""down"") }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.click
+LayoutActivity.kt	252	addAction	render	pane_layout_resize	"addAction(""paneResize"", getString(R.string.pane_layout_resize, dir)) { action(""resize"", dir, 0.1) }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	253	addAction	render	pane_layout_resize_shrink	"addAction(""paneResize"", getString(R.string.pane_layout_resize_shrink, dir)) { action(""resize"", dir, -0.1) }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	255	addAction	render	pane_layout_zoom_toggle	"addAction(""paneZoom"", getString(R.string.pane_layout_zoom_toggle)) { action(""zoom"", ""toggle"") }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.click
+LayoutActivity.kt	256	addAction	render	pane_layout_zoom_on	"addAction(""paneZoom"", getString(R.string.pane_layout_zoom_on)) { action(""zoom"", ""on"") }"	JVM	LayoutActivityHttpsTest, LayoutActivityTest	ui.LayoutActivityHttpsTest.click
+LayoutActivity.kt	257	addAction	render	pane_layout_zoom_off	"addAction(""paneZoom"", getString(R.string.pane_layout_zoom_off)) { action(""zoom"", ""off"") }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.click
+LayoutActivity.kt	259	addAction	render	pane_layout_swap	"addAction(""paneSwap"", getString(R.string.pane_layout_swap, dir)) { action(""swap"", dir) }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	260	addAction	render	pane_layout_focus	"addAction(""paneDirectionalFocus"", getString(R.string.pane_layout_focus, dir)) { action(""focus-direction"", dir) }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	262	addAction	render	pane_layout_move_new_tab	"addAction(""paneMove"", getString(R.string.pane_layout_move_new_tab)) { moveNewTab() }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.click
+LayoutActivity.kt	263	addAction	render	pane_layout_move_existing_tab	"addAction(""paneMove"", getString(R.string.pane_layout_move_existing_tab)) { chooseMoveTarget() }"	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.click
+LayoutActivity.kt	264	addAction	render	pane_layout_move_new_workspace	"addAction(""paneMove"", getString(R.string.pane_layout_move_new_workspace)) { moveNewWorkspace() }"	JVM	LayoutActivityHttpsTest	—
+LayoutActivity.kt	265	addAction	render	pane_layout_swap_explicit	"addAction(""paneSwap"", getString(R.string.pane_layout_swap_explicit)) { chooseExplicitSwapTarget() }"	JVM	LayoutActivityHttpsTest	—
+LayoutActivity.kt	266	refreshButton	render		content.addView(refreshButton())	declaration	—	—
+LayoutActivity.kt	272	button	addAction		content.addView(button(label) { if (actorIsCurrent(captured)) action() }.apply {	JVM	—	—
+LayoutActivity.kt	318	EditText	configureSplit	pane_layout_ratio_hint,pane_layout_ratio	"val ratio = EditText(this).apply { hint = getString(R.string.pane_layout_ratio_hint); setText(""0.5""); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL;"	declaration	—	—
+LayoutActivity.kt	320	Spinner	configureSplit	pane_layout_cwd	val cwd = Spinner(this).apply { adapter = ArrayAdapter(this@LayoutActivity, android.R.layout.simple_spinner_dropdown_item, cwdChoices); contentDescription = getString(R.string.pane	declaration	—	—
+LayoutActivity.kt	323	button	configureSplit	pane_layout_add_env	val addEnvironment = button(getString(R.string.pane_layout_add_env)) {	JVM	LayoutActivityHttpsTest	—
+LayoutActivity.kt	327	EditText	configureSplit	pane_layout_env_key_hint	val key = EditText(this).apply { hint = getString(R.string.pane_layout_env_key_hint); contentDescription = getString(R.string.pane_layout_env_key_hint) }	declaration	—	—
+LayoutActivity.kt	328	EditText	configureSplit		val value = EditText(this).apply {	declaration	—	—
+LayoutActivity.kt	337	button	configureSplit	pane_layout_remove_env	val remove = button(getString(R.string.pane_layout_remove_env)) {	JVM	LayoutActivityHttpsTest	ui.LayoutActivityHttpsTest.stoppedEnvFormIsWipedBeforeOffMainAuthorityRetirementReturns
+LayoutActivity.kt	351	setNegativeButton	configureSplit	pane_action_cancel	.setView(form).setNegativeButton(R.string.pane_action_cancel, null)	dialog declaration	PaneActivityTest, PaneTabStripActivityTest	—
+LayoutActivity.kt	352	setPositiveButton	configureSplit	pane_layout_continue	.setPositiveButton(R.string.pane_layout_continue) { _, _ ->	JVM	—	—
+LayoutActivity.kt	392	button	chooseExplicitSwapTarget		form.addView(button(label) {	JVM	—	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	400	setNegativeButton	chooseExplicitSwapTarget	pane_action_cancel	.setNegativeButton(R.string.pane_action_cancel, null).create()	dialog declaration	PaneActivityTest, PaneTabStripActivityTest	—
+LayoutActivity.kt	410	Spinner	moveNewTab		val workspace = Spinner(this).apply {	declaration	—	—
+LayoutActivity.kt	415	EditText	moveNewTab	pane_layout_tab_label_hint,pane_layout_default_tab_label,pane_layout_tab_label	val label = EditText(this).apply { hint = getString(R.string.pane_layout_tab_label_hint); setText(getString(R.string.pane_layout_default_tab_label)); contentDescription = getString	declaration	—	—
+LayoutActivity.kt	419	setNegativeButton	moveNewTab	pane_action_cancel	.setNegativeButton(R.string.pane_action_cancel, null)	dialog declaration	PaneActivityTest, PaneTabStripActivityTest	—
+LayoutActivity.kt	420	setPositiveButton	moveNewTab	pane_layout_continue	.setPositiveButton(R.string.pane_layout_continue) { _, _ ->	JVM	—	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	436	Spinner	chooseMoveTarget	pane_layout_move_existing_tab	val target = Spinner(this).apply { adapter = ArrayAdapter(this@LayoutActivity, android.R.layout.simple_spinner_dropdown_item, labels); contentDescription = getString(R.string.pane_	declaration	LayoutActivityHttpsTest	—
+LayoutActivity.kt	437	Spinner	chooseMoveTarget	pane_layout_split_direction	"val direction = Spinner(this).apply { adapter = ArrayAdapter(this@LayoutActivity, android.R.layout.simple_spinner_dropdown_item, listOf(""right"", ""down"")); contentDescription = getS"	declaration	—	—
+LayoutActivity.kt	438	EditText	chooseMoveTarget	pane_layout_ratio_hint,pane_layout_ratio	"val ratio = EditText(this).apply { hint = getString(R.string.pane_layout_ratio_hint); setText(""0.5""); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL;"	declaration	—	—
+LayoutActivity.kt	443	setNegativeButton	chooseMoveTarget	pane_action_cancel	.setNegativeButton(R.string.pane_action_cancel, null)	dialog declaration	PaneActivityTest, PaneTabStripActivityTest	—
+LayoutActivity.kt	444	setPositiveButton	chooseMoveTarget	pane_layout_continue	.setPositiveButton(R.string.pane_layout_continue) { _, _ ->	JVM	—	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	462	EditText	moveNewWorkspace	pane_layout_workspace_label_hint,pane_layout_default_workspace_label,pane_layout_workspace_label	val workspaceLabel = EditText(this).apply { hint = getString(R.string.pane_layout_workspace_label_hint); setText(getString(R.string.pane_layout_default_workspace_label)); contentDe	declaration	—	—
+LayoutActivity.kt	463	EditText	moveNewWorkspace	pane_layout_tab_label_hint,pane_layout_default_tab_label,pane_layout_tab_label	val tabLabel = EditText(this).apply { hint = getString(R.string.pane_layout_tab_label_hint); setText(getString(R.string.pane_layout_default_tab_label)); contentDescription = getStr	declaration	—	—
+LayoutActivity.kt	467	setNegativeButton	moveNewWorkspace	pane_action_cancel	.setNegativeButton(R.string.pane_action_cancel, null)	dialog declaration	PaneActivityTest, PaneTabStripActivityTest	—
+LayoutActivity.kt	468	setPositiveButton	moveNewWorkspace	pane_layout_continue	.setPositiveButton(R.string.pane_layout_continue) { _, _ ->	JVM	—	—
+LayoutActivity.kt	534	setNegativeButton	prepare	pane_action_cancel	.setNegativeButton(R.string.pane_action_cancel) { _, _ -> if (actorIsCurrent(captured)) busy = false }	JVM	PaneActivityTest, PaneTabStripActivityTest	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	535	setPositiveButton	prepare	pane_layout_confirm	.setPositiveButton(R.string.pane_layout_confirm) { _, _ ->	JVM	LayoutActivityHttpsTest	—
+LayoutActivity.kt	539	setOnCancelListener	prepare		.setOnCancelListener { if (actorIsCurrent(captured)) busy = false }.create()	JVM	—	ui.LayoutActivityHttpsTest.everyDirectionalAndDestinationControlPreviewsItsOwnActionAndCancelNeverApplies
+LayoutActivity.kt	792	button	showUnknown	pane_layout_reconcile	if (controlReady) pendingId?.let { id -> content.addView(button(getString(R.string.pane_layout_reconcile)) {	JVM	LayoutActivityTest	—
+LayoutActivity.kt	801	button	showUnknown	pane_layout_retry_same_id	content.addView(button(getString(R.string.pane_layout_retry_same_id)) {	JVM	LayoutActivityHttpsTest, LayoutActivityTest	ui.LayoutActivityHttpsTest.click
+LayoutActivity.kt	812	button	showUnknown	pane_layout_recover_storage	if (frozen != null) content.addView(button(getString(R.string.pane_layout_recover_storage)) {	JVM	LayoutActivityTest	—
+LayoutActivity.kt	817	setNegativeButton	showUnknown	pane_action_cancel	.setNegativeButton(R.string.pane_action_cancel, null)	dialog declaration	PaneActivityTest, PaneTabStripActivityTest	—
+LayoutActivity.kt	818	setPositiveButton	showUnknown	pane_layout_recover_storage	.setPositiveButton(R.string.pane_layout_recover_storage) { _, _ ->	JVM	LayoutActivityTest	—
+LayoutActivity.kt	827	button	showUnknown	pane_layout_abandon	} else content.addView(button(getString(R.string.pane_layout_abandon)) { confirmAbandon(captured, id) })	JVM	LayoutActivityTest	—
+LayoutActivity.kt	829	refreshButton	showUnknown		content.addView(refreshButton())	declaration	—	—
+LayoutActivity.kt	841	setNegativeButton	confirmAbandon	pane_action_cancel,pane_layout_recovered_unknown	.setNegativeButton(R.string.pane_action_cancel) { _, _ -> if (actorIsCurrent(captured)) showUnknown(getString(R.string.pane_layout_recovered_unknown)) }	JVM	LayoutActivityTest, PaneActivityTest, PaneTabStripActivityTest	—
+LayoutActivity.kt	842	setPositiveButton	confirmAbandon	pane_layout_abandon	.setPositiveButton(R.string.pane_layout_abandon) { _, _ ->	JVM	LayoutActivityTest	—
+LayoutActivity.kt	880	MaterialButton	refreshButton		private fun refreshButton(): MaterialButton {	declaration	—	—
+LayoutActivity.kt	883	button	refreshButton	pane_layout_refresh	return button(getString(R.string.pane_layout_refresh)) {	JVM	LayoutActivityHttpsTest, LayoutActivityTest	—
+LayoutActivity.kt	893	refreshButton	showRetired		content.addView(refreshButton())	declaration	—	—
+LayoutActivity.kt	954	MaterialButton	button		private fun button(label: String, action: () -> Unit) = MaterialButton(this).apply { text = label; minHeight = dp(48); contentDescription = label; setOnClickListener { action() } }	declaration	—	—
+LayoutActivity.kt	954	setOnClickListener	button		private fun button(label: String, action: () -> Unit) = MaterialButton(this).apply { text = label; minHeight = dp(48); contentDescription = label; setOnClickListener { action() } }	JVM	—	—
+LayoutRecipesActivity.kt	78	button	onCreate	portable_layout_export	button(getString(com.lateapex.collie.R.string.portable_layout_export)) { export() }	JVM	—	ui.LayoutRecipesPresentationTest.verifySplitPath
+LayoutRecipesActivity.kt	79	button	onCreate	portable_layout_import	importButton = button(getString(com.lateapex.collie.R.string.portable_layout_import)) { importDialog() }	JVM	—	—
+LayoutRecipesActivity.kt	80	button	onCreate	portable_layout_ratio	ratioButton = button(getString(com.lateapex.collie.R.string.portable_layout_ratio)) { ratioDialog() }	JVM	—	ui.LayoutRecipesPresentationTest.verifySplitPath
+LayoutRecipesActivity.kt	168	EditText	importDialog		val editor = EditText(this).apply {	declaration	—	—
+LayoutRecipesActivity.kt	175	setNegativeButton	importDialog	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LayoutRecipesActivity.kt	176	setPositiveButton	importDialog	portable_layout_preview	.setPositiveButton(com.lateapex.collie.R.string.portable_layout_preview) { _, _ ->	JVM	—	—
+LayoutRecipesActivity.kt	215	setNegativeButton	showApplyConfirmation	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LayoutRecipesActivity.kt	216	setPositiveButton	showApplyConfirmation	portable_layout_apply	.setPositiveButton(com.lateapex.collie.R.string.portable_layout_apply) { _, _ ->	JVM	—	—
+LayoutRecipesActivity.kt	306	EditText	ratioDialog	portable_layout_path_hint	val path = EditText(this).apply { isSaveEnabled = false; importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO; hint = getString(com.lateapex.collie.R.string.portable_	declaration	LayoutRecipesPresentationTest	—
+LayoutRecipesActivity.kt	307	EditText	ratioDialog		"val ratio = EditText(this).apply { isSaveEnabled = false; importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO; hint = ""0.5""; inputType = InputType.TYPE_CLASS_NUMBER"	declaration	—	—
+LayoutRecipesActivity.kt	310	setNegativeButton	ratioDialog	cancel	.setView(fields).setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LayoutRecipesActivity.kt	311	setPositiveButton	ratioDialog	portable_layout_preview	.setPositiveButton(com.lateapex.collie.R.string.portable_layout_preview) { _, _ ->	JVM	—	ui.LayoutRecipesPresentationTest.await
+LayoutRecipesActivity.kt	345	setNegativeButton	planRatio	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+LayoutRecipesActivity.kt	346	setPositiveButton	planRatio	portable_layout_apply	.setPositiveButton(com.lateapex.collie.R.string.portable_layout_apply) { _, _ ->	JVM	—	ui.LayoutRecipesPresentationTest.await
+LayoutRecipesActivity.kt	391	MaterialButton	button		private fun button(label: String, action: () -> Unit): MaterialButton = MaterialButton(this).apply {	declaration	—	—
+LayoutRecipesActivity.kt	393	setOnClickListener	button		setOnClickListener { action() }	JVM	—	—
+LicensesActivity.kt	17	setOnClickListener	onCreate	licenses_back_button	findViewById<View>(R.id.licenses_back_button).setOnClickListener { finish() }	JVM	SettingsActivityTest	ui.SettingsActivityTest.licensesBackClosesOnlyTheLicenseScreen
+LinkImportActivity.kt	40	registerForActivityResult	qrPicker		private val qrPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->	JVM	—	ui.LinkImportTest.invokeSuspend
+LinkImportActivity.kt	77	EditText	onCreate		input = EditText(this).apply {	declaration	—	—
+LinkImportActivity.kt	87	button	onCreate	link_import_paste_review,link_import_review	root.addView(button(R.string.link_import_paste_review, R.id.link_import_review) { review(input.text.toString()) }, row())	JVM	LinkImportTest, PhysicalLinkImportAcceptanceTest	—
+LinkImportActivity.kt	88	button	onCreate	link_import_choose_qr,link_import_qr	root.addView(button(R.string.link_import_choose_qr, R.id.link_import_qr) {	JVM	LinkImportTest, PhysicalLinkImportAcceptanceTest	—
+LinkImportActivity.kt	97	button	onCreate	link_import_continue	continueButton = button(R.string.link_import_continue, R.id.link_import_continue, ::continueImport).apply { isEnabled = false }	declaration	LinkImportEntryTest, LinkImportPairingIntegrationTest, LinkImportSavedOwnerRoutingTest, LinkImportTest, MainChildOwnerHandoffTest	—
+LinkImportActivity.kt	98	doAfterTextChanged	onCreate		input.doAfterTextChanged {	JVM	—	—
+LinkImportActivity.kt	106	button	onCreate	link_import_cancel,button2	root.addView(button(R.string.link_import_cancel, android.R.id.button2) { clearPreview(); finish() }, row())	JVM	LinkImportTest	ui.LinkImportTest.cancellingAnAdmittedPreviewCannotHandOffOrPair
+LinkImportActivity.kt	224	MaterialButton	button		private fun button(text: Int, viewId: Int, action: () -> Unit) = MaterialButton(this).apply {	declaration	—	—
+LinkImportActivity.kt	225	setOnClickListener	button		id = viewId; setText(text); isAllCaps = false; minHeight = dp(48); setOnClickListener { action() }	JVM	—	—
+MachinesActivity.kt	135	ImageButton	header		addView(android.widget.ImageButton(this@MachinesActivity).apply {	declaration	—	—
+MachinesActivity.kt	139	setOnClickListener	header		setOnClickListener { returnToDashboard() }	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	147	MaterialButton	header		addView(MaterialButton(this@MachinesActivity).apply {	declaration	—	—
+MachinesActivity.kt	151	setOnClickListener	header		setOnClickListener { viewModel.refresh() }	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	203	MaterialButton	render		if (page.pageIndex > 0) pager.addView(MaterialButton(this@MachinesActivity).apply {	declaration	—	—
+MachinesActivity.kt	206	setOnClickListener	render		setOnClickListener { machinePageIndex--; render(viewModel.state.value) }	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	208	MaterialButton	render		if (page.pageIndex + 1 < page.pageCount) pager.addView(MaterialButton(this@MachinesActivity).apply {	declaration	—	—
+MachinesActivity.kt	211	setOnClickListener	render		setOnClickListener { machinePageIndex++; render(viewModel.state.value) }	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	217	MaterialButton	render		content.addView(MaterialButton(this).apply {	declaration	—	—
+MachinesActivity.kt	224	setOnClickListener	render		setOnClickListener {	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	246	MaterialButton	render		content.addView(MaterialButton(this).apply {	declaration	—	—
+MachinesActivity.kt	250	setOnClickListener	render		setOnClickListener { confirmRuleAttemptAcknowledgement(row.id, attempt) }	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	258	MaterialButton	render		content.addView(MaterialButton(this).apply {	declaration	—	—
+MachinesActivity.kt	263	setOnClickListener	render		setOnClickListener { openRuleEditor(row) }	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	307	MaterialButton	render		content.addView(MaterialButton(this).apply {	declaration	—	—
+MachinesActivity.kt	310	setOnClickListener	render		setOnClickListener { viewModel.showMachines() }	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	417	setNegativeButton	openRuleEditor	machines_cancel	.setNegativeButton(R.string.machines_cancel, null)	dialog declaration	—	—
+MachinesActivity.kt	418	setPositiveButton	openRuleEditor	machines_save_rules	.setPositiveButton(R.string.machines_save_rules, null)	dialog declaration	PhysicalCacheAlertsAcceptanceTest	—
+MachinesActivity.kt	421	setOnClickListener	openRuleEditor		dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {	JVM	—	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	454	setNegativeButton	confirmRuleAttemptAcknowledgement	machines_cancel	.setNegativeButton(R.string.machines_cancel, null)	dialog declaration	—	—
+MachinesActivity.kt	455	setPositiveButton	confirmRuleAttemptAcknowledgement	machines_rules_acknowledge	.setPositiveButton(R.string.machines_rules_acknowledge) { _, _ ->	JVM	MachinesActivityTest	ui.MachinesActivityTest.pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending
+MachinesActivity.kt	509	CheckBox	metricRuleEditor		val enabled = CheckBox(this).apply {	declaration	—	—
+MachinesActivity.kt	514	EditText	metricRuleEditor		val threshold = EditText(this).apply {	declaration	—	—
+MachinesActivity.kt	521	EditText	metricRuleEditor		val duration = EditText(this).apply {	declaration	—	—
+MachinesActivity.kt	533	setOnCheckedChangeListener	metricRuleEditor		enabled.setOnCheckedChangeListener { _, checked ->	JVM	—	ui.MachinesActivityTest.awaitReadiness
+NativeNotificationsActivity.kt	32	registerForActivityResult	permission		private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->	JVM	—	notifications.NativePushRuntimeRoutingTest.pendingPermissionRestoresTheTappedServerAndCredentialAfterRecreation
+NativeNotificationsActivity.kt	52	MaterialButton	onCreate		content.addView(MaterialButton(this).apply {	declaration	—	—
+NativeNotificationsActivity.kt	54	setOnClickListener	onCreate		setOnClickListener {	JVM	—	—
+NativeNotificationsActivity.kt	99	MaterialButton	refresh		actions.addView(MaterialButton(this).apply {	declaration	—	—
+NativeNotificationsActivity.kt	103	setOnClickListener	refresh		setOnClickListener { requestEnable(record.serverId, record.credentialIncarnationId) }	JVM	—	notifications.NativePushRuntimeRoutingTest.pendingPermissionRestoresTheTappedServerAndCredentialAfterRecreation
+NativeNotificationsActivity.kt	105	MaterialButton	refresh		actions.addView(MaterialButton(this).apply {	declaration	—	—
+NativeNotificationsActivity.kt	109	setOnClickListener	refresh		setOnClickListener {	JVM	—	notifications.NativePushRuntimeRoutingTest.disableButtonRetiresOnlyTheChosenPendingEnrollment
+NewActivity.kt	359	MaterialButton	buildContent		machineButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+NewActivity.kt	364	MaterialButton	buildContent		sessionButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+NewActivity.kt	382	EditText	buildContent		cwd = EditText(this).apply {	declaration	—	—
+NewActivity.kt	391	doAfterTextChanged	buildContent		doAfterTextChanged {	JVM+emulator	—	—
+NewActivity.kt	398	SwitchMaterial	buildContent		worktreeToggle = com.google.android.material.switchmaterial.SwitchMaterial(this).apply {	declaration	—	—
+NewActivity.kt	402	setOnCheckedChangeListener	buildContent		setOnCheckedChangeListener { _, checked ->	JVM	—	—
+NewActivity.kt	412	EditText	buildContent		worktreeBranch = EditText(this).apply {	declaration	—	—
+NewActivity.kt	419	EditText	buildContent		worktreeBaseRef = EditText(this).apply {	declaration	—	—
+NewActivity.kt	426	EditText	buildContent		worktreeParent = EditText(this).apply {	declaration	—	—
+NewActivity.kt	442	MaterialButton	buildContent		runButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+NewActivity.kt	447	MaterialButton	buildContent		recipesButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+NewActivity.kt	454	MaterialButton	buildContent		root.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+NewActivity.kt	457	MaterialButton	buildContent		launchButton = MaterialButton(this).apply {	declaration	—	—
+NewActivity.kt	595	setOnClickListener	bindFormCallbacks		machineButton.setOnClickListener { if (formCallbackCurrent(epoch, captured, originalScope)) chooseMachine() }	JVM	—	—
+NewActivity.kt	596	setOnClickListener	bindFormCallbacks		sessionButton.setOnClickListener { if (formCallbackCurrent(epoch, captured, originalScope)) chooseSession() }	JVM	—	—
+NewActivity.kt	597	setOnClickListener	bindFormCallbacks		launchButton.setOnClickListener { if (formCallbackCurrent(epoch, captured, originalScope)) startSelected() }	JVM	—	—
+NewActivity.kt	598	setOnClickListener	bindFormCallbacks		runButton.setOnClickListener {	JVM	—	ui.NewActivityFlowTest.launchRoutesKeepSelectedScopeAndUnsupportedAgentControlExplainsWhy
+NewActivity.kt	603	setOnClickListener	bindFormCallbacks		recipesButton.setOnClickListener {	JVM	—	—
+NewActivity.kt	608	setOnClickListener	bindFormCallbacks	agent_new_existing_pane	findViewById<View>(R.id.agent_new_existing_pane)?.setOnClickListener {	JVM	NewActivityFlowTest	ui.NewActivityFlowTest.namedAgentPickerNavigatesToTheSelectedShellOnTheOriginalOwner
+NewActivity.kt	654	setItems	chooseNamedAgentPane		.setItems(panes.map { it.paneId }.toTypedArray()) { _, selected ->	JVM	—	ui.NewActivityFlowTest.chooseDialogItem
+NewActivity.kt	662	setNegativeButton	chooseNamedAgentPane	cancel	}.setNegativeButton(android.R.string.cancel, null).create()	dialog declaration	—	—
+NewActivity.kt	680	setItems	chooseMachine	new_machine_select_title	val dialog = AlertDialog.Builder(this).setTitle(R.string.new_machine_select_title).setItems(labels) { _, which ->	JVM	—	—
+NewActivity.kt	707	setNegativeButton	chooseMachine	cancel	}.setNegativeButton(android.R.string.cancel, null).create()	dialog declaration	—	—
+NewActivity.kt	725	setItems	chooseSession	new_session_select_title	val dialog = AlertDialog.Builder(this).setTitle(R.string.new_session_select_title).setItems(labels) { _, which ->	JVM	—	—
+NewActivity.kt	751	setNegativeButton	chooseSession	cancel	}.setNegativeButton(android.R.string.cancel, null).create()	dialog declaration	—	—
+NewActivity.kt	761	RadioButton	renderChoices		val radio = RadioButton(this).apply {	declaration	—	—
+NewActivity.kt	769	setOnClickListener	renderChoices		setOnClickListener {	JVM	—	—
+NewActivity.kt	1029	setNegativeButton	showWorktreePlanConfirmation	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+NewActivity.kt	1030	setPositiveButton	showWorktreePlanConfirmation	new_worktree_create	.setPositiveButton(R.string.new_worktree_create) { clicked, _ ->	JVM	—	ui.WorktreeUiAuthorityTest.invokeSuspend
+NewActivity.kt	1090	MaterialButton	showRecoveryActions		val retryButton = MaterialButton(this).apply {	declaration	—	—
+NewActivity.kt	1095	setOnClickListener	showRecoveryActions		setOnClickListener {	JVM	—	—
+NewActivity.kt	1133	MaterialButton	showRecoveryActions		val abandon = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+NewActivity.kt	1137	setOnClickListener	showRecoveryActions		setOnClickListener {	JVM	—	ui.NewActivityFlowTest.legacyLostResponseIsDurableAndHasNoRetryActionAcrossRecreation
+NewActivity.kt	1143	setNegativeButton	showRecoveryActions	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+NewActivity.kt	1144	setPositiveButton	showRecoveryActions	new_abandon_confirm	.setPositiveButton(R.string.new_abandon_confirm) { _, _ ->	JVM	—	ui.NewActivityFlowTest.idleMain
+OrganizeSpacesActivity.kt	96	registerForActivityResult	layoutLauncher		private val layoutLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->	JVM	—	ui.OrganizeSpacesActivityTest.checkChildResult
+OrganizeSpacesActivity.kt	99	registerForActivityResult	transferLauncher		private val transferLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { refresh() }	JVM	—	ui.OrganizeSpacesActivityTest.checkChildResult
+OrganizeSpacesActivity.kt	156	button	onCreate	organization_refresh	button(R.string.organization_refresh) { refresh() },	JVM	OrganizationControlCoverageTest, OrganizeSpacesActivityTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	157	button	onCreate	organization_reorder	button(R.string.organization_reorder) { showReorderDialog() },	JVM	OrganizationControlCoverageTest, OrganizeSpacesActivityTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	305	button	render	organization_open_tabs	val actions = WorkspaceControlLayout.rows(this, listOf(button(R.string.organization_open_tabs) {	JVM	OrganizationControlCoverageTest, OrganizeSpacesActivityTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	308	button	render	organization_rename	"}, button(R.string.organization_rename, ""workspaceRename"") { promptRename(workspace.label) { label -> runAction(OrganizationAction.RenameWorkspace(workspace.workspaceId, label)) }"	JVM	OrganizationControlCoverageTest, OrganizationPresentationTest, PhysicalStockOrganizationAcceptanceTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	309	button	render	organization_focus	"button(R.string.organization_focus, ""workspaceFocus"") { runAction(OrganizationAction.FocusWorkspace(workspace.workspaceId)) },"	JVM	OrganizationControlCoverageTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	310	button	render	organization_close	"button(R.string.organization_close, ""workspaceClose"") { planCloseWorkspace(workspace) }))"	JVM	OrganizationControlCoverageTest, PhysicalStockOrganizationAcceptanceTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	313	button	render	organization_move_up	"button(R.string.organization_move_up, ""workspaceMove"", disabled = index == 0) { runAction(OrganizationAction.MoveWorkspace(workspace.workspaceId, (index - 1).coerceAtLeast(0))) },"	JVM	OrganizationControlCoverageTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	314	button	render	organization_move_down	"button(R.string.organization_move_down, ""workspaceMove"", disabled = index == workspaces.lastIndex) { runAction(OrganizationAction.MoveWorkspace(workspace.workspaceId, index + 2)) }"	JVM	OrganizationControlCoverageTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	333	button	renderTabs	organization_rename	"button(R.string.organization_rename, ""renameTab"") { promptRename(tab.label) { label -> runAction(OrganizationAction.RenameTab(tab.tabId, label)) } },"	JVM	OrganizationControlCoverageTest, OrganizationPresentationTest, PhysicalStockOrganizationAcceptanceTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	334	button	renderTabs	organization_focus	"button(R.string.organization_focus, ""tabFocus"") { runAction(OrganizationAction.FocusTab(tab.tabId)) },"	JVM	OrganizationControlCoverageTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	335	button	renderTabs	organization_close	"button(R.string.organization_close, ""closeTab"") { planCloseTab(tab.tabId, tab.label, tab.paneCount) },"	JVM	OrganizationControlCoverageTest, PhysicalStockOrganizationAcceptanceTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	339	button	renderTabs	tab_transfer_open	line.addView(button(R.string.tab_transfer_open, disabled = context?.let(repository::isCurrent) != true) openTransfer@{	JVM	OrganizationControlCoverageTest, OrganizeSpacesActivityTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	347	button	renderTabs	organization_move_up	"button(R.string.organization_move_up, ""tabMove"", disabled = index == 0) { runAction(OrganizationAction.MoveTab(tab.tabId, (index - 1).coerceAtLeast(0)) ) },"	JVM	OrganizationControlCoverageTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	348	button	renderTabs	organization_move_down	"button(R.string.organization_move_down, ""tabMove"", disabled = index == tabs.lastIndex) { runAction(OrganizationAction.MoveTab(tab.tabId, index + 2)) },"	JVM	OrganizationControlCoverageTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	371	button	renderTabs	organization_move_pane	"val paneAction = button(R.string.organization_move_pane, disabled = capabilities[""paneMove""] != true || context?.let(repository::isCurrent) != true) openLayout@{"	JVM	OrganizationControlCoverageTest, OrganizeSpacesActivityTest	ui.OrganizationControlCoverageTest.click
+OrganizeSpacesActivity.kt	405	setMultiChoiceItems	showReorderDialog		.setMultiChoiceItems(labels, selected) { _, which, checked -> selected[which] = checked }	JVM	—	ui.OrganizationControlCoverageTest.workspaceAndTabControlsTargetOnlyTheChosenRowAndRequireCloseReview
+OrganizeSpacesActivity.kt	406	setPositiveButton	showReorderDialog	organization_choose_anchor	.setPositiveButton(R.string.organization_choose_anchor) { _, _ ->	JVM	—	ui.OrganizationControlCoverageTest.idle
+OrganizeSpacesActivity.kt	414	setItems	showReorderDialog	organization_at_end	.setItems(anchors + getString(R.string.organization_at_end)) { _, which ->	JVM	—	ui.OrganizationControlCoverageTest.workspaceAndTabControlsTargetOnlyTheChosenRowAndRequireCloseReview
+OrganizeSpacesActivity.kt	419	setNegativeButton	showReorderDialog	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+OrganizeSpacesActivity.kt	422	setNegativeButton	showReorderDialog	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+OrganizeSpacesActivity.kt	438	setPositiveButton	planCloseWorkspace	organization_review_group_close	.setPositiveButton(R.string.organization_review_group_close) { _, _ ->	JVM	—	ui.OrganizationControlCoverageTest.idle
+OrganizeSpacesActivity.kt	442	setNegativeButton	planCloseWorkspace	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+OrganizeSpacesActivity.kt	453	setPositiveButton	planCloseTab	organization_close_confirm	.setPositiveButton(R.string.organization_close_confirm) { _, _ -> applyPlan(OrganizationAction.CloseTab(tabId), plan) }	JVM	PhysicalStockOrganizationAcceptanceTest	ui.OrganizationControlCoverageTest.idle
+OrganizeSpacesActivity.kt	454	setNegativeButton	planCloseTab	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+OrganizeSpacesActivity.kt	463	setPositiveButton	confirmClose	organization_close_confirm	.setPositiveButton(R.string.organization_close_confirm) { _, _ ->	JVM	PhysicalStockOrganizationAcceptanceTest	ui.OrganizationControlCoverageTest.idle
+OrganizeSpacesActivity.kt	470	setNegativeButton	confirmClose	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+OrganizeSpacesActivity.kt	619	setPositiveButton	showReconcileAcknowledgement	organization_reconcile_done	.setPositiveButton(R.string.organization_reconcile_done) { _, _ ->	JVM	—	ui.OrganizeSpacesActivityTest.recreatedUnknownActionAllowsOnlyReadOnlyOutcomeChecksAndRetainsUnknown
+OrganizeSpacesActivity.kt	625	setNegativeButton	showReconcileAcknowledgement	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+OrganizeSpacesActivity.kt	647	MaterialButton	button		MaterialButton(this).apply {	declaration	—	—
+OrganizeSpacesActivity.kt	653	setOnClickListener	button		setOnClickListener { if (presentationActive) onClick() }	JVM	—	—
+OrganizeSpacesActivity.kt	658	EditText	promptRename		val input = EditText(this).apply {	declaration	—	—
+OrganizeSpacesActivity.kt	666	setPositiveButton	promptRename	organization_save	.setPositiveButton(R.string.organization_save) { _, _ ->	JVM	PhysicalStockOrganizationAcceptanceTest	ui.OrganizationControlCoverageTest.idle
+OrganizeSpacesActivity.kt	671	setNegativeButton	promptRename	cancel	.setNegativeButton(android.R.string.cancel, null).showOwned(input)	dialog declaration	—	—
+OrganizeSpacesActivity.kt	687	button	renderStatusButton	organization_check_outcome	val control = button(R.string.organization_check_outcome, allowUnknown = true, onClick = ::reconcileUnknown)	declaration	OrganizationPresentationTest, OrganizeSpacesActivityTest	—
+PackActivity.kt	215	MaterialButton	standbyCard		takeoverButton = MaterialButton(this@PackActivity).apply {	declaration	—	—
+PackActivity.kt	218	setOnClickListener	standbyCard		minHeight = dp(48); setOnClickListener { confirmTakeover() }	JVM	—	—
+PackActivity.kt	221	MaterialButton	standbyCard		reviewButton = MaterialButton(this@PackActivity).apply {	declaration	—	—
+PackActivity.kt	224	setOnClickListener	standbyCard		minHeight = dp(48); setOnClickListener { reviewRecoveredLead() }	JVM	—	ui.PackTakeoverActivityTest.invokeSuspend
+PackActivity.kt	227	MaterialButton	standbyCard		val refreshButton = MaterialButton(this@PackActivity).apply {	declaration	—	—
+PackActivity.kt	229	setOnClickListener	standbyCard		setOnClickListener { lifecycleScope.launch { load() } }	JVM	—	ui.PackTakeoverActivityTest.invokeSuspend
+PackActivity.kt	262	setNegativeButton	reviewRecoveredLead	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+PackActivity.kt	263	setPositiveButton	reviewRecoveredLead	pack_takeover_review	.setPositiveButton(R.string.pack_takeover_review) { _, _ ->	JVM	—	ui.PackTakeoverActivityTest.invokeSuspend
+PackActivity.kt	287	setNegativeButton	confirmTakeover	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+PackActivity.kt	288	setPositiveButton	confirmTakeover	pack_takeover_confirm	.setPositiveButton(R.string.pack_takeover_confirm) { _, _ ->	JVM	—	—
+PackActivity.kt	377	ImageButton	header		addView(android.widget.ImageButton(this@PackActivity).apply {	declaration	—	—
+PackActivity.kt	382	setOnClickListener	header		setOnClickListener {	JVM+emulator	—	—
+PackActivity.kt	395	MaterialButton	header		addView(MaterialButton(this@PackActivity).apply {	declaration	—	—
+PackActivity.kt	399	setOnClickListener	header		setOnClickListener { startActivity(destination.putOn(Intent(this@PackActivity, MachinesActivity::class.java),	JVM	—	—
+PackActivity.kt	517	MaterialButton	refreshMemberSheet		addView(MaterialButton(this@PackActivity).apply {	declaration	—	—
+PackActivity.kt	519	setOnClickListener	refreshMemberSheet		setOnClickListener { goTo(member) }	JVM	—	ui.MachinesActivityTest.packMemberAccessibleActionOpensTheSelectedDashboard
+PackFormation.kt	247	onPerformActionForVirtualView	onPerformActionForVirtualView		override fun onPerformActionForVirtualView(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean {	JVM	—	ui.MachinesActivityTest.packMemberAccessibleActionOpensTheSelectedDashboard
+PackFormation.kt	391	onTouchEvent	onTouchEvent		override fun onTouchEvent(event: MotionEvent): Boolean {	JVM	—	ui.MachinesActivityTest.packFormationTouchAndVirtualActionsChooseTheSameMemberAndIgnoreEmptySpace
+PackFormation.kt	404	performClick	performClick		override fun performClick(): Boolean = super.performClick()	JVM	—	ui.MachinesActivityTest.packFormationTouchAndVirtualActionsChooseTheSameMemberAndIgnoreEmptySpace
+PaneActivity.kt	101	registerForActivityResult	layoutLauncher		private val layoutLauncher = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { result ->	JVM	—	ui.PaneActivityTest.cancelledLayoutReturnsWithoutMovingOrWritingToTheAdmittedPane
+PaneActivity.kt	341	setOnClickListener	onCreate	filesButton	binding.filesButton.setOnClickListener {	JVM	—	ui.PaneActivityTest.withdrawingCurrentFilesAdmissionRetiresUnchangedMirrorAndTranscriptLinksWithoutReads
+PaneActivity.kt	367	setOnClickListener	onCreate	pendingCodexDismiss	binding.pendingCodexDismiss.setOnClickListener { viewModel.dismissAcceptedCodexReplies() }	JVM	—	ui.PaneActivityTest.acceptedCodexReplyDismissButtonClearsTheRenderedNotice
+PaneActivity.kt	392	setOnClickListener	onCreate	hideTabsButton	binding.hideTabsButton.setOnClickListener {	JVM	—	—
+PaneActivity.kt	398	setOnClickListener	onCreate	showTabsButton	binding.showTabsButton.setOnClickListener {	JVM	—	—
+PaneActivity.kt	404	setOnClickListener	onCreate	newTabButton	binding.newTabButton.setOnClickListener { createCurrentWorkspaceTab() }	JVM	—	ui.PaneTabStripActivityTest.newTabUsesTheCurrentWorkspaceAndOpensTheReturnedShell
+PaneActivity.kt	538	addTextChangedListener	onCreate	replyInput	binding.replyInput.addTextChangedListener(simpleTextWatcher { draft ->	JVM	—	ui.PaneActivityTest.render
+PaneActivity.kt	547	setOnFocusChangeListener	onCreate	replyInput	binding.replyInput.setOnFocusChangeListener { _, focused ->	JVM+emulator	—	—
+PaneActivity.kt	560	setOnClickListener	onCreate	newOutputButton	binding.newOutputButton.setOnClickListener {	JVM	—	—
+PaneActivity.kt	567	setOnClickListener	onCreate	paneBufferAction	binding.paneBufferAction.setOnClickListener {	JVM	—	—
+PaneActivity.kt	574	setOnScrollChangeListener	onCreate	terminalScroll	binding.terminalScroll.setOnScrollChangeListener { _, _, _, _, _ ->	JVM	—	ui.PaneActivityTest.scrollingAwayFreezesOutputAndReturningToTheBottomShowsTheNewestRevision
+PaneActivity.kt	584	setOnTouchListener	onCreate	terminalScroll	binding.terminalScroll.setOnTouchListener { _, event ->	JVM	—	ui.PaneActivityTest.scrollingAwayFreezesOutputAndReturningToTheBottomShowsTheNewestRevision
+PaneActivity.kt	680	dispatchKeyEvent	dispatchKeyEvent		override fun dispatchKeyEvent(event: KeyEvent): Boolean {	JVM	—	ui.PaneActivityTest.zenKeepsAnOnScreenExitAndEscapeLeavesZen
+PaneActivity.kt	685	dispatchKeyEvent	dispatchKeyEvent		return super.dispatchKeyEvent(event)	framework delegation	—	—
+PaneActivity.kt	689	onBackPressedDispatcher.addCallback	bindBackNavigation		onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {	JVM	—	ui.PaneActivityTest.findHighlightsLiteralOutputAndBackClosesFindFirst
+PaneActivity.kt	810	setOnClickListener	bindActions		paneContextChip.setOnClickListener { startActivity(destination.putOn(	JVM	—	ui.PaneActivityTest.contextChipOpensCacheWatchForTheDisplayedPane
+PaneActivity.kt	813	setOnClickListener	bindActions		backButton.setOnClickListener {	emulator	—	—
+PaneActivity.kt	816	setOnClickListener	bindActions		refreshButton.setOnClickListener(::showPaneActions)	JVM	—	ui.PaneActivityTest.openActionsSheet
+PaneActivity.kt	817	setOnClickListener	bindActions		sendButton.setOnClickListener {	JVM+emulator	—	—
+PaneActivity.kt	824	setOnClickListener	bindActions		terminalDraftTakeOver.setOnClickListener { takeOverTerminalDraft() }	JVM	—	—
+PaneActivity.kt	825	setOnClickListener	bindActions		noEchoType.setOnClickListener {	JVM	—	—
+PaneActivity.kt	832	setOnClickListener	bindActions		noEchoDismiss.setOnClickListener {	JVM	—	—
+PaneActivity.kt	838	setOnClickListener	bindActions		attachImageButton.setOnClickListener { showAttachmentMenu() }	emulator	—	—
+PaneActivity.kt	839	setOnClickListener	bindActions		speechButton.setOnClickListener { toggleSpeechRecording() }	emulator	—	—
+PaneActivity.kt	840	setOnClickListener	bindActions		keysModeButton.setOnClickListener { toggleDrawer(ComposerDrawer.KEYS) }	JVM+emulator	—	—
+PaneActivity.kt	841	setOnClickListener	bindActions		quickModeButton.setOnClickListener { toggleDrawer(ComposerDrawer.QUICK) }	JVM+emulator	—	—
+PaneActivity.kt	842	setOnClickListener	bindActions		agentModeButton.setOnClickListener { showAgentPalette() }	JVM+emulator	—	—
+PaneActivity.kt	843	setOnClickListener	bindActions		typeModeButton.setOnClickListener {	emulator	—	—
+PaneActivity.kt	853	setOnClickListener	bindActions		switcherHandle.setOnClickListener { showPaneSwitcher() }	JVM+emulator	—	—
+PaneActivity.kt	870	setOnClickListener	bindActions		button.setOnClickListener { pressPaneKeys(listOf(key), button) }	emulator	—	—
+PaneActivity.kt	988	PopupMenu	showAttachmentMenu	attachImageButton	PopupMenu(this, binding.attachImageButton).apply {	declaration	—	—
+PaneActivity.kt	989	setOnMenuItemClickListener	showAttachmentMenu	pane_attachment_choose_photo	menu.add(R.string.pane_attachment_choose_photo).setOnMenuItemClickListener { launchImagePicker(); true }	emulator	NativeInteractionTest	—
+PaneActivity.kt	990	setOnMenuItemClickListener	showAttachmentMenu	pane_attachment_choose_file	menu.add(R.string.pane_attachment_choose_file).setOnMenuItemClickListener { launchDocumentPicker(); true }	JVM	PhysicalNonSpeechMediaAcceptanceTest	ui.PaneActivityTest.cancellingPhotoAndDocumentPickersReturnsToTheSamePaneWithoutSendingKeys
+PaneActivity.kt	1009	onDocumentPicked	onDocumentPicked		private fun onDocumentPicked(uri: android.net.Uri?) {	JVM	—	ui.PaneActivityTest.cancellingPhotoAndDocumentPickersReturnsToTheSamePaneWithoutSendingKeys
+PaneActivity.kt	1084	onImagePicked	onImagePicked		private fun onImagePicked(uri: android.net.Uri?) {	JVM	—	ui.PaneActivityTest.cancellingPhotoAndDocumentPickersReturnsToTheSamePaneWithoutSendingKeys
+PaneActivity.kt	1106	onMicrophonePermissionResult	onMicrophonePermissionResult		private fun onMicrophonePermissionResult(granted: Boolean) {	JVM	—	ui.PaneActivityTest.externalResultsCannotConsumeReplacementActorsOrRebindBeforeOldCallbacksDrain
+PaneActivity.kt	1356	outlinedButton	keyButton		fun keyButton(label: String, keys: List<String>): MaterialButton = outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	1360	setOnClickListener	keyButton		setOnClickListener { pressPaneKeys(keys, this) }	JVM+emulator	—	—
+PaneActivity.kt	1367	outlinedButton	keyButton	pane_keys_segment_keys	val keysTab = outlinedButton(getString(R.string.pane_keys_segment_keys)).apply {	declaration	NativeInteractionTest, PaneActivityTest	—
+PaneActivity.kt	1370	setOnClickListener	keyButton		setOnClickListener {	emulator	—	—
+PaneActivity.kt	1376	outlinedButton	keyButton	pane_keys_segment_digits	val digitsTab = outlinedButton(getString(R.string.pane_keys_segment_digits)).apply {	declaration	NativeInteractionTest, PaneActivityTest	—
+PaneActivity.kt	1379	setOnClickListener	keyButton		setOnClickListener {	JVM+emulator	—	—
+PaneActivity.kt	1417	outlinedButton	keyButton	pane_key_send_staged	keyQueueSend = outlinedButton(getString(R.string.pane_key_send_staged)).apply {	declaration	—	—
+PaneActivity.kt	1421	setOnClickListener	keyButton		setOnClickListener {	emulator	—	—
+PaneActivity.kt	1436	outlinedButton	keyButton	pane_key_clear	outlinedButton(getString(R.string.pane_key_clear)).apply {	declaration	—	—
+PaneActivity.kt	1439	setOnClickListener	keyButton		setOnClickListener {	JVM	—	ui.PaneActivityTest.modifierBaseInputStagesAChipThatCanBeRemovedWithoutSending
+PaneActivity.kt	1480	outlinedButton	keyButton		val button = outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	1490	setOnClickListener	keyButton		setOnClickListener {	JVM+emulator	—	—
+PaneActivity.kt	1500	outlinedButton	keyButton	pane_keys_more	val moreButton = outlinedButton(getString(R.string.pane_keys_more)).apply {	declaration	NativeInteractionTest, PaneActivityTest, PhysicalLocalPreferencesAcceptanceTest	—
+PaneActivity.kt	1505	setOnClickListener	keyButton		setOnClickListener {	emulator	—	—
+PaneActivity.kt	1522	keyButton	keyButton	pane_key_digit	val button = keyButton(getString(R.string.pane_key_digit, digit), listOf(digit.toString())).apply {	declaration	—	—
+PaneActivity.kt	1543	outlinedButton	showMoreKeysSheet		val button = outlinedButton(preset.label).apply {	declaration	—	—
+PaneActivity.kt	1547	setOnClickListener	showMoreKeysSheet		setOnClickListener { pressPreset(this, preset) }	JVM	—	ui.PaneActivityTest.dangerousPresetRequiresAnExplicitSecondTapBeforeItCanSend
+PaneActivity.kt	1569	outlinedButton	showMoreKeysSheet	pane_key_function	val button = outlinedButton(getString(R.string.pane_key_function, number)).apply {	declaration	—	—
+PaneActivity.kt	1572	setOnClickListener	showMoreKeysSheet		"setOnClickListener { pressPaneKeys(listOf(""F$number""), this) }"	emulator	—	—
+PaneActivity.kt	1746	outlinedButton	renderKeyQueue		"val chip = outlinedButton(""$label  ×"").apply {"	declaration	—	—
+PaneActivity.kt	1750	setOnClickListener	renderKeyQueue		setOnClickListener {	JVM	—	—
+PaneActivity.kt	1773	EditText	renderKeyQueue		val input = EditText(this).apply {	declaration	—	—
+PaneActivity.kt	1783	addTextChangedListener	renderKeyQueue		addTextChangedListener(object : android.text.TextWatcher {	JVM	—	ui.PaneActivityTest.modifierBaseInputStagesAChipThatCanBeRemovedWithoutSending
+PaneActivity.kt	1884	setOnTouchListener	run		button.setOnTouchListener { view, event ->	JVM+emulator	—	—
+PaneActivity.kt	2463	addSemanticStaticAction	renderNativePrompt	semantic_cancel	"addSemanticStaticAction(surface, ""cancel"", getString(R.string.semantic_cancel))"	declaration	PaneActivityTest	—
+PaneActivity.kt	2509	addSemanticStaticAction	renderNativeWizard	semantic_submit_answers	"addSemanticStaticAction(surface, ""submit"", getString(R.string.semantic_submit_answers))"	declaration	PaneActivityTest	—
+PaneActivity.kt	2510	addSemanticStaticAction	renderNativeWizard	semantic_cancel	"addSemanticStaticAction(surface, ""cancel"", getString(R.string.semantic_cancel))"	declaration	PaneActivityTest	—
+PaneActivity.kt	2549	addSemanticButton	renderNativePreview	semantic_remove_note	addSemanticButton(getString(R.string.semantic_remove_note)) {	JVM	PaneActivityTest	ui.PaneActivityTest.previewEditorRestoresTheAttachedNoteOnCancelAndRejectsSaveAfterReadRetirement
+PaneActivity.kt	2569	addSemanticStaticAction	renderNativeMulti	semantic_submit_answers	"addSemanticStaticAction(surface, ""submit"", getString(R.string.semantic_submit_answers))"	declaration	PaneActivityTest	—
+PaneActivity.kt	2570	addSemanticStaticAction	renderNativeMulti	semantic_cancel	"addSemanticStaticAction(surface, ""cancel"", getString(R.string.semantic_cancel))"	declaration	PaneActivityTest	—
+PaneActivity.kt	2575	addSemanticButton	renderNativeMulti	semantic_submit_answers	addSemanticButton(getString(R.string.semantic_submit_answers), emphasized = true) {	JVM	PaneActivityTest	ui.PaneActivityTest.museCheckboxReviewSubmitAndInterruptTapsRemainReadOnlyWithoutAnAdmittedActor
+PaneActivity.kt	2580	addSemanticButton	renderNativeMulti	semantic_interrupt_turn	addSemanticButton(getString(R.string.semantic_interrupt_turn)) {	JVM	PaneActivityTest	ui.PaneActivityTest.museCheckboxReviewSubmitAndInterruptTapsRemainReadOnlyWithoutAnAdmittedActor
+PaneActivity.kt	2584	addSemanticStaticAction	renderNativeMulti	semantic_edit_answers	"addSemanticStaticAction(surface, ""review-back"", getString(R.string.semantic_edit_answers))"	declaration	—	—
+PaneActivity.kt	2607	addSemanticButton	renderNativeMulti		addSemanticButton(label, emphasized = true) {	JVM	—	ui.PaneActivityTest.ompMultiAdvanceTapReachesTheNoContentWriteRefusal
+PaneActivity.kt	2613	addSemanticButton	renderNativeMulti	semantic_ends_questions	"addSemanticButton(""${escape.label} · ${getString(R.string.semantic_ends_questions)}"") {"	JVM	—	ui.PaneActivityTest.multiselectEscapeOptionTapCannotWriteWithoutAnAdmittedActor
+PaneActivity.kt	2625	addSemanticStaticAction	renderNativeMenu	semantic_move_up	"addSemanticStaticAction(surface, ""up"", getString(R.string.semantic_move_up))"	declaration	PaneActivityTest	—
+PaneActivity.kt	2626	addSemanticStaticAction	renderNativeMenu	semantic_move_down	"addSemanticStaticAction(surface, ""down"", getString(R.string.semantic_move_down))"	declaration	—	—
+PaneActivity.kt	2630	addSemanticStaticAction	renderNativeMenu	semantic_previous_value	"addSemanticStaticAction(surface, ""left"", getString(R.string.semantic_previous_value))"	declaration	—	—
+PaneActivity.kt	2631	addSemanticStaticAction	renderNativeMenu	semantic_next_value	"addSemanticStaticAction(surface, ""right"", getString(R.string.semantic_next_value))"	declaration	—	—
+PaneActivity.kt	2634	addSemanticButton	renderNativeMenu		addSemanticButton(action.label) { viewModel.sendSemanticIntent(surface, SemanticIntent.Static(action)) }	JVM	—	ui.PaneActivityTest.menuPrimaryActionTapCannotWriteWithoutAnAdmittedActor
+PaneActivity.kt	2648	addSemanticButton	addSemanticStepper	semantic_previous	"previous?.let { addSemanticButton(""← ${getString(R.string.semantic_previous)}"") {"	JVM	PaneActivityTest	ui.PaneActivityTest.previewEditorRestoresTheAttachedNoteOnCancelAndRejectsSaveAfterReadRetirement
+PaneActivity.kt	2654	addSemanticButton	addSemanticStepper	semantic_next	"next?.let { addSemanticButton(""${getString(R.string.semantic_next)} →"") {"	JVM	PaneActivityTest	ui.PaneActivityTest.previewEditorRestoresTheAttachedNoteOnCancelAndRejectsSaveAfterReadRetirement
+PaneActivity.kt	2661	addSemanticButton	addSemanticStaticAction		addSemanticButton(label) { viewModel.sendSemanticIntent(surface, SemanticIntent.Static(action)) }	JVM	—	ui.PaneActivityTest.menuArrowTapReachesTheNoContentWriteRefusal
+PaneActivity.kt	2676	addSemanticButton	addSemanticOption		"addSemanticButton(prefix + label + description?.let { ""\n$it"" }.orEmpty(), onClick = action)"	declaration	—	—
+PaneActivity.kt	2682	MaterialButton	addSemanticButton		private fun addSemanticButton(label: String, emphasized: Boolean = false, onClick: (() -> Unit)?): MaterialButton {	declaration	—	—
+PaneActivity.kt	2683	outlinedButton	addSemanticButton		val button = outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	2689	setOnClickListener	addSemanticButton		setOnClickListener { handler() }	emulator	—	—
+PaneActivity.kt	2707	addSemanticButton	addSemanticEditorOffer		offerButton = addSemanticButton(offer) {	JVM	—	ui.PaneActivityTest.previewEditorRestoresTheAttachedNoteOnCancelAndRejectsSaveAfterReadRetirement
+PaneActivity.kt	2709	EditText	addSemanticEditorOffer		val editor = EditText(this).apply {	declaration	—	—
+PaneActivity.kt	2720	outlinedButton	addSemanticEditorOffer	semantic_cancel	controls.addView(outlinedButton(getString(R.string.semantic_cancel)).apply {	declaration	PaneActivityTest	—
+PaneActivity.kt	2722	setOnClickListener	addSemanticEditorOffer		setOnClickListener {	JVM	—	ui.PaneActivityTest.previewEditorRestoresTheAttachedNoteOnCancelAndRejectsSaveAfterReadRetirement
+PaneActivity.kt	2728	outlinedButton	addSemanticEditorOffer		controls.addView(outlinedButton(submitLabel).apply {	declaration	—	—
+PaneActivity.kt	2730	setOnClickListener	addSemanticEditorOffer		setOnClickListener {	JVM	—	ui.PaneActivityTest.previewEditorRestoresTheAttachedNoteOnCancelAndRejectsSaveAfterReadRetirement
+PaneActivity.kt	2842	setOnCloseIconClickListener	renderAttachmentChip		composerAttachmentChip.setOnCloseIconClickListener {	JVM	—	—
+PaneActivity.kt	2986	setOnClickListener	drawerHeader		setOnClickListener { onClose() }	JVM+emulator	—	—
+PaneActivity.kt	3087	outlinedButton	populateQuickActions		row.addView(outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	3090	setOnClickListener	populateQuickActions		setOnClickListener {	emulator	—	—
+PaneActivity.kt	3114	EditText	showAgentPalette		val search = EditText(this).apply {	declaration	—	—
+PaneActivity.kt	3139	outlinedButton	rebuild		list.addView(outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	3145	setOnClickListener	rebuild		setOnClickListener {	emulator	—	—
+PaneActivity.kt	3165	addTextChangedListener	rebuild		search.addTextChangedListener(simpleTextWatcher {	JVM	—	ui.PaneActivityTest.paneSwitcherAndAgentPaletteUseCanonicalPullUpSheets
+PaneActivity.kt	3213	outlinedButton	renderPaneNavigation		tabItems.addView(outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	3223	setOnLongClickListener	renderPaneNavigation		setOnLongClickListener {	JVM	—	—
+PaneActivity.kt	3227	setOnClickListener	renderPaneNavigation		setOnClickListener {	JVM	—	—
+PaneActivity.kt	3240	outlinedButton	renderPaneNavigation		paneItems.addView(outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	3256	setOnLongClickListener	renderPaneNavigation		setOnLongClickListener {	JVM	—	—
+PaneActivity.kt	3260	setOnClickListener	renderPaneNavigation		setOnClickListener {	JVM	—	—
+PaneActivity.kt	3305	sheetActionButton	showStripTabActions	tab_action_rename	content.addView(sheetActionButton(getString(R.string.tab_action_rename)) {	JVM	PaneTabStripActivityTest, PhysicalStockOrganizationAcceptanceTest, SpaceControlCoverageTest	—
+PaneActivity.kt	3317	sheetActionButton	showStripTabActions	pane_action_cancel	content.addView(sheetActionButton(getString(R.string.pane_action_cancel)) { dialog.dismiss() })	JVM	PaneActivityTest, PaneTabStripActivityTest	ui.PaneTabStripActivityTest.stripAndReadOnlyMenusDismissWithoutChangingTheSelection
+PaneActivity.kt	3340	sheetActionButton	showStripPaneActions	pane_action_rename	content.addView(sheetActionButton(getString(R.string.pane_action_rename)) {	JVM	NativeInteractionTest, PaneActivityTest, PaneTabStripActivityTest	—
+PaneActivity.kt	3352	sheetActionButton	showStripPaneActions	pane_action_cancel	content.addView(sheetActionButton(getString(R.string.pane_action_cancel)) { dialog.dismiss() })	JVM	PaneActivityTest, PaneTabStripActivityTest	ui.PaneTabStripActivityTest.stripAndReadOnlyMenusDismissWithoutChangingTheSelection
+PaneActivity.kt	3381	sheetActionButton	showUnavailableStructuralActions	pane_action_cancel	content.addView(sheetActionButton(getString(R.string.pane_action_cancel)) { dismiss() })	JVM	PaneActivityTest, PaneTabStripActivityTest	ui.PaneTabStripActivityTest.stripAndReadOnlyMenusDismissWithoutChangingTheSelection
+PaneActivity.kt	3394	EditText	showRenameStripTab		val field = EditText(this).apply {	declaration	—	—
+PaneActivity.kt	3404	sheetActionButton	showRenameStripTab	tab_action_rename	addView(sheetActionButton(getString(R.string.tab_action_rename)) {	JVM	PaneTabStripActivityTest, PhysicalStockOrganizationAcceptanceTest, SpaceControlCoverageTest	ui.PaneTabStripActivityTest.verifyStripWrite
+PaneActivity.kt	3419	sheetActionButton	showRenameStripTab	pane_action_cancel	addView(sheetActionButton(getString(R.string.pane_action_cancel)) {	JVM	PaneActivityTest, PaneTabStripActivityTest	—
+PaneActivity.kt	3457	EditText	showRenameStripPane		val field = EditText(this).apply {	declaration	—	—
+PaneActivity.kt	3467	sheetActionButton	showRenameStripPane	pane_rename_save	addView(sheetActionButton(getString(R.string.pane_rename_save)) {	JVM	NativeInteractionTest, PaneTabStripActivityTest	ui.PaneTabStripActivityTest.verifyStripWrite
+PaneActivity.kt	3489	sheetActionButton	showRenameStripPane	pane_action_cancel	addView(sheetActionButton(getString(R.string.pane_action_cancel)) {	JVM	PaneActivityTest, PaneTabStripActivityTest	—
+PaneActivity.kt	3605	outlinedButton	rebuild		list.addView(outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	3609	setOnClickListener	rebuild		setOnClickListener {	JVM	—	ui.PaneTabStripActivityTest.switcherFoldsShellAndLauncherSectionsAndUsesTheSelectedCommand
+PaneActivity.kt	3688	outlinedButton	addSwitcherPaneRow		val button = outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	3700	setOnClickListener	addSwitcherPaneRow		setOnClickListener {	JVM	—	ui.PaneTabStripActivityTest.switcherFoldsShellAndLauncherSectionsAndUsesTheSelectedCommand
+PaneActivity.kt	3761	outlinedButton	switcherPreviewSection		outlinedButton(	declaration	—	—
+PaneActivity.kt	3777	outlinedButton	switcherPreviewPaneRow		private fun switcherPreviewPaneRow(row: SwitcherPaneRow) = outlinedButton(switcherPaneLabel(row)).apply {	declaration	—	—
+PaneActivity.kt	3809	setOnClickListener	switcherToggleLabel		setOnClickListener { onClick() }	JVM	—	—
+PaneActivity.kt	3813	outlinedButton	switcherFoldHeader		outlinedButton(	declaration	—	—
+PaneActivity.kt	3826	setOnClickListener	switcherFoldHeader		setOnClickListener { onClick() }	JVM	—	ui.PaneTabStripActivityTest.switcherFoldsShellAndLauncherSectionsAndUsesTheSelectedCommand
+PaneActivity.kt	3850	setOnTouchListener	bindSwitcherPull	switcherHandle	binding.switcherHandle.setOnTouchListener { view, event ->	JVM+emulator	—	—
+PaneActivity.kt	3961	sheetActionButton	closingRow		content.addView(sheetActionButton(label) {	JVM+emulator	—	—
+PaneActivity.kt	3998	sheetActionButton	closingRow	pane_action_rename	content.addView(sheetActionButton(getString(R.string.pane_action_rename)) {	JVM+emulator	NativeInteractionTest, PaneActivityTest, PaneTabStripActivityTest	—
+PaneActivity.kt	4004	sheetActionButton	closingRow	pane_action_close	sheetActionButton(getString(R.string.pane_action_close)) {	JVM	PaneActivityTest, PaneTabStripActivityTest	—
+PaneActivity.kt	4014	sheetActionButton	closingRow		content.addView(sheetActionButton(hostRefusalText(refusal)) {}.apply { isEnabled = false })	declaration	—	—
+PaneActivity.kt	4018	sheetActionButton	closingRow	pane_action_read_only	sheetActionButton(getString(R.string.pane_action_read_only)) {}.apply { isEnabled = false },	declaration	PaneActivityTest	—
+PaneActivity.kt	4024	MaterialSwitch	switchRow		com.google.android.material.materialswitch.MaterialSwitch(this).apply {	declaration	—	—
+PaneActivity.kt	4030	setOnCheckedChangeListener	switchRow		setOnCheckedChangeListener { _, value -> onToggle(value) }	JVM	—	—
+PaneActivity.kt	4131	addTextChangedListener	bindFind		findQuery.addTextChangedListener(simpleTextWatcher { applyFindHighlights(resetCursor = true) })	JVM	—	ui.PaneActivityTest.findHighlightsLiteralOutputAndBackClosesFindFirst
+PaneActivity.kt	4132	setOnClickListener	bindFind		findPrevious.setOnClickListener { stepFind(-1) }	JVM	—	ui.PaneActivityTest.findHighlightsLiteralOutputAndBackClosesFindFirst
+PaneActivity.kt	4133	setOnClickListener	bindFind		findNext.setOnClickListener { stepFind(1) }	JVM	—	ui.PaneActivityTest.findHighlightsLiteralOutputAndBackClosesFindFirst
+PaneActivity.kt	4134	setOnClickListener	bindFind		findClose.setOnClickListener { closeFind() }	JVM	—	ui.PaneActivityTest.findTakesOverTheHeaderWithoutMovingBelowTheStrips
+PaneActivity.kt	4135	setOnEditorActionListener	bindFind		findQuery.setOnEditorActionListener { _, actionId, event ->	JVM	—	ui.PaneActivityTest.findHighlightsLiteralOutputAndBackClosesFindFirst
+PaneActivity.kt	4144	setOnKeyListener	bindFind		findQuery.setOnKeyListener { _, keyCode, event ->	emulator	—	—
+PaneActivity.kt	4339	setOnClickListener	renderBodyModeRow		bodyModeSwitch.setOnClickListener {	JVM	—	—
+PaneActivity.kt	4343	setOnClickListener	renderBodyModeRow		bodyModeLabel.setOnClickListener { if (body == PaneBody.TRANSCRIPT) openHistory() }	JVM	—	ui.PaneActivityTest.aWorkingClaudePaneKeepsItsTranscriptWhenItsBoxIsNotRecognised
+PaneActivity.kt	4661	setOnTouchListener	bindTerminalTap		view.setOnTouchListener { _, event ->	JVM+emulator	—	—
+PaneActivity.kt	4688	setOnClickListener	bindTerminalTap		view.setOnClickListener {	JVM+emulator	—	—
+PaneActivity.kt	4788	EditText	showRenameCurrentPane		val field = EditText(this).apply {	declaration	—	—
+PaneActivity.kt	4799	sheetActionButton	showRenameCurrentPane	pane_rename_save	addView(sheetActionButton(getString(R.string.pane_rename_save)) {	emulator	NativeInteractionTest, PaneTabStripActivityTest	—
+PaneActivity.kt	4824	sheetActionButton	showRenameCurrentPane	pane_action_cancel	addView(sheetActionButton(getString(R.string.pane_action_cancel)) {	JVM	PaneActivityTest, PaneTabStripActivityTest	ui.PaneActivityTest.currentPaneRenameAndCloseOpenTheirOwnSheets
+PaneActivity.kt	4867	sheetActionButton	showCloseConfirmSheet	pane_action_close	content.addView(sheetActionButton(getString(R.string.pane_action_close)) {	JVM	PaneActivityTest, PaneTabStripActivityTest	ui.PaneActivityTest.closeConfirmIsItsOwnSheetWithOneRedButton
+PaneActivity.kt	5002	MaterialButton	outlinedButton		private fun outlinedButton(label: String) = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+PaneActivity.kt	5009	outlinedButton	sheetActionButton		private fun sheetActionButton(label: String, action: () -> Unit) = outlinedButton(label).apply {	declaration	—	—
+PaneActivity.kt	5011	setOnClickListener	sheetActionButton		setOnClickListener { action() }	JVM+emulator	—	—
+PaneActivity.kt	5021	MaterialButton	armedCloseButton		): MaterialButton {	declaration	—	—
+PaneActivity.kt	5024	sheetActionButton	armedCloseButton		button = sheetActionButton(label) {	JVM	—	—
+PaneAdapter.kt	468	setOnClickListener	bind		sectionToggle.setOnClickListener { onRecentOpen(!item.open) }	JVM	—	ui.PaneAdapterControlTest.recentSortCollapseLauncherExpansionAndSpaceFilteringDispatchDistinctActions
+PaneAdapter.kt	474	setOnClickListener	bind		sectionSort.setOnClickListener { onRecentSort() }	JVM	—	ui.PaneAdapterControlTest.recentSortCollapseLauncherExpansionAndSpaceFilteringDispatchDistinctActions
+PaneAdapter.kt	567	setOnClickListener	bindPane		root.setOnClickListener { onPane(row.pane) }	JVM	—	ui.PaneAdapterControlTest.paneRowClickAndLongClickDispatchTheExactPaneToTheirCallbacks
+PaneAdapter.kt	568	setOnLongClickListener	bindPane		root.setOnLongClickListener(onPin?.let { action -> View.OnLongClickListener { action(row.pane); true } })	JVM	—	ui.PaneAdapterControlTest.paneRowClickAndLongClickDispatchTheExactPaneToTheirCallbacks
+PaneAdapter.kt	609	setOnClickListener	bind		launchToggle.setOnClickListener { onLaunchOpen(!item.open) }	JVM	—	ui.PaneAdapterControlTest.recentSortCollapseLauncherExpansionAndSpaceFilteringDispatchDistinctActions
+PaneAdapter.kt	620	MaterialButton	bind		val button = com.google.android.material.button.MaterialButton(	declaration	—	—
+PaneAdapter.kt	636	setOnClickListener	bind		setOnClickListener { onLauncher(launcher) }	emulator	—	—
+PaneAdapter.kt	685	setOnClickListener	bind		spacesToggle.setOnClickListener { onSpacesOpen(!item.open) }	emulator	—	—
+PaneAdapter.kt	687	setOnClickListener	bind		newSpace.setOnClickListener { onNewSpace() }	emulator	—	—
+PaneAdapter.kt	704	addTextChangedListener	afterTextChanged		spaceFilter.addTextChangedListener(filterWatcher)	JVM	—	ui.PaneAdapterControlTest.recentSortCollapseLauncherExpansionAndSpaceFilteringDispatchDistinctActions
+PaneAdapter.kt	726	setOnClickListener	afterTextChanged		rowBinding.root.setOnClickListener { onSpace(row.workspace) }	JVM+emulator	—	—
+PaneAdapter.kt	751	setOnClickListener	bind	dashboardPackLink	binding.dashboardPackLink.setOnClickListener(	JVM	—	ui.PaneAdapterControlTest.packFooterActionDispatchesOnlyForAnAvailablePack
+PluginConfigActivity.kt	59	MaterialButton	onCreate	plugin_back	root.addView(MaterialButton(this).apply { setText(R.string.plugin_back); setOnClickListener { finish() } })	declaration	PluginCopyRetirementTest	—
+PluginConfigActivity.kt	59	setOnClickListener	onCreate	plugin_back	root.addView(MaterialButton(this).apply { setText(R.string.plugin_back); setOnClickListener { finish() } })	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginConfigActivity.kt	93	button	loadFiles		"result.value.files.forEach { file -> button(""${file.id} · ${file.bytes} bytes"") { editFile(file.id) } }"	JVM	—	ui.PluginCopyRetirementTest.tap
+PluginConfigActivity.kt	99	button	loadFiles	plugin_config_prepare_dirs	button(getString(R.string.plugin_config_prepare_dirs)) { planPreparation() }.isEnabled = canWrite(actor)	JVM	PluginCopyRetirementTest, SavedWritableControlsRoutingTest	ui.PluginCopyRetirementTest.tap
+PluginConfigActivity.kt	123	setNegativeButton	planPreparation	cancel	".setMessage(listOfNotNull(destination.ownerDisplayName, plan.effect).joinToString(""\n"")).setNegativeButton(android.R.string.cancel, null)"	dialog declaration	—	—
+PluginConfigActivity.kt	124	setPositiveButton	planPreparation	plugin_prepare	.setPositiveButton(R.string.plugin_prepare) { _, _ ->	JVM	—	ui.PluginCopyRetirementTest.respond
+PluginConfigActivity.kt	185	EditText	showEditor		val editor = EditText(this).apply {	declaration	—	—
+PluginConfigActivity.kt	192	setNegativeButton	showEditor	cancel	val dialog = AlertDialog.Builder(this).setTitle(fileId).setView(box).setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+PluginConfigActivity.kt	193	setPositiveButton	showEditor	plugin_review_save	.setPositiveButton(R.string.plugin_review_save) { _, _ ->	JVM	—	—
+PluginConfigActivity.kt	216	setNegativeButton	planEdit	cancel,plugin_apply	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_apply) { _, _ ->	dialog declaration	—	—
+PluginConfigActivity.kt	216	setPositiveButton	planEdit	cancel,plugin_apply	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_apply) { _, _ ->	JVM	—	ui.PluginCopyRetirementTest.respond
+PluginConfigActivity.kt	263	button	offerReceipt	plugin_check_operation_receipt	button(getString(R.string.plugin_check_operation_receipt, requestId)) { checkReceipt(requestId) }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginConfigActivity.kt	281	button	checkReceipt	plugin_check_operation_receipt	button(getString(R.string.plugin_check_operation_receipt, requestId)) { checkReceipt(requestId) }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginConfigActivity.kt	283	button	checkReceipt	plugin_refresh_config	"if (operation.state == ""succeeded"") button(getString(R.string.plugin_refresh_config)) { loadFiles() }"	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginConfigActivity.kt	303	button	renderPendingReceipts	plugin_check_operation_receipt	session.pendingReceipts.keys.forEach { id -> button(getString(R.string.plugin_check_operation_receipt, id)) { checkReceipt(id) } }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginConfigActivity.kt	312	MaterialButton	button		private fun button(label: String, action: () -> Unit): MaterialButton = MaterialButton(this).apply { text = label; isAllCaps = false; minHeight = dp(48); setOnClickListener { actio	declaration	—	—
+PluginConfigActivity.kt	312	setOnClickListener	button		private fun button(label: String, action: () -> Unit): MaterialButton = MaterialButton(this).apply { text = label; isAllCaps = false; minHeight = dp(48); setOnClickListener { actio	JVM	—	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	62	MaterialButton	onCreate	host_plugins_back	bar.addView(MaterialButton(this).apply { setText(R.string.host_plugins_back); setOnClickListener { finish() } })	declaration	PluginCopyRetirementTest	—
+PluginDetailsActivity.kt	62	setOnClickListener	onCreate	host_plugins_back	bar.addView(MaterialButton(this).apply { setText(R.string.host_plugins_back); setOnClickListener { finish() } })	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	111	button	load	host_plugin_disable,host_plugin_enable	button(if (selected.enabled) R.string.host_plugin_disable else R.string.host_plugin_enable) { confirmEnabled(!selected.enabled) }.isEnabled = canWrite(actor) && !busy	JVM	PluginCopyRetirementTest, SavedWritableControlsRoutingTest	—
+PluginDetailsActivity.kt	112	button	load	host_plugin_configuration	button(R.string.host_plugin_configuration) { if (isCurrent()) startActivity(destination.putOn(PluginConfigActivity.intent(this@PluginDetailsActivity, session.scope, pluginId),	JVM	PluginCopyRetirementTest, SavedWritableControlsRoutingTest	—
+PluginDetailsActivity.kt	114	button	load	plugin_unlink	button(R.string.plugin_unlink) { confirmUnlink() }.isEnabled = canWrite(actor) && !busy	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	115	button	load	plugin_uninstall	button(R.string.plugin_uninstall) { confirmUninstall() }.isEnabled = canWrite(actor) && !busy	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	129	button	load	plugin_open_pane	button(getString(R.string.plugin_open_pane, pane.title)) { openPane(pane.id, pane.placement) }.isEnabled = canWrite(actor) && !busy	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	133	button	load	plugin_focus_pane	button(getString(R.string.plugin_focus_pane, paneId)) { navigatePane(entrypoint, paneId, close = false) }.isEnabled = canWrite(actor) && !busy	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	134	button	load	plugin_close_pane	button(getString(R.string.plugin_close_pane, paneId)) { navigatePane(entrypoint, paneId, close = true) }.isEnabled = canWrite(actor) && !busy	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	157	button	actionRow	host_plugin_run_action	button(R.string.host_plugin_run_action) {	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	161	setNegativeButton	actionRow	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+PluginDetailsActivity.kt	162	setPositiveButton	actionRow	host_plugin_action_run	.setPositiveButton(R.string.host_plugin_action_run) { _, _ ->	JVM	—	ui.PluginCopyRetirementTest.respond
+PluginDetailsActivity.kt	236	setNegativeButton	confirmEnabled	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+PluginDetailsActivity.kt	237	setPositiveButton	confirmEnabled	host_plugin_confirm	.setPositiveButton(R.string.host_plugin_confirm) { _, _ ->	JVM	—	—
+PluginDetailsActivity.kt	258	setNegativeButton	confirmUninstall	cancel,plugin_remove	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_remove) { _, _ ->	dialog declaration	—	—
+PluginDetailsActivity.kt	258	setPositiveButton	confirmUninstall	cancel,plugin_remove	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_remove) { _, _ ->	JVM	—	ui.PluginCopyRetirementTest.respond
+PluginDetailsActivity.kt	310	setNegativeButton	confirmUnlink	cancel	.setNegativeButton(android.R.string.cancel, null)	dialog declaration	—	—
+PluginDetailsActivity.kt	311	setPositiveButton	confirmUnlink	plugin_unlink	.setPositiveButton(R.string.plugin_unlink) { _, _ ->	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.respond
+PluginDetailsActivity.kt	331	button	unlink	plugin_refresh_inventory	button(R.string.plugin_refresh_inventory) { load() }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	341	button	retainForReceipt	plugin_check_receipt	button(getString(R.string.plugin_check_receipt, requestId)) { checkReceipt(requestId) }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	346	button	renderPendingReceipts	plugin_check_receipt	session.pendingReceipts.keys.forEach { requestId -> button(getString(R.string.plugin_check_receipt, requestId)) { checkReceipt(requestId) } }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	363	button	checkReceipt	plugin_check_receipt	"if (state.state == ""running"" || state.state == ""pending"" || state.state == ""unknown"") button(getString(R.string.plugin_check_receipt, requestId)) { checkReceipt(requestId) }"	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	364	button	checkReceipt	plugin_refresh_plugin	button(R.string.plugin_refresh_plugin) { load() }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	380	MaterialButton	button		private fun button(label: Int, action: () -> Unit): MaterialButton = MaterialButton(this).apply { setText(label); isAllCaps = false; minHeight = dp(48); setOnClickListener { action	declaration	—	—
+PluginDetailsActivity.kt	380	setOnClickListener	button		private fun button(label: Int, action: () -> Unit): MaterialButton = MaterialButton(this).apply { setText(label); isAllCaps = false; minHeight = dp(48); setOnClickListener { action	JVM	—	ui.PluginCopyRetirementTest.tap
+PluginDetailsActivity.kt	381	MaterialButton	button		private fun button(label: String, action: () -> Unit): MaterialButton = MaterialButton(this).apply { text = label; isAllCaps = false; minHeight = dp(48); setOnClickListener { actio	declaration	—	—
+PluginDetailsActivity.kt	381	setOnClickListener	button		private fun button(label: String, action: () -> Unit): MaterialButton = MaterialButton(this).apply { text = label; isAllCaps = false; minHeight = dp(48); setOnClickListener { actio	JVM	—	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	49	MaterialButton	onCreate	host_plugins_back	bar.addView(MaterialButton(this).apply { setText(R.string.host_plugins_back); setOnClickListener { finish() } })	declaration	PluginCopyRetirementTest	—
+PluginsActivity.kt	49	setOnClickListener	onCreate	host_plugins_back	bar.addView(MaterialButton(this).apply { setText(R.string.host_plugins_back); setOnClickListener { finish() } })	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	84	button	load	plugin_install_from_github	button(getString(R.string.plugin_install_from_github)) { promptInstall() }.isEnabled = canWrite(actor)	JVM	PluginCopyRetirementTest, SavedWritableControlsRoutingTest	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	85	button	load	plugin_link_managed	button(getString(R.string.plugin_link_managed)) { chooseLink() }.isEnabled = canWrite(actor)	JVM	PluginCopyRetirementTest, SavedWritableControlsRoutingTest	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	90	button	load	host_plugins_disabled	"button(""${plugin.name} · ${plugin.version}${if (plugin.enabled) """" else "" · ${getString(R.string.host_plugins_disabled)}""}"") {"	JVM	SavedWritableControlsRoutingTest	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	108	EditText	promptInstall	plugin_github_owner	val owner = EditText(this).apply { hint = getString(R.string.plugin_github_owner); setSingleLine(true) }	declaration	—	—
+PluginsActivity.kt	109	EditText	promptInstall	plugin_repository	val repo = EditText(this).apply { hint = getString(R.string.plugin_repository); setSingleLine(true) }	declaration	—	—
+PluginsActivity.kt	110	EditText	promptInstall	plugin_subdirectory_optional	val subdir = EditText(this).apply { hint = getString(R.string.plugin_subdirectory_optional); setSingleLine(true) }	declaration	—	—
+PluginsActivity.kt	111	EditText	promptInstall	plugin_revision_optional	val ref = EditText(this).apply { hint = getString(R.string.plugin_revision_optional); setSingleLine(true) }	declaration	—	—
+PluginsActivity.kt	116	setNegativeButton	promptInstall	cancel,plugin_review	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_review) { _, _ ->	dialog declaration	—	—
+PluginsActivity.kt	116	setPositiveButton	promptInstall	cancel,plugin_review	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_review) { _, _ ->	JVM	—	ui.PluginCopyRetirementTest.respond
+PluginsActivity.kt	130	setNegativeButton	promptInstall	cancel,plugin_install	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_install) { _, _ ->	dialog declaration	—	—
+PluginsActivity.kt	130	setPositiveButton	promptInstall	cancel,plugin_install	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_install) { _, _ ->	JVM	—	ui.PluginCopyRetirementTest.respond
+PluginsActivity.kt	167	setItems	chooseLink		".setItems(rows.map { ""${it.name} ${it.version} · ${it.pluginId}"" }.toTypedArray()) { _, index ->"	JVM	—	ui.PluginCopyRetirementTest.managedLinkRequiresSelectionAndPlanConfirmation
+PluginsActivity.kt	182	setNegativeButton	chooseLink	cancel,plugin_link	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_link) { _, _ ->	dialog declaration	—	—
+PluginsActivity.kt	182	setPositiveButton	chooseLink	cancel,plugin_link	.setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.plugin_link) { _, _ ->	JVM	—	ui.PluginCopyRetirementTest.respond
+PluginsActivity.kt	201	setNegativeButton	chooseLink	cancel	}.setNegativeButton(android.R.string.cancel, null).showOwned()	dialog declaration	—	—
+PluginsActivity.kt	207	button	retainForReceipt	plugin_check_receipt	button(getString(R.string.plugin_check_receipt, requestId)) { checkReceipt(requestId) }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	212	button	renderPendingReceipts	plugin_check_receipt	session.pendingReceipts.keys.forEach { requestId -> button(getString(R.string.plugin_check_receipt, requestId)) { checkReceipt(requestId) } }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	230	button	checkReceipt	plugin_check_receipt	"if (status.state == ""running"" || status.state == ""pending"" || status.state == ""unknown"") button(getString(R.string.plugin_check_receipt, requestId)) { checkReceipt(requestId) }"	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	231	button	checkReceipt	plugin_refresh_plugins	button(getString(R.string.plugin_refresh_plugins)) { load() }	JVM	PluginCopyRetirementTest	ui.PluginCopyRetirementTest.tap
+PluginsActivity.kt	248	MaterialButton	button		private fun button(label: String, action: () -> Unit): MaterialButton = MaterialButton(this).apply { text = label; isAllCaps = false; minHeight = dp(48); setOnClickListener { actio	declaration	—	—
+PluginsActivity.kt	248	setOnClickListener	button		private fun button(label: String, action: () -> Unit): MaterialButton = MaterialButton(this).apply { text = label; isAllCaps = false; minHeight = dp(48); setOnClickListener { actio	JVM	—	ui.PluginCopyRetirementTest.tap
+PrintedPathLinks.kt	181	ClickableSpan	stripServerRoot		private abstract class ConfirmedPathSpan : ClickableSpan()	JVM	—	ui.PrintedPathLinksTest.onlyExistenceConfirmedReferencesReceiveNativeClickSpans
+ProxySignInActivity.kt	55	EditText	onCreate	proxy_identity_profile	profile = EditText(this).apply { hint = getString(R.string.proxy_identity_profile); minLines = 4; maxLines = 10; isSaveEnabled = false; filters = arrayOf(android.text.InputFilter.L	declaration	—	—
+ProxySignInActivity.kt	56	Button	onCreate	proxy_identity_import	import = Button(this).apply { text = getString(R.string.proxy_identity_import); minHeight = dp(48) }	declaration	—	—
+ProxySignInActivity.kt	57	Button	onCreate	proxy_identity_sign_in	signIn = Button(this).apply { text = getString(R.string.proxy_identity_sign_in); minHeight = dp(48) }	declaration	—	—
+ProxySignInActivity.kt	58	Button	onCreate	proxy_identity_copy_key	val copyKey = Button(this).apply { text = getString(R.string.proxy_identity_copy_key); minHeight = dp(48) }	declaration	OwnedProxyRetirementJoinTest, ProxySignInActivityTest	—
+ProxySignInActivity.kt	59	setOnClickListener	onCreate		copyKey.setOnClickListener {	JVM	—	ui.ProxySignInActivityTest.copyKeyPlacesOnlyTheCurrentDeviceThumbprintOnTheClipboard
+ProxySignInActivity.kt	82	setOnClickListener	onCreate		import.setOnClickListener {	JVM	—	—
+ProxySignInActivity.kt	96	setPositiveButton	onCreate	proxy_identity_import	.setPositiveButton(R.string.proxy_identity_import) { _, _ ->	JVM	—	—
+ProxySignInActivity.kt	104	setNegativeButton	onCreate	cancel	}.setNegativeButton(android.R.string.cancel, null).create().also { dialog ->	dialog declaration	—	—
+ProxySignInActivity.kt	109	setOnClickListener	onCreate		signIn.setOnClickListener { runIdentity { actor, admitted -> coordinator.begin(actor, admitted) } }	JVM	—	—
+RetentionSettingsSection.kt	46	button	bind		val button = button(title) { perform { store.chooseRetention(value) } }	JVM	—	—
+RetentionSettingsSection.kt	55	button	bind	offline_clear_reads	panel.addView(button(R.string.offline_clear_reads) { perform(store::clearReads) })	JVM	SettingsActivityTest	ui.SettingsActivityTest.phoneMaintenanceActionsStayLocalAndLegacyDiscardRequiresConfirmation
+RetentionSettingsSection.kt	57	MaterialSwitch	bind		drafts = MaterialSwitch(activity).apply {	declaration	—	—
+RetentionSettingsSection.kt	61	setOnCheckedChangeListener	bind		setOnCheckedChangeListener { _, enabled -> if (!updating) perform {	JVM	—	—
+RetentionSettingsSection.kt	66	button	bind	offline_clear_drafts	panel.addView(button(R.string.offline_clear_drafts) { perform(preferences::clearRetainedDrafts) })	JVM	SettingsActivityTest	ui.SettingsActivityTest.phoneMaintenanceActionsStayLocalAndLegacyDiscardRequiresConfirmation
+RetentionSettingsSection.kt	68	button	bind	offline_migrate_drafts	panel.addView(button(R.string.offline_migrate_drafts) {	JVM	SettingsActivityTest	ui.SettingsActivityTest.phoneMaintenanceActionsStayLocalAndLegacyDiscardRequiresConfirmation
+RetentionSettingsSection.kt	77	button	bind	offline_discard_legacy	panel.addView(button(R.string.offline_discard_legacy) {	JVM	SettingsActivityTest	ui.SettingsActivityTest.phoneMaintenanceActionsStayLocalAndLegacyDiscardRequiresConfirmation
+RetentionSettingsSection.kt	81	button	bind	offline_discard_legacy	content.addView(button(R.string.offline_discard_legacy) { sheet.dismiss(); perform(preferences::discardLegacyDrafts) })	JVM	SettingsActivityTest	ui.SettingsActivityTest.phoneMaintenanceActionsStayLocalAndLegacyDiscardRequiresConfirmation
+RetentionSettingsSection.kt	117	MaterialButton	button		private fun button(id: Int, click: () -> Unit): MaterialButton = MaterialButton(activity).apply {	declaration	—	—
+RetentionSettingsSection.kt	120	setOnClickListener	button		setOnClickListener { click() }	JVM	—	—
+SavedServerRemovalConfirmation.kt	31	setNegativeButton	show	ms030_keep_server	.setNegativeButton(R.string.ms030_keep_server) { _, _ -> onKeep() }	JVM	—	—
+SavedServerRemovalConfirmation.kt	32	setPositiveButton	show	ms030_remove_locally	.setPositiveButton(R.string.ms030_remove_locally) { _, _ ->	JVM	ServerRemovalManagementCompositionTest	—
+ServerPairingActivity.kt	268	MaterialButton	showUncertaintyReview		body.addView(MaterialButton(this).apply {	declaration	—	—
+ServerPairingActivity.kt	271	setOnClickListener	showUncertaintyReview		setOnClickListener {	JVM	—	—
+ServerPairingActivity.kt	292	MaterialButton	showUncertaintyReview		body.addView(MaterialButton(this).apply {	declaration	—	—
+ServerPairingActivity.kt	295	setOnClickListener	showUncertaintyReview		setOnClickListener { if (isCurrentReview(root, epoch)) finish() }	JVM	—	ui.ServerPairingFormTest.uncertaintyReviewAcknowledgmentIsExactRootEpochAndMarkerFenced
+ServerPairingActivity.kt	333	MaterialButton	showUnavailable		root.addView(MaterialButton(this).apply {	declaration	—	—
+ServerPairingActivity.kt	335	setOnClickListener	showUnavailable		setOnClickListener { finish() }	JVM	—	ui.ServerPairingFormTest.assertUnavailableRoute
+ServerPairingForm.kt	167	field	close	server_pairing_friendly_name	private val name = field(R.string.server_pairing_friendly_name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, limits.maxFriendlyNameCharacters).apply { tag =	declaration	—	—
+ServerPairingForm.kt	168	field	close	server_pairing_url_hint	"private val origin = field(R.string.server_pairing_url_hint, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI, limits.maxOriginCharacters).apply { tag = ""server-origi"	declaration	—	—
+ServerPairingForm.kt	169	field	close	server_pairing_device_label	private val label = field(R.string.server_pairing_device_label, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, limits.maxDeviceLabelCharacters).apply { tag =	declaration	—	—
+ServerPairingForm.kt	179	MaterialButton	close		"private val primary = MaterialButton(context).apply { tag = ""submit"" }"	declaration	—	—
+ServerPairingForm.kt	180	MaterialButton	close		"private val cancelButton = MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { tag = ""cancel"" }"	declaration	—	—
+ServerPairingForm.kt	518	setOnClickListener	bindPrimaryAction		primary.setOnClickListener { submit(boundTicket, boundEpoch) }	JVM+emulator	—	—
+ServerPairingForm.kt	532	setOnClickListener	bindCancelAction		cancelButton.setOnClickListener {	emulator	—	—
+ServerPairingForm.kt	537	setOnClickListener	bindCancelAction		} else cancelButton.setOnClickListener { cancelFlow(stamp) }	JVM	—	—
+ServerPairingForm.kt	543	setOnClickListener	bindExistingAction		existingButton?.setOnClickListener {	JVM	—	—
+ServerPairingForm.kt	552	setOnClickListener	bindRecoveryAction		recoveryButton?.setOnClickListener {	JVM	—	—
+ServerPairingForm.kt	579	addTextChangedListener	afterTextChanged		editText.addTextChangedListener(watcher)	JVM	—	ui.ServerPairingFormTest.fill
+ServerPairingForm.kt	582	EditText	field		private fun field(hintRes: Int, type: Int, maxChars: Int) = EditText(context).apply {	declaration	—	—
+ServerPairingForm.kt	679	MaterialButton	ensureExistingButton		private fun ensureExistingButton() = existingButton ?: MaterialButton(context).also {	declaration	—	—
+ServerPairingForm.kt	685	MaterialButton	ensureRecoveryButton		private fun ensureRecoveryButton() = recoveryButton ?: MaterialButton(context).also {	declaration	—	—
+ServerPickerManagement.kt	257	button	render	ms029_retry	list.addView(button(R.string.ms029_retry, epoch) { refreshCapture(epoch, list, manage) }, fullWidth())	JVM	ServerManagementCompositionTest	ui.ServerManagementCompositionTest.nativeRenameColorPauseAndReorderPreserveBothCredentialsAndOriginalActor
+ServerPickerManagement.kt	296	button	renderPicker	ms029_add_server	list.addView(button(R.string.ms029_add_server, epoch) {	JVM	ServerManagementCompositionTest	ui.ServerManagementCompositionTest.nativeRenameColorPauseAndReorderPreserveBothCredentialsAndOriginalActor
+ServerPickerManagement.kt	305	button	renderPicker	ms029_manage_servers	list.addView(button(R.string.ms029_manage_servers, epoch) { openPresentation(manage = true) }, fullWidth())	JVM	MainPairingReturnRoutingTest	—
+ServerPickerManagement.kt	358	button	renderManagement	ms029_rename	row.addView(button(R.string.ms029_rename, epoch, contextLabel) { rename(record, epoch) })	JVM	MainPairingReturnRoutingTest, ServerManagementCompositionTest	—
+ServerPickerManagement.kt	359	button	renderManagement	ms029_color	row.addView(button(R.string.ms029_color, epoch, contextLabel) { chooseColor(record, epoch) })	JVM	ServerManagementCompositionTest	—
+ServerPickerManagement.kt	360	button	renderManagement	ms029_repair	row.addView(button(R.string.ms029_repair, epoch, contextLabel) {	JVM	MainPairingReturnRoutingTest, SettingsControlCopyRetirementTest	—
+ServerPickerManagement.kt	366	button	renderManagement	ms030_remove_locally	row.addView(button(R.string.ms030_remove_locally, epoch, contextLabel) {	JVM	ServerRemovalManagementCompositionTest	—
+ServerPickerManagement.kt	371	button	renderManagement		row.addView(button(	declaration	—	—
+ServerPickerManagement.kt	386	button	renderManagement	ms029_move_up	row.addView(button(R.string.ms029_move_up, epoch, contextLabel) {	JVM	ServerManagementCompositionTest	ui.ServerManagementCompositionTest.nativeRenameColorPauseAndReorderPreserveBothCredentialsAndOriginalActor
+ServerPickerManagement.kt	389	button	renderManagement	ms029_move_down	row.addView(button(R.string.ms029_move_down, epoch, contextLabel) {	JVM	ServerManagementCompositionTest	—
+ServerPickerManagement.kt	406	button	renderPendingRemovals	ms030_retry_cleanup	list.addView(button(R.string.ms030_retry_cleanup, epoch, label) {	JVM	ServerRemovalManagementCompositionTest	—
+ServerPickerManagement.kt	490	EditText	rename		val input = EditText(context).apply {	declaration	—	—
+ServerPickerManagement.kt	505	setNegativeButton	rename	ms029_cancel	.setNegativeButton(R.string.ms029_cancel, null)	dialog declaration	—	—
+ServerPickerManagement.kt	506	setPositiveButton	rename	ms029_save	.setPositiveButton(R.string.ms029_save, null)	dialog declaration	—	—
+ServerPickerManagement.kt	511	setOnClickListener	rename		dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {	JVM	—	—
+ServerPickerManagement.kt	537	setItems	chooseColor		.setItems(labels) { _, which ->	JVM	—	—
+ServerPickerManagement.kt	545	setNegativeButton	chooseColor	ms029_cancel	.setNegativeButton(R.string.ms029_cancel, null)	dialog declaration	—	—
+ServerPickerManagement.kt	716	setOnClickListener	action		setOnClickListener { onClick() }	JVM	—	—
+ServerPickerManagement.kt	719	MaterialButton	button		private fun button(label: Int, epoch: Long, contextLabel: String? = null, onClick: () -> Unit) = MaterialButton(context).apply {	declaration	—	—
+ServerPickerManagement.kt	725	setOnClickListener	button		setOnClickListener { if (isLivePresentation(epoch)) onClick() }	JVM	—	—
+SettingsActivity.kt	93	setOnClickListener	onCreate	settingsBackButton	binding.settingsBackButton.setOnClickListener { returnToDashboard() }	JVM+emulator	—	—
+SettingsActivity.kt	100	setOnTypefaceSelectionInvalidated	setOnTypefaceSelectionInvalidated		it.setOnTypefaceSelectionInvalidated {	JVM	—	ui.SettingsActivityTest.invokeSuspend
+SettingsActivity.kt	129	MaterialButton	onCreate		com.google.android.material.button.MaterialButton(this).apply {	declaration	—	—
+SettingsActivity.kt	134	setOnClickListener	onCreate		setOnClickListener { startActivity(LinkImportActivity.intent(this@SettingsActivity)) }	JVM	—	ui.SettingsActivityTest.savedSettingsActionsRetainTheServerOnlyForServerDestinations
+SettingsActivity.kt	138	MaterialButton	onCreate		com.google.android.material.button.MaterialButton(this).apply {	declaration	—	—
+SettingsActivity.kt	142	setOnClickListener	onCreate		setOnClickListener {	JVM	—	ui.SettingsActivityTest.savedSettingsActionsRetainTheServerOnlyForServerDestinations
+SettingsActivity.kt	155	MaterialButton	onCreate		com.google.android.material.button.MaterialButton(this).apply {	declaration	—	—
+SettingsActivity.kt	158	setOnClickListener	onCreate		setOnClickListener { startActivity(Intent(this@SettingsActivity, AndroidAppUpdatesActivity::class.java)) }	JVM	—	ui.SettingsActivityTest.savedSettingsActionsRetainTheServerOnlyForServerDestinations
+SettingsActivity.kt	162	MaterialButton	onCreate		com.google.android.material.button.MaterialButton(this).apply {	declaration	—	—
+SettingsActivity.kt	165	setOnClickListener	onCreate		setOnClickListener { startActivity(destination.putOn(Intent(this@SettingsActivity, NativeNotificationsActivity::class.java),	JVM	—	ui.SettingsActivityTest.savedSettingsActionsRetainTheServerOnlyForServerDestinations
+SettingsActivity.kt	174	setOnCheckedChangeListener	onCreate	hapticsSwitch	binding.hapticsSwitch.setOnCheckedChangeListener { _, checked ->	JVM	—	—
+SettingsActivity.kt	180	setOnClickListener	onCreate	disconnectButton	binding.disconnectButton.setOnClickListener { confirmDisconnect() }	JVM+emulator	—	—
+SettingsActivity.kt	181	setOnClickListener	onCreate	settingsLicensesButton	binding.settingsLicensesButton.setOnClickListener {	JVM	—	—
+SettingsActivity.kt	184	setOnClickListener	onCreate	root,settings_agent_catalog_button	binding.root.findViewById<View>(R.id.settings_agent_catalog_button)?.setOnClickListener {	JVM	SettingsActivityTest	ui.SettingsActivityTest.savedSettingsActionsRetainTheServerOnlyForServerDestinations
+SettingsActivity.kt	188	setOnClickListener	onCreate	root,settings_diagnostics_send_button	binding.root.findViewById<View>(R.id.settings_diagnostics_send_button)?.setOnClickListener {	JVM	SettingsActivityTest	—
+SettingsActivity.kt	286	selectOperatorTypeface	selectOperatorTypeface		private fun selectOperatorTypeface(row: OperatorFontRow) {	JVM	—	ui.SettingsActivityTest.invokeSuspend
+SettingsActivity.kt	402	MaterialButton	phoneUpdatesButton		private fun phoneUpdatesButton(): View = com.google.android.material.button.MaterialButton(this).apply {	declaration	—	—
+SettingsActivity.kt	406	setOnClickListener	phoneUpdatesButton		setOnClickListener { startActivity(Intent(this@SettingsActivity, AndroidAppUpdatesActivity::class.java)) }	JVM	—	ui.SettingsActivityTest.phoneMaintenanceActionsStayLocalAndLegacyDiscardRequiresConfirmation
+SettingsActivity.kt	417	addOnButtonCheckedListener	bindAppearance		themeToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->	JVM	—	ui.SettingsActivityTest.controlsReflectAndPersistDevicePreferences
+SettingsActivity.kt	483	MaterialButton	confirmDisconnect		addView(com.google.android.material.button.MaterialButton(this@SettingsActivity).apply {	declaration	—	—
+SettingsActivity.kt	490	setOnClickListener	confirmDisconnect		setOnClickListener {	JVM	—	—
+SettingsActivity.kt	514	registerForActivityResult	diagnosticsChooser		private val diagnosticsChooser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {	JVM	—	ui.SettingsActivityTest.sendDiagnosticsButtonOpensAConfirmSheetNamingSensitiveContent
+SettingsActivity.kt	527	MaterialButton	confirmSendDiagnostics		addView(com.google.android.material.button.MaterialButton(this@SettingsActivity).apply {	declaration	—	—
+SettingsActivity.kt	530	setOnClickListener	confirmSendDiagnostics		setOnClickListener {	JVM	—	ui.SettingsActivityTest.sendDiagnosticsButtonOpensAConfirmSheetNamingSensitiveContent
+SettingsLocalPreferences.kt	42	switchCard	bindBehavior		handsFreeCard = switchCard(	declaration	—	—
+SettingsLocalPreferences.kt	54	switchCard	bindBehavior		(switchCard(	declaration	—	—
+SettingsLocalPreferences.kt	64	MaterialButton	bindBehavior		MaterialButton(activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+SettingsLocalPreferences.kt	135	MaterialButton	terminalCard		addView(MaterialButton(activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+SettingsLocalPreferences.kt	138	setOnClickListener	terminalCard		setOnClickListener { showTypefaceChoices() }	JVM	—	—
+SettingsLocalPreferences.kt	150	stepperRow	terminalCard		card.addView(stepperRow(	declaration	—	—
+SettingsLocalPreferences.kt	161	stepperRow	terminalCard		card.addView(stepperRow(	declaration	—	—
+SettingsLocalPreferences.kt	182	MaterialButton	entry		entries.addView(MaterialButton(activity, null, android.R.attr.borderlessButtonStyle).apply {	declaration	—	—
+SettingsLocalPreferences.kt	187	setOnClickListener	entry		setOnClickListener {	JVM	—	—
+SettingsLocalPreferences.kt	259	MaterialSwitch	switchCard		row.addView(MaterialSwitch(activity).apply {	declaration	—	—
+SettingsLocalPreferences.kt	263	setOnCheckedChangeListener	switchCard		setOnCheckedChangeListener { _, value -> onChange(value) }	JVM+emulator	—	—
+SettingsLocalPreferences.kt	300	smallButton	render	symbol_minus,settings_decrease	minus = smallButton(decreaseId, text(R.string.symbol_minus), text(R.string.settings_decrease, label)) {	emulator	—	—
+SettingsLocalPreferences.kt	304	smallButton	render	symbol_plus,settings_increase	plus = smallButton(increaseId, text(R.string.symbol_plus), text(R.string.settings_increase, label)) {	emulator	—	—
+SettingsLocalPreferences.kt	361	MaterialButton	smallButton		MaterialButton(activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+SettingsLocalPreferences.kt	368	setOnClickListener	smallButton		setOnClickListener { action() }	emulator	—	—
+SettingsServerControls.kt	224	navigationCard	bind		parent.addView(navigationCard(	declaration	—	—
+SettingsServerControls.kt	259	navigationCard	bind		packCard = navigationCard(	declaration	—	—
+SettingsServerControls.kt	394	switchRow	addNotifyRows		card.addView(switchRow(id, label, checked ?: false, prefs != null) { next ->	emulator	—	—
+SettingsServerControls.kt	441	MaterialButton	renderCacheWatchList		row.addView(MaterialButton(activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+SettingsServerControls.kt	446	setOnClickListener	renderCacheWatchList		setOnClickListener {	JVM	—	—
+SettingsServerControls.kt	459	actionButton	renderCacheWatchList		row.addView(actionButton(	declaration	—	—
+SettingsServerControls.kt	498	actionButton	renderSnooze	settings_snooze_resume	actions.addView(actionButton(R.id.settings_snooze_resume, text(R.string.settings_snooze_resume)) {	JVM	NativeInteractionTest, PhysicalNativePushAcceptanceTest, SettingsActivityTest	ui.SettingsActivityTest.snoozeDurationsAndResumeUseTheSameServerAndRefreshTheControls
+SettingsServerControls.kt	507	actionButton	renderSnooze		actions.addView(actionButton(id, label) {	JVM	—	ui.SettingsActivityTest.snoozeDurationsAndResumeUseTheSameServerAndRefreshTheControls
+SettingsServerControls.kt	531	actionButton	ensurePairingCard	settings_pair_button,ms029_repair	it.addView(actionButton(R.id.settings_pair_button, text(R.string.ms029_repair), primary = true) {	JVM	MainChildOwnerHandoffTest, MainPairingReturnRoutingTest, SettingsActivityTest, SettingsControlCopyRetirementTest, SettingsServerControlsTest	—
+SettingsServerControls.kt	575	deviceRow	renderDevices		list.addView(deviceRow(device, writesAllowed))	declaration	—	—
+SettingsServerControls.kt	634	actionButton	renderChoice	settings_cancel	controls.addView(actionButton(View.generateViewId(), text(R.string.settings_cancel)) { renderChoice(false) })	emulator	NativeInteractionTest	—
+SettingsServerControls.kt	635	actionButton	renderChoice		controls.addView(actionButton(View.generateViewId(), text(	declaration	—	—
+SettingsServerControls.kt	639	actionButton	renderChoice		controls.addView(actionButton(	declaration	—	—
+SettingsServerControls.kt	715	setOnClickListener	navigationCard		setOnClickListener {	JVM+emulator	—	—
+SettingsServerControls.kt	793	MaterialSwitch	switchRow		row.addView(mutationGate.register(MaterialSwitch(activity).apply {	declaration	—	—
+SettingsServerControls.kt	799	setOnCheckedChangeListener	switchRow		setOnCheckedChangeListener { button, _ ->	emulator	—	—
+SettingsServerControls.kt	857	MaterialButton	actionButton		if (primary) MaterialButton(activity)	declaration	—	—
+SettingsServerControls.kt	858	MaterialButton	actionButton		else MaterialButton(activity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)	declaration	—	—
+SettingsServerControls.kt	864	setOnClickListener	actionButton		setOnClickListener { if (!mutationGate.busy && presentationCurrent()) action() }	JVM+emulator	—	—
+SpaceActivity.kt	116	setOnClickListener	onCreate	filesButton	binding.filesButton.setOnClickListener {	JVM	—	ui.SpaceControlCoverageTest.filesAndWorkspaceMetadataControlsOpenTheirScopedDestinations
+SpaceActivity.kt	123	setOnClickListener	onCreate	backButton	binding.backButton.setOnClickListener { returnToDashboard() }	JVM+emulator	—	—
+SpaceActivity.kt	124	setOnClickListener	onCreate	changesButton	binding.changesButton.setOnClickListener {	JVM	—	ui.SpaceControlCoverageTest.filesAndWorkspaceMetadataControlsOpenTheirScopedDestinations
+SpaceActivity.kt	130	setOnClickListener	onCreate	metadataButton	binding.metadataButton.setOnClickListener {	JVM	—	ui.SpaceControlCoverageTest.filesAndWorkspaceMetadataControlsOpenTheirScopedDestinations
+SpaceActivity.kt	134	setOnClickListener	onCreate	settingsButton	binding.settingsButton.setOnClickListener { startActivity(destination.putOn(Intent(this, SettingsActivity::class.java),	JVM+emulator	—	—
+SpaceActivity.kt	136	setOnClickListener	onCreate	newWorkflowButton	binding.newWorkflowButton.setOnClickListener { startActivity(destination.putOn(NewActivity.intent(this, scope),	JVM	—	—
+SpaceActivity.kt	140	setOnRefreshListener	onCreate	swipeRefresh	binding.swipeRefresh.setOnRefreshListener { viewModel.refresh() }	JVM	—	ui.SpaceControlCoverageTest.tabActionsRequireARealSelectionAndConfirmBeforeClosing
+SpaceActivity.kt	253	setOnClickListener	render		spaceReadOnlyBanner.setOnClickListener(	JVM	—	ui.SpaceControlCoverageTest.unpairedBannerOpensDeviceSettingsAndPairedRefusalIsInformational
+SpaceActivity.kt	322	setOnLongClickListener	current		chip.setOnLongClickListener {	JVM	—	ui.SpaceControlCoverageTest.tabActionsRequireARealSelectionAndConfirmBeforeClosing
+SpaceActivity.kt	339	addButton	current	new_tab,space_add_tab	addView(addButton(R.string.new_tab, R.string.space_add_tab, creatingTab) { if (current()) showNewTab() }, stripParams(4))	emulator	NativeInteractionTest, SpaceActivityTest, SpaceControlCoverageTest	—
+SpaceActivity.kt	342	addButton	current	new_space,space_add_space	addView(addButton(R.string.new_space, R.string.space_add_space, creatingSpace) { if (current()) showNewWorkspace() }, stripParams(8))	JVM	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, PhysicalWorktreeRecipeAcceptanceTest, SpaceActivityTest, SpaceControlCoverageTest	ui.SpaceControlCoverageTest.tabActionsRequireARealSelectionAndConfirmBeforeClosing
+SpaceActivity.kt	390	setOnClickListener	tabChip		setOnClickListener { onClick() }	JVM	—	ui.SpaceControlCoverageTest.tabActionsRequireARealSelectionAndConfirmBeforeClosing
+SpaceActivity.kt	468	setOnClickListener	addButton		setOnClickListener { action() }	emulator	—	—
+SpaceActivity.kt	500	textField	showNewWorkspace	space_label_optional	val label = textField(R.string.space_label_optional)	declaration	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, SpaceControlCoverageTest	—
+SpaceActivity.kt	501	textField	showNewWorkspace	space_directory_optional	val cwd = textField(R.string.space_directory_optional)	declaration	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, SpaceControlCoverageTest, WorktreeUiAuthorityTest	—
+SpaceActivity.kt	522	sheetActionButton	showNewWorkspace	action_create	body.addView(sheetActionButton(getString(R.string.action_create)) {	JVM	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, PhysicalWorktreeRecipeAcceptanceTest, SpaceControlCoverageTest, WorktreeUiAuthorityTest	—
+SpaceActivity.kt	580	sheetActionButton	showTabActions		SpaceTabAction.RENAME -> body.addView(sheetActionButton(getString(choice.labelRes)) {	JVM	—	ui.SpaceControlCoverageTest.tabActionsRequireARealSelectionAndConfirmBeforeClosing
+SpaceActivity.kt	584	closeTabButton	showTabActions		SpaceTabAction.CLOSE -> body.addView(closeTabButton(dialog, tab), matchRow(top = 4))	declaration	—	—
+SpaceActivity.kt	595	textField	showRenameTab	tab_label_hint	val label = textField(R.string.tab_label_hint).apply {	declaration	—	—
+SpaceActivity.kt	599	sheetActionButton	showRenameTab	tab_action_rename	val save = sheetActionButton(getString(R.string.tab_action_rename)) {	JVM	PaneTabStripActivityTest, PhysicalStockOrganizationAcceptanceTest, SpaceControlCoverageTest	ui.SpaceControlCoverageTest.tabActionsRequireARealSelectionAndConfirmBeforeClosing
+SpaceActivity.kt	613	MaterialButton	closeTabButton		private fun closeTabButton(dialog: CollieBottomSheetDialog, tab: TabSummary): MaterialButton {	declaration	—	—
+SpaceActivity.kt	615	sheetActionButton	closeTabButton	tab_action_close	return sheetActionButton(getString(R.string.tab_action_close)) {	JVM	PaneTabStripActivityTest, PhysicalStockOrganizationAcceptanceTest, SpaceControlCoverageTest	ui.SpaceControlCoverageTest.tabActionsRequireARealSelectionAndConfirmBeforeClosing
+SpaceActivity.kt	635	MaterialButton	sheetActionButton		MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {	declaration	—	—
+SpaceActivity.kt	640	setOnClickListener	sheetActionButton		setOnClickListener { action() }	JVM	—	—
+SpaceActivity.kt	650	EditText	textField		private fun textField(@androidx.annotation.StringRes hintRes: Int) = EditText(this).apply {	declaration	—	—
+SpaceAdapter.kt	129	setOnClickListener	bind		root.setOnClickListener { onPane(pane) }	emulator	—	—
+TabTransferActivity.kt	121	button	onCreate	tab_transfer_new_tab	newTabButton = button(R.string.tab_transfer_new_tab) { chooseWorkspace() }	JVM	TabTransferActivityTest	ui.TabTransferActivityTest.checkRecovery
+TabTransferActivity.kt	122	button	onCreate	tab_transfer_new_workspace	newWorkspaceButton = button(R.string.tab_transfer_new_workspace) { promptNewWorkspace() }	JVM	TabTransferActivityTest	ui.TabTransferActivityTest.checkFirstPlan
+TabTransferActivity.kt	237	button	render	tab_transfer_check_outcome	rows.addView(button(R.string.tab_transfer_check_outcome, disabled = busy || actor?.let(repository::isCurrent) != true) { checkOutcome() }, fullWidth())	JVM	TabTransferActivityTest	—
+TabTransferActivity.kt	240	button	render	tab_transfer_move_next	rows.addView(button(R.string.tab_transfer_move_next, disabled = busy || !flowSupported || actor?.let(repository::isCurrent) != true) { moveNext() }, fullWidth())	JVM	TabTransferActivityTest	ui.TabTransferActivityTest.checkRecovery
+TabTransferActivity.kt	255	setItems	chooseWorkspace		.setItems(choices.map { it.label }.toTypedArray()) { _, index -> startPlan(captured, buildJsonObject {	JVM	—	ui.TabTransferActivityTest.checkRecovery
+TabTransferActivity.kt	257	setNegativeButton	chooseWorkspace	cancel	}, generation) }.setNegativeButton(android.R.string.cancel, null).create()	dialog declaration	—	—
+TabTransferActivity.kt	267	EditText	promptNewWorkspace	tab_transfer_workspace_name	val input = EditText(this).apply { isSaveEnabled = false; importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO; hint = getString(R.string.tab_transfer_workspace_name); contentDesc	declaration	—	—
+TabTransferActivity.kt	269	setPositiveButton	promptNewWorkspace	ok	.setPositiveButton(android.R.string.ok) { _, _ ->	JVM	—	ui.TabTransferActivityTest.checkFirstPlan
+TabTransferActivity.kt	272	setNegativeButton	promptNewWorkspace	cancel	}.setNegativeButton(android.R.string.cancel, null).create()	dialog declaration	—	—
+TabTransferActivity.kt	420	setPositiveButton	confirmStep	tab_transfer_confirm_move	.setPositiveButton(R.string.tab_transfer_confirm_move) { _, _ ->	JVM	—	ui.TabTransferActivityTest.checkRecovery
+TabTransferActivity.kt	424	setNegativeButton	confirmStep	cancel	.setNegativeButton(android.R.string.cancel) { _, _ ->	JVM	—	ui.TabTransferActivityTest.checkRecovery
+TabTransferActivity.kt	628	MaterialButton	button		private fun button(label: Int, disabled: Boolean = false, action: () -> Unit) = MaterialButton(this).apply { text = getString(label); isEnabled = !disabled; minHeight = dp(48); set	declaration	—	—
+TabTransferActivity.kt	628	setOnClickListener	button		private fun button(label: Int, disabled: Boolean = false, action: () -> Unit) = MaterialButton(this).apply { text = getString(label); isEnabled = !disabled; minHeight = dp(48); set	JVM	—	—
+TerminalHorizontalScrollView.kt	65	onInterceptTouchEvent	onInterceptTouchEvent		override fun onInterceptTouchEvent(event: MotionEvent): Boolean =	JVM	—	ui.PaneActivityTest.scrollingAwayFreezesOutputAndReturningToTheBottomShowsTheNewestRevision
+TerminalHorizontalScrollView.kt	68	onTouchEvent	onTouchEvent		override fun onTouchEvent(event: MotionEvent): Boolean =	JVM	—	ui.TerminalHorizontalScrollViewTest.onlyTheUnwrappedMirrorAcceptsAndMovesWithAHorizontalDrag
+TerminalPresentation.kt	37	URLSpan	apply		linked.setSpan(URLSpan(link.href), link.start, link.endExclusive, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)	declaration	—	—
+TranscriptBodyView.kt	46	dispatchTouchEvent	dispatchTouchEvent		override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {	JVM	—	ui.TranscriptBodyViewTest.userTouchDispatchSuppressesAProgrammaticScrollJumpReport
+TranscriptBodyView.kt	94	MaterialButton	turnOf		private val loadOlder = MaterialButton(context).apply {	declaration	—	—
+TranscriptBodyView.kt	100	setOnClickListener	turnOf		setOnClickListener { onLoadOlder?.invoke() }	JVM	—	ui.TranscriptBodyViewTest.loadOlderButtonDispatchesOnlyWhileOlderTurnsExist
+TranscriptBodyView.kt	102	MaterialButton	turnOf		private val sendQueuedNow = MaterialButton(context).apply {	declaration	—	—
+TranscriptBodyView.kt	107	setOnClickListener	turnOf		setOnClickListener { boundSendNow?.let { onSendQueuedNow?.invoke(it) } }	JVM	—	—
+UpdatesActivity.kt	230	outlinedButton	checkControl	updates_check_button,updates_check_now	checkButton = outlinedButton(R.id.updates_check_button, getString(R.string.updates_check_now)) { checkNow() }	emulator	NativeInteractionTest, PhysicalCacheAlertsAcceptanceTest	—
+UpdatesActivity.kt	258	MaterialButton	updateCard		preflightToggle = MaterialButton(	declaration	—	—
+UpdatesActivity.kt	266	setOnClickListener	updateCard		setOnClickListener {	JVM	—	ui.UpdatesActivityParityTest.preflightExpandsAndCollapsesAndMajorUpdateRequiresReview
+UpdatesActivity.kt	284	primaryButton	updateCard	updates_start_button,updates_update	start = primaryButton(R.id.updates_start_button, getString(R.string.updates_update)) { confirmRoutine() }	emulator	NativeInteractionTest, SettingsRoutesTest, UpdatesActivityParityTest	—
+UpdatesActivity.kt	286	outlinedButton	updateCard	updates_native_major_button,updates_native_major_placeholder	major = outlinedButton(R.id.updates_native_major_button, getString(R.string.updates_native_major_placeholder)) {	JVM	UpdatesActivityParityTest	ui.UpdatesActivityParityTest.preflightExpandsAndCollapsesAndMajorUpdateRequiresReview
+UpdatesActivity.kt	302	outlinedButton	updateCard	updates_native_offer_dismiss_button	"dismissOffer = outlinedButton(R.id.updates_native_offer_dismiss_button, """") {"	JVM	PhysicalCacheAlertsAcceptanceTest, PhysicalNativePushAcceptanceTest, UpdatesActivityParityTest	ui.UpdatesActivityParityTest.noticeButtonsDispatchTheExactScopeAndRemainAvailableAfterFailure
+UpdatesActivity.kt	306	outlinedButton	updateCard	updates_native_crew_dismiss_button	"dismissCrew = outlinedButton(R.id.updates_native_crew_dismiss_button, """") {"	JVM	UpdatesActivityParityTest	ui.UpdatesActivityParityTest.noticeButtonsDispatchTheExactScopeAndRemainAvailableAfterFailure
+UpdatesActivity.kt	310	outlinedButton	updateCard	updates_snooze_button,updates_native_dismiss	remind = outlinedButton(R.id.updates_snooze_button, getString(R.string.updates_native_dismiss)) { snooze() }	JVM	UpdatesActivityParityTest	—
+UpdatesActivity.kt	331	primaryButton	updateCard	updates_native_confirmation_confirm	"confirmationConfirm = primaryButton(R.id.updates_native_confirmation_confirm, """") {"	JVM+emulator	NativeInteractionTest, UpdatesActivityParityTest	—
+UpdatesActivity.kt	342	borderlessButton	updateCard		confirmationCancel = borderlessButton(	declaration	—	—
+UpdatesActivity.kt	594	borderlessButton	renderRun		runSection.addView(borderlessButton(	declaration	—	—
+UpdatesActivity.kt	610	outlinedButton	renderRun		runSection.addView(outlinedButton(	declaration	—	—
+UpdatesActivity.kt	877	ImageButton	header		addView(ImageButton(this@UpdatesActivity).apply {	declaration	—	—
+UpdatesActivity.kt	883	setOnClickListener	header		setOnClickListener {	JVM+emulator	—	—
+UpdatesActivity.kt	1019	MaterialButton	primaryButton		private fun primaryButton(id: Int, label: String, action: () -> Unit) = MaterialButton(this).apply {	declaration	—	—
+UpdatesActivity.kt	1032	setOnClickListener	primaryButton		setOnClickListener { action() }	JVM+emulator	—	—
+UpdatesActivity.kt	1035	MaterialButton	outlinedButton		private fun outlinedButton(id: Int, label: String, action: () -> Unit) = MaterialButton(	declaration	—	—
+UpdatesActivity.kt	1045	setOnClickListener	outlinedButton		setOnClickListener { action() }	JVM+emulator	—	—
+UpdatesActivity.kt	1048	MaterialButton	borderlessButton		private fun borderlessButton(id: Int, label: String, action: () -> Unit) = MaterialButton(	declaration	—	—
+UpdatesActivity.kt	1058	setOnClickListener	borderlessButton		setOnClickListener { action() }	JVM+emulator	—	—
+WaitsActivity.kt	29	Spinner	spinner		fun spinner(items: List<String>, field: Int, label: Int): Spinner = Spinner(context).apply { id = field; adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_it	declaration	—	—
+WaitsActivity.kt	30	EditText	edit		fun edit(field: Int, label: Int, maximum: Int): EditText = EditText(context).apply { id = field; hint = context.getString(label); contentDescription = context.getString(label); isS	declaration	—	—
+WaitsActivity.kt	39	Button	edit	agent_waits_cancel	content.addView(Button(context).apply { id = R.id.agent_waits_cancel; text = context.getString(R.string.agent_waits_cancel); isAllCaps = false; setOnClickListener { model.cancelWai	declaration	AgentAutomationActivityTest	—
+WaitsActivity.kt	39	setOnClickListener	edit	agent_waits_cancel	content.addView(Button(context).apply { id = R.id.agent_waits_cancel; text = context.getString(R.string.agent_waits_cancel); isAllCaps = false; setOnClickListener { model.cancelWai	JVM	AgentAutomationActivityTest	—
+WaitsActivity.kt	48	CheckBox	edit	agent_waits_regex	val regex = CheckBox(context).apply { id = R.id.agent_waits_regex; text = context.getString(R.string.agent_waits_regex); isSaveEnabled = false; content.addView(this) }	declaration	AgentAutomationActivityTest	—
+WaitsActivity.kt	51	Button	edit		content.addView(Button(context).apply {	declaration	—	—
+WaitsActivity.kt	53	setOnClickListener	edit		setOnClickListener {	JVM	—	—
+activity_changes.xml	16	ImageButton	layout	changes_back	'@string/navigate_back	layout	ChangesActivityTest	—
+activity_changes.xml	51	ImageButton	layout	changes_refresh	'@string/changes_refresh	layout	ChangesSourceNavigationTest	—
+activity_changes.xml	81	ScrollView	layout	changes_scroll		layout	—	—
+activity_files.xml	15	Button	layout	files_back	'@string/files_back	layout	FilesActivityTest, PhysicalStockWorkflowsAcceptanceTest	—
+activity_files.xml	18	HorizontalScrollView	layout			layout	—	—
+activity_files.xml	20	Button	layout	files_source	'@string/files_source	layout	FilesActivityTest, FilesCommittedIncarnationTest, FilesCustodyCopiesTest	—
+activity_files.xml	21	Button	layout	files_preview	'@string/files_preview	layout	FilesActivityTest, FilesCommittedIncarnationTest, FilesCustodyCopiesTest, FilesEncryptedRetirementTest	—
+activity_files.xml	27	CheckBox	layout	files_ignored	'@string/files_show_ignored	layout	FilesActivityTest	—
+activity_files.xml	31	HorizontalScrollView	layout			layout	—	—
+activity_files.xml	33	EditText	layout	files_find	'@string/files_find_hint	layout	FilesActivityTest, FilesEncryptedRetirementTest	—
+activity_files.xml	34	Button	layout	files_find_next	'@string/files_find_next	layout	FilesActivityTest	—
+activity_files.xml	37	HorizontalScrollView	layout			layout	—	—
+activity_files.xml	39	EditText	layout	files_line	'@string/files_line_hint	layout	FilesActivityTest	—
+activity_files.xml	40	Button	layout	files_go_line	'@string/files_go_line	layout	FilesActivityTest	—
+activity_files.xml	46	Button	layout	files_retry	'@string/files_retry	layout	FilesActivityTest, FilesEncryptedRetirementTest	—
+activity_files.xml	49	RecyclerView	layout	files_list		layout	FilesActivityTest, FilesCommittedIncarnationTest, FilesCustodyCopiesTest, PhysicalStockWorkflowsAcceptanceTest	—
+activity_files.xml	50	ScrollView	layout	files_source_scroll		layout	FilesActivityTest	—
+activity_history.xml	35	AppCompatImageButton	layout	history_back_button	'@string/history_back	layout	HistoryActivityTest	—
+activity_history.xml	85	LinearLayout	layout	history_header_actions_row		layout	HistoryActivityTest	—
+activity_history.xml	92	AppCompatImageButton	layout	history_find_open	'@string/history_find_open	layout	HistoryActivityTest, NativeInteractionTest, PhysicalVendorJournalAcceptanceTest	—
+activity_history.xml	110	AppCompatImageButton	layout	history_close	'@string/history_close	layout	HistoryActivityTest, PhysicalClaudeJournalImageAcceptanceTest	—
+activity_history.xml	147	EditText	layout	history_find_query	'@string/history_find_hint	layout	HistoryActivityTest, NativeInteractionTest, PhysicalVendorJournalAcceptanceTest	—
+activity_history.xml	167	LinearLayout	layout	history_header_find_actions_row		layout	HistoryActivityTest	—
+activity_history.xml	184	AppCompatImageButton	layout	history_find_previous	'@string/history_find_previous	layout	HistoryActivityTest, NativeInteractionTest, PhysicalVendorJournalAcceptanceTest	—
+activity_history.xml	193	AppCompatImageButton	layout	history_find_next	'@string/history_find_next	layout	HistoryActivityTest, NativeInteractionTest, PhysicalVendorJournalAcceptanceTest	—
+activity_history.xml	202	AppCompatImageButton	layout	history_find_close	'@string/history_find_close	layout	HistoryActivityTest, NativeInteractionTest, PhysicalVendorJournalAcceptanceTest	—
+activity_history.xml	220	ScrollView	layout	history_scroll		layout	HistoryActivityTest	—
+activity_history.xml	235	MaterialButton	layout	history_refresh	'@string/history_refresh	layout	HistoryActivityTest	—
+activity_history.xml	248	MaterialButton	layout	history_load_older	'@string/history_load_older	layout	HistoryActivityTest, PhysicalVendorJournalAcceptanceTest	—
+activity_history.xml	295	AppCompatImageButton	layout	history_previous_user	'@string/history_previous_user	layout	HistoryActivityTest	—
+activity_history.xml	310	AppCompatImageButton	layout	history_next_user	'@string/history_next_user	layout	HistoryActivityTest	—
+activity_licenses.xml	25	AppCompatImageButton	layout	licenses_back_button	'@string/settings_back	layout	SettingsActivityTest	—
+activity_licenses.xml	46	ScrollView	layout	licenses_scroll		layout	—	—
+activity_licenses.xml	52	TextView	layout	licenses_text		layout	LicensesActivityTest	—
+activity_main.xml	8	CollieMaxWidthScrollView	layout	setup_panel		layout	—	—
+activity_main.xml	54	ImageButton	layout	setup_settings_button	'@string/connection_settings	layout	ServerManagementCompositionTest, SettingsActivityTest	—
+activity_main.xml	87	MaterialButton	layout	saved_pairing_review_button	'@string/ms029_servers_title	layout	ServerManagementCompositionTest	—
+activity_main.xml	144	Button	layout	dashboard_connection_retry	'@string/dashboard_connection_retry	layout	DashboardShellActivityTest, WorktreeUiAuthorityTest	—
+activity_main.xml	156	ImageButton	layout	dashboard_connection_reload	'@string/dashboard_connection_reload	layout	DashboardShellActivityTest	—
+activity_main.xml	206	AppCompatButton	layout	dashboard_servers_button	'@string/ms029_servers_title	layout	DashboardShellActivityTest, ServerManagementCompositionTest	—
+activity_main.xml	212	AppCompatButton	layout	host_switcher	'@string/dashboard_host_switcher	layout	DashboardShellActivityTest, NativeInteractionTest, PhysicalClaudeJournalImageAcceptanceTest, PhysicalStockOrganizationAcceptanceTest, WorktreeUiAuthorityTest	—
+activity_main.xml	218	AppCompatButton	layout	session_switcher	'@string/dashboard_session_switcher	layout	DashboardShellActivityTest, NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest	—
+activity_main.xml	224	TextView	layout	dashboard_changes_button	'@string/changes_open_dashboard_accessibility	layout	ChangesActivityTest, DashboardShellActivityTest, SettingsActivityTest, WorktreeUiAuthorityTest	—
+activity_main.xml	238	MaterialButton	layout	new_workflow_button	'@string/new_title	layout	DashboardShellActivityTest, PhysicalLiveReadAcceptanceTest, PhysicalVendorJournalAcceptanceTest, SettingsActivityTest, SpaceActivityTest	—
+activity_main.xml	246	ImageButton	layout	settings_button	'@string/connection_settings	layout	DashboardShellActivityTest, MainChildOwnerHandoffTest, NativeInteractionTest, PhysicalNativeUsabilityAcceptanceTest, SettingsActivityTest	—
+activity_main.xml	254	LinearLayout	layout	dashboard_header_overflow_actions		layout	DashboardShellActivityTest	—
+activity_main.xml	268	TextView	layout	dashboard_organize_button	'@string/organization_open_accessibility	layout	DashboardShellActivityTest, SettingsActivityTest, WorktreeUiAuthorityTest	—
+activity_main.xml	283	TextView	layout	dashboard_machines_button	'@string/machines_open_dashboard_accessibility	layout	MachinesActivityTest, PhysicalCacheAlertsAcceptanceTest, PhysicalNativePushAcceptanceTest	—
+activity_main.xml	328	SwipeRefreshLayout	layout	swipe_refresh		layout	SpaceControlCoverageTest, WorktreeUiAuthorityTest	—
+activity_main.xml	336	RecyclerView	layout	pane_list		layout	NativeHttpsFixtureTest, PhysicalLiveReadAcceptanceTest, PhysicalOfflineAcceptanceTest, PhysicalPanePinsAcceptanceTest	—
+activity_main.xml	351	FrameLayout	layout	dashboard_idle_cover		layout	DashboardShellActivityTest	—
+activity_main.xml	406	MaterialButton	layout	dashboard_idle_resume	'@string/dashboard_idle_resume	layout	DashboardShellActivityTest	—
+activity_pane.xml	33	AppCompatImageButton	layout	back_button	'@string/pane_back	layout	NativeInteractionTest, PhysicalNativeUsabilityAcceptanceTest, SpaceActivityTest	—
+activity_pane.xml	106	TextView	layout	pane_context_chip		layout	PaneActivityTest	—
+activity_pane.xml	121	LinearLayout	layout	pane_header_actions_row		layout	PaneActivityTest	—
+activity_pane.xml	128	AppCompatButton	layout	files_button	'@string/files_open	layout	PaneActivityTest, PhysicalStockWorkflowsAcceptanceTest, SpaceControlCoverageTest	—
+activity_pane.xml	138	AppCompatImageButton	layout	refresh_button	'@string/pane_actions	layout	LayoutActivityHttpsTest, NativeInteractionTest, PaneActivityTest, PaneTabStripActivityTest, PhysicalAdmissionAcceptanceTest	—
+activity_pane.xml	161	HorizontalScrollView	layout	tab_scroll		layout	—	—
+activity_pane.xml	178	AppCompatButton	layout	new_tab_button	'@string/pane_new_tab	layout	PaneActivityTest, PaneTabStripActivityTest, PhysicalStockOrganizationAcceptanceTest	—
+activity_pane.xml	188	AppCompatButton	layout	hide_tabs_button	'@string/pane_hide_strips	layout	PaneTabStripActivityTest	—
+activity_pane.xml	198	HorizontalScrollView	layout	pane_scroll		layout	—	—
+activity_pane.xml	216	AppCompatButton	layout	show_tabs_button	'@string/pane_show_strips	layout	PaneActivityTest, PaneTabStripActivityTest, PhysicalStockOrganizationAcceptanceTest	—
+activity_pane.xml	236	EditText	layout	find_query	'@string/pane_find_hint	layout	NativeInteractionTest, PaneActivityTest, PhysicalStockWorkflowsAcceptanceTest	—
+activity_pane.xml	262	AppCompatButton	layout	find_previous	'@string/pane_find_previous	layout	PaneActivityTest	—
+activity_pane.xml	271	AppCompatButton	layout	find_next	'@string/pane_find_next	layout	PaneActivityTest	—
+activity_pane.xml	280	AppCompatButton	layout	find_close	'@string/pane_find_close	layout	PaneActivityTest, PhysicalStockWorkflowsAcceptanceTest	—
+activity_pane.xml	309	ScrollView	layout	terminal_scroll		layout	PaneActivityTest, PhysicalStockWorkflowsAcceptanceTest	—
+activity_pane.xml	321	MaterialButton	layout	pane_buffer_action		layout	PaneActivityTest, PhysicalStockWorkflowsAcceptanceTest	—
+activity_pane.xml	353	TerminalHorizontalScrollView	layout	terminal_horizontal_scroll		layout	NativeInteractionTest, PaneActivityTest	—
+activity_pane.xml	360	TextView	layout	terminal_text		layout	NativeInteractionTest, OfflineRetentionConsumerTest, PaneActivityTest, PaneLayoutTest, PhysicalLinkImportAcceptanceTest	—
+activity_pane.xml	423	MaterialButton	layout	body_mode_switch		layout	PaneActivityTest, PhysicalClaudeJournalImageAcceptanceTest, PhysicalOfflineAcceptanceTest, PhysicalVendorJournalAcceptanceTest	—
+activity_pane.xml	438	MaterialButton	layout	new_output_button		layout	PaneActivityTest, PhysicalLocalPreferencesAcceptanceTest	—
+activity_pane.xml	449	LinearLayout	layout	switcher_peek		layout	PaneActivityTest	—
+activity_pane.xml	474	TextView	layout	switcher_peek_title	'@string/pane_switcher_title	layout	—	—
+activity_pane.xml	489	ScrollView	layout			layout	—	—
+activity_pane.xml	500	LinearLayout	layout	switcher_peek_content		layout	—	—
+activity_pane.xml	509	ScrollView	layout	semantic_panel		layout	PaneActivityTest	—
+activity_pane.xml	550	LinearLayout	layout	semantic_actions		layout	PaneActivityTest	—
+activity_pane.xml	580	FrameLayout	layout	switcher_handle	'@string/pane_switcher_open	layout	NativeInteractionTest, PaneActivityTest, PaneComposerDeviceTest, PaneTabStripActivityTest, PhysicalNonSpeechMediaAcceptanceTest	—
+activity_pane.xml	622	MaterialButton	layout	pending_codex_dismiss	'@string/pane_codex_dismiss_preview	layout	PaneActivityTest	—
+activity_pane.xml	654	MaterialButton	layout	terminal_draft_take_over	'@string/pane_take_over	layout	PaneActivityTest	—
+activity_pane.xml	685	MaterialButton	layout	no_echo_type	'@string/pane_use_type	layout	PaneActivityTest	—
+activity_pane.xml	695	AppCompatButton	layout	no_echo_dismiss	'@string/pane_no_echo_dismiss	layout	PaneActivityTest	—
+activity_pane.xml	715	ScrollView	layout	key_row		layout	PaneActivityTest, PhysicalLocalPreferencesAcceptanceTest	—
+activity_pane.xml	732	MaterialButton	layout	escape_button	'@string/pane_key_escape	layout	NativeInteractionTest, PaneActivityTest	—
+activity_pane.xml	733	MaterialButton	layout	tab_button	'@string/pane_key_tab	layout	NativeInteractionTest	—
+activity_pane.xml	734	MaterialButton	layout	up_button	'@string/pane_key_up_description	layout	NativeInteractionTest	—
+activity_pane.xml	735	MaterialButton	layout	down_button	'@string/pane_key_down_description	layout	NativeInteractionTest	—
+activity_pane.xml	736	MaterialButton	layout	left_button	'@string/pane_key_left_description	layout	NativeInteractionTest	—
+activity_pane.xml	737	MaterialButton	layout	right_button	'@string/pane_key_right_description	layout	NativeInteractionTest	—
+activity_pane.xml	738	MaterialButton	layout	ctrl_c_button	'@string/pane_key_interrupt	layout	NativeInteractionTest, PaneActivityTest	—
+activity_pane.xml	739	MaterialButton	layout	space_button	'@string/pane_key_space	layout	NativeInteractionTest	—
+activity_pane.xml	740	MaterialButton	layout	enter_button	'@string/pane_key_enter	layout	NativeInteractionTest	—
+activity_pane.xml	744	LinearLayout	layout	quick_actions_container		layout	PaneActivityTest, PhysicalLocalPreferencesAcceptanceTest	—
+activity_pane.xml	762	AppCompatButton	layout	keys_mode_button	'@string/pane_mode_keys	layout	NativeInteractionTest, PaneActivityTest, PaneComposerDeviceTest, PhysicalLocalPreferencesAcceptanceTest	—
+activity_pane.xml	770	AppCompatButton	layout	type_mode_button	'@string/pane_mode_type	layout	NativeInteractionTest, PaneActivityTest, PaneComposerDeviceTest	—
+activity_pane.xml	778	AppCompatButton	layout	quick_mode_button	'@string/pane_mode_quick	layout	NativeInteractionTest, PaneActivityTest, PaneComposerDeviceTest, PhysicalLocalPreferencesAcceptanceTest	—
+activity_pane.xml	787	AppCompatButton	layout	agent_mode_button	'@string/pane_mode_agent	layout	NativeInteractionTest, PaneActivityTest, PaneComposerDeviceTest	—
+activity_pane.xml	812	DirectTypingEditText	layout	reply_input	'@string/pane_reply_hint	layout	HardeningUiDeviceTest, NativeInteractionTest, OfflineRetentionConsumerTest, PaneActivityTest, PhysicalAdmissionAcceptanceTest	—
+activity_pane.xml	835	AppCompatImageButton	layout	attach_image_button	'@string/pane_attach_image	layout	NativeInteractionTest, PaneActivityTest, PhysicalNonSpeechMediaAcceptanceTest	—
+activity_pane.xml	848	AppCompatImageButton	layout	speech_button	'@string/pane_record_speech	layout	NativeInteractionTest, PaneActivityTest	—
+activity_pane.xml	860	AppCompatImageButton	layout	send_button	'@string/pane_send	layout	NativeHttpsFixtureTest, NativeInteractionTest, PaneActivityTest, PhysicalAdmissionAcceptanceTest, PhysicalLocalPreferencesAcceptanceTest	—
+activity_pane.xml	884	Chip	layout	composer_attachment_chip		layout	PaneActivityTest, PaneAttachmentSavedCustodyTest, PhysicalNonSpeechMediaAcceptanceTest, PhysicalVendorJournalAcceptanceTest	—
+activity_settings.xml	24	AppCompatImageButton	layout	settings_back_button	'@string/settings_back	layout	NativeInteractionTest, PhysicalNativeUsabilityAcceptanceTest, SettingsActivityTest, SettingsRoutesTest	—
+activity_settings.xml	49	ScrollView	layout	settings_scroll		layout	SettingsActivityTest	—
+activity_settings.xml	120	MaterialButtonToggleGroup	layout	theme_toggle		layout	PhysicalNativeUsabilityAcceptanceTest, SettingsActivityTest	—
+activity_settings.xml	128	MaterialButton	layout	theme_system_button	'@string/settings_theme_system	layout	PhysicalNativeUsabilityAcceptanceTest, SettingsActivityTest	—
+activity_settings.xml	136	MaterialButton	layout	theme_light_button	'@string/settings_theme_light	layout	NativeInteractionTest, PhysicalNativeUsabilityAcceptanceTest, SettingsActivityTest	—
+activity_settings.xml	144	MaterialButton	layout	theme_dark_button	'@string/settings_theme_dark	layout	NativeInteractionTest, PhysicalNativeUsabilityAcceptanceTest, SettingsActivityTest	—
+activity_settings.xml	202	MaterialSwitch	layout	haptics_switch	'@string/settings_haptics_title	layout	SettingsActivityTest	—
+activity_settings.xml	337	MaterialButton	layout	disconnect_button	'@string/settings_disconnect	layout	NativeInteractionTest, PhysicalPairingAcceptanceTest, SavedReadActivityRoutingTest, SettingsActivityTest	—
+activity_settings.xml	341	MaterialButton	layout	settings_agent_catalog_button	'@string/agent_catalog_title	layout	SettingsActivityTest	—
+activity_settings.xml	350	MaterialButton	layout	settings_licenses_button	'@string/settings_licenses	layout	LicensesActivityTest, SettingsActivityTest	—
+activity_space.xml	25	ImageButton	layout	back_button	'@string/navigate_back	layout	NativeInteractionTest, PhysicalNativeUsabilityAcceptanceTest, SpaceActivityTest	—
+activity_space.xml	67	LinearLayout	layout	space_header_actions		layout	—	—
+activity_space.xml	75	TextView	layout	changes_button	'@string/changes_open_space_accessibility	layout	SpaceActivityTest, SpaceControlCoverageTest	—
+activity_space.xml	91	ImageButton	layout	new_workflow_button	'@string/new_title	layout	DashboardShellActivityTest, PhysicalLiveReadAcceptanceTest, PhysicalVendorJournalAcceptanceTest, SettingsActivityTest, SpaceActivityTest	—
+activity_space.xml	99	Button	layout	files_button	'@string/files_open	layout	PaneActivityTest, PhysicalStockWorkflowsAcceptanceTest, SpaceControlCoverageTest	—
+activity_space.xml	108	ImageButton	layout	metadata_button	'@string/workspace_metadata_open	layout	SpaceControlCoverageTest	—
+activity_space.xml	117	ImageButton	layout	settings_button	'@string/connection_settings	layout	DashboardShellActivityTest, MainChildOwnerHandoffTest, NativeInteractionTest, PhysicalNativeUsabilityAcceptanceTest, SettingsActivityTest	—
+activity_space.xml	158	HorizontalScrollView	layout	tabs_strip		layout	SpaceActivityTest	—
+activity_space.xml	169	LinearLayout	layout	tab_chips		layout	SpaceActivityTest, SpaceControlCoverageTest	—
+activity_space.xml	182	SwipeRefreshLayout	layout	swipe_refresh		layout	SpaceControlCoverageTest, WorktreeUiAuthorityTest	—
+activity_space.xml	192	RecyclerView	layout	space_list		layout	NativeInteractionTest	—
+item_dashboard_footer.xml	11	LinearLayout	layout	dashboard_pack_link	'@string/pack_footer_accessibility	layout	DashboardModelTest, PaneAdapterControlTest	—
+item_dashboard_launchers.xml	13	ImageButton	layout	launch_toggle	'@string/launch_title	layout	PaneAdapterControlTest	—
+item_dashboard_section.xml	13	ImageButton	layout	section_toggle		layout	DashboardShellActivityTest, PaneAdapterControlTest	—
+item_dashboard_section.xml	44	Button	layout	section_sort	'@string/recent_sort	layout	PaneAdapterControlTest	—
+item_dashboard_spaces.xml	13	ImageButton	layout	spaces_toggle	'@string/spaces_title	layout	—	—
+item_dashboard_spaces.xml	52	ImageButton	layout	new_space	'@string/new_space	layout	NativeInteractionTest, PhysicalStockOrganizationAcceptanceTest, PhysicalWorktreeRecipeAcceptanceTest, SpaceActivityTest, SpaceControlCoverageTest	—
+item_dashboard_spaces.xml	69	EditText	layout	space_filter	'@string/filter_spaces	layout	PaneAdapterControlTest	—
+item_pane.xml	2	LinearLayout	layout			layout	—	—
+item_space.xml	2	LinearLayout	layout			layout	—	—
+view_collie_bottom_sheet.xml	46	ImageButton	layout	collie_sheet_close	'@string/tab_action_close	layout	NativeInteractionTest, PhysicalWorktreeRecipeAcceptanceTest, VisualFoundationsTest	—
+view_collie_bottom_sheet.xml	62	NestedScrollView	layout			layout	—	—

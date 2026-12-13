@@ -609,10 +609,11 @@ internal class DashboardAdapter(
             launchToggle.setOnClickListener { onLaunchOpen(!item.open) }
             launcherRows.removeAllViews()
             launcherRows.isVisible = item.open
-            item.rows.takeIf { item.open }.orEmpty().chunked(2).forEach { pair ->
+            val columns = if (root.resources.configuration.fontScale >= 1.3f) 1 else 2
+            item.rows.takeIf { item.open }.orEmpty().chunked(columns).forEach { pair ->
                 val row = LinearLayout(root.context).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    weightSum = 2f
+                    weightSum = columns.toFloat()
                 }
                 pair.forEachIndexed { index, launcher ->
                 val pending = launcher.command in item.launching
@@ -635,12 +636,12 @@ internal class DashboardAdapter(
                     setOnClickListener { onLauncher(launcher) }
                 }
                     row.addView(button, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (index == 0) marginEnd = root.resources.getDimensionPixelSize(R.dimen.dashboard_card_gap) / 2
+                        if (columns == 2 && index == 0) marginEnd = root.resources.getDimensionPixelSize(R.dimen.dashboard_card_gap) / 2
                         if (index == 1) marginStart = root.resources.getDimensionPixelSize(R.dimen.dashboard_card_gap) / 2
                         bottomMargin = root.resources.getDimensionPixelSize(R.dimen.dashboard_card_gap)
                     })
                 }
-                if (pair.size == 1) row.addView(View(root.context), LinearLayout.LayoutParams(0, 1, 1f))
+                if (columns == 2 && pair.size == 1) row.addView(View(root.context), LinearLayout.LayoutParams(0, 1, 1f))
                 launcherRows.addView(row)
             }
         }

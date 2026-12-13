@@ -49,6 +49,47 @@ class NewActivityFlowTest {
 
     @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
 
+    @Test fun namedAgentPickerNavigatesToTheSelectedShellOnTheOriginalOwner() {
+        val scope = Scope(host = "builder", session = "review")
+        val f = fixture(scope, apiOverride = TestApi(true, true, agentAutomation = true))
+        try {
+            val activity = f.activity
+            activity.findViewById<View>(R.id.agent_new_existing_pane).performClick()
+            idleMain()
+            chooseDialogItem(1)
+            idleMain()
+            val route = requireNotNull(shadowOf(activity).nextStartedActivity)
+            assertEquals(AgentControlActivity::class.java.name, route.component?.className)
+            val destination = (ServerNavigationEnvelope.fromIntent(route) as NavigationDecodeResult.Valid).envelope
+            assertEquals(scope, destination.target.scope)
+            assertEquals(fixtureOwner!!.serverId, destination.serverId)
+            assertEquals("shell-b", destination.target.subjectId)
+            assertEquals(0, f.api.richLaunchCalls)
+        } finally { f.controller.pause().stop().destroy() }
+    }
+
+    @Test fun launchRoutesKeepSelectedScopeAndUnsupportedAgentControlExplainsWhy() {
+        val scope = Scope(host = "builder", session = "review")
+        val f = fixture(scope)
+        try {
+            val activity = f.activity
+            for ((label, mode) in listOf(R.string.new_run_one_off to LaunchRecipeActivity.MODE_RUN,
+                    R.string.new_manage_recipes to LaunchRecipeActivity.MODE_RECIPES)) {
+                button(activity, activity.getString(label)).performClick()
+                val route = requireNotNull(shadowOf(activity).nextStartedActivity)
+                assertEquals(LaunchRecipeActivity::class.java.name, route.component?.className)
+                assertEquals(mode, route.getStringExtra("mode"))
+                val destination = (ServerNavigationEnvelope.fromIntent(route) as NavigationDecodeResult.Valid).envelope
+                assertEquals(scope, destination.target.scope)
+                assertEquals(fixtureOwner!!.serverId, destination.serverId)
+            }
+            activity.findViewById<View>(R.id.agent_new_existing_pane).performClick()
+            idleMain()
+            assertTrue(texts(activity.window.decorView).contains(activity.getString(R.string.agent_control_unavailable)))
+            assertEquals(0, f.api.richLaunchCalls)
+        } finally { f.controller.pause().stop().destroy() }
+    }
+
     @Test
     fun selectingPeerAndSessionObtainsScopedAuthorityBeforeConfirmedRichLaunch() {
         val fixture = fixture(Scope())
@@ -238,6 +279,14 @@ class NewActivityFlowTest {
             assertTrue(texts(recreated.activity.window.decorView).contains(recreated.activity.getString(R.string.new_legacy_unknown_no_retry)))
             assertFalse(texts(recreated.activity.window.decorView).contains(recreated.activity.getString(R.string.new_retry_same_intent)))
             assertFalse(button(recreated.activity, recreated.activity.getString(R.string.new_start)).isEnabled)
+            val abandon = button(recreated.activity, recreated.activity.getString(R.string.new_abandon_intent))
+            abandon.performClick()
+            val confirmation = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+            confirmation.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+            idleMain()
+            assertEquals(View.GONE, abandon.visibility)
+            assertTrue(texts(recreated.activity.window.decorView).contains(recreated.activity.getString(R.string.new_intent_abandoned)))
+            assertEquals(1, recreated.api.legacyLaunchCalls)
         } finally {
             recreated.controller.destroy()
         }
@@ -277,6 +326,48 @@ class NewActivityFlowTest {
             assertFalse(button(denied.activity, denied.activity.getString(R.string.new_start)).isEnabled)
         } finally {
             denied.controller.destroy()
+        }
+    }
+
+    @Test
+    fun failedFolderRefreshRetiresOldStarActionsButKeepsTheManualFolder() {
+        val fixture = fixture(Scope(host = "builder", session = "review"))
+        try {
+            val activity = fixture.activity
+            val folder = field<android.widget.EditText>(activity, "cwd")
+            folder.setText("/srv/manual")
+            button(activity, activity.getString(R.string.folder_star))
+            fixture.api.folderFailure = ApiFailure.Network("offline")
+            fixture.controller.pause().stop().start().resume()
+            idleMain()
+            assertEquals("/srv/manual", folder.text.toString())
+            assertFalse(texts(activity.window.decorView).contains(activity.getString(R.string.folder_star)))
+            assertTrue(texts(activity.window.decorView).any { it.contains(activity.getString(R.string.folder_list_unavailable)) })
+            assertTrue(fixture.api.starScopes.isEmpty())
+        } finally {
+            fixture.controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun launcherRefreshFailureClearsPreviouslyLoadedChoicesAndKeepsLaunchDisabled() {
+        val fixture = fixture(Scope(host = "builder", session = "review"))
+        try {
+            val activity = fixture.activity
+            val launch = button(activity, activity.getString(R.string.new_start))
+            assertTrue(launch.isEnabled)
+
+            fixture.api.launcherFailure = ApiFailure.Network("offline")
+            fixture.controller.pause().stop().start().resume()
+            idleMain()
+
+            assertFalse(launch.isEnabled)
+            launch.performClick()
+            idleMain()
+            assertEquals(0, fixture.api.richLaunchCalls)
+            assertTrue(field<List<NewLaunchChoice>>(activity, "catalog").isEmpty())
+        } finally {
+            fixture.controller.pause().stop().destroy()
         }
     }
 
@@ -460,7 +551,7 @@ class NewActivityFlowTest {
         override fun decrypt(envelope: CipherEnvelope) = envelope.ciphertext.map { (it.toInt() xor 0x35).toByte() }.toByteArray()
     }
 
-    private class TestApi(private val authorized: Boolean, private val rich: Boolean) : CollieApi {
+    private class TestApi(private val authorized: Boolean, private val rich: Boolean, private val agentAutomation: Boolean = false) : CollieApi {
         val snapshotScopes = mutableListOf<Scope>()
         val richLaunchScopes = mutableListOf<Scope>()
         val richBodies = mutableListOf<String>()
@@ -471,6 +562,7 @@ class NewActivityFlowTest {
         var firstRichResponse: ApiResult<CreateResponse> = success()
         var legacyLaunchResponse: ApiResult<CreateResponse> = ApiResult.Failure(ApiFailure.Network("unused"))
         var starFailure: ApiFailure? = null
+        var folderFailure: ApiFailure? = null
         var launcherFailure: ApiFailure? = null
         var harnessByScope: Map<Scope, String> = emptyMap()
         var launcherGate: CompletableDeferred<Unit>? = null
@@ -483,7 +575,10 @@ class NewActivityFlowTest {
                 SnapshotResponse(
                     bridge = "fixture",
                     device = DeviceAuthorization(enforced = true, device = "phone", authorized = authorized),
-                    agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(),
+                    agents = emptyList(), shellPanes = if (agentAutomation) listOf("shell-a", "shell-b").map { id ->
+                        PaneSummary(id, "workspace", "Project", 1, "tab", "shell", AgentStatus.IDLE, "/repo", false,
+                            kind = "shell", host = scope.host, session = scope.session)
+                    } else emptyList(), workspaces = emptyList(), tabs = emptyList(),
                     sessions = listOf(SessionSummary("review", false, true, 0, 0, 0, "builder")),
                     servers = listOf(
                         ServerSummary("lead", "Lead", true, true, "crew", lastSeenAt = 1),
@@ -499,7 +594,8 @@ class NewActivityFlowTest {
         override suspend fun devices(connection: Connection): ApiResult<DevicesResponse> = error("unused")
         override suspend fun reply(connection: Connection, address: PaneAddress, text: String, submit: Boolean, expectedPrompt: String?): ApiResult<ActionResponse> = error("unused")
         override suspend fun keys(connection: Connection, address: PaneAddress, keys: List<String>, expectedPrompt: String?): ApiResult<ActionResponse> = error("unused")
-        override suspend fun config(connection: Connection, scope: Scope): ApiResult<BridgeConfigResponse> = ApiResult.Success(BridgeConfigResponse(receiptContextBound = true), 200)
+        override suspend fun config(connection: Connection, scope: Scope): ApiResult<BridgeConfigResponse> = ApiResult.Success(BridgeConfigResponse(receiptContextBound = true,
+            mux = MuxConfigResponse(capabilities = mapOf("agentAutomation" to agentAutomation))), 200)
         override suspend fun launchers(connection: Connection, scope: Scope): ApiResult<LaunchersResponse> {
             launcherGate?.await()
             launcherFailure?.let { return ApiResult.Failure(it) }
@@ -512,7 +608,7 @@ class NewActivityFlowTest {
             return ApiResult.Success(LaunchersResponse(legacy, "/home/builder", items = if (rich) items else null), 200)
         }
         override suspend fun folders(connection: Connection, scope: Scope): ApiResult<FoldersResponse> =
-            ApiResult.Success(FoldersResponse(listOf("/srv/recent"), emptyList(), "/home/builder"), 200)
+            folderFailure?.let { ApiResult.Failure(it) } ?: ApiResult.Success(FoldersResponse(listOf("/srv/recent"), emptyList(), "/home/builder"), 200)
         override suspend fun starFolder(connection: Connection, scope: Scope, folder: String, starred: Boolean): ApiResult<FoldersResponse> {
             starScopes += scope
             starFailure?.let { return ApiResult.Failure(it) }

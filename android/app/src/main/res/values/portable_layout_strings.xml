@@ -14,7 +14,8 @@
     <string name="portable_layout_effects">The host will start and replace these processes. Review the host preview before applying:
 
 %1$s</string>
-    <string name="portable_layout_path_hint">Split path: 0 follows first, 1 follows second</string>
+    <string name="portable_layout_path_hint">Split path: leave blank for the root, 0 follows first, 1 follows second</string>
+    <string name="portable_layout_root_path">root</string>
     <string name="portable_layout_ratio_confirm">Change split ratio</string>
     <string name="portable_layout_ratio_effects">Split path %1$s will use ratio %2$.3f. The path is read again before the one-shot change.</string>
     <string name="portable_layout_invalid">This layout or split ratio is malformed or outside the supported bounds.</string>

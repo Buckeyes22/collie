@@ -149,7 +149,7 @@ class DashboardActivity : AppCompatActivity() {
         }
         importPairingParent = savedInstanceState?.getBoolean(STATE_IMPORT_PAIRING_PARENT, false) == true
         if (importPairingParent && !intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION)) {
-            setContentView(android.widget.TextView(this).apply {
+            setSafeContentView(android.widget.TextView(this).apply {
                 setText(R.string.link_import_opening_pairing)
                 setPadding(24, 24, 24, 24)
             })
@@ -201,7 +201,9 @@ class DashboardActivity : AppCompatActivity() {
         }
         // Restoring an ownerless task never borrows a default selected by another task.
         if (savedInstanceState != null && !intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION)) {
-            showStartupLocalScreen(R.string.startup_servers_choose)
+            val empty = runCatching { app.container.serverRegistry.capture().records.isEmpty() }.getOrNull()
+            if (empty == null) showStartupLocalScreen(R.string.startup_storage_recovery_title, recovery = true)
+            else showStartupLocalScreen(if (empty) R.string.startup_servers_onboarding else R.string.startup_servers_choose)
             return
         }
         // Default-home presentation comes only from the durable navigation seed. Explicit task
@@ -209,14 +211,15 @@ class DashboardActivity : AppCompatActivity() {
         if (app.container.startupState is com.lateapex.collie.data.StartupMigrationState.Ready &&
             !intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION) && intent.data == null) {
             val navigation = runCatching { app.container.dashboardNavigation.capture() }.getOrNull()
-            val selected = navigation?.selection as? com.lateapex.collie.domain.DashboardSelection.OneServer
-            val record = selected?.let { app.container.serverRegistry.find(it.serverId) }
-            if (navigation == null || navigation.initializationId == null) {
+            val servers = runCatching { app.container.serverRegistry.capture() }.getOrNull()
+            if (navigation?.initializationId == null || servers == null) {
                 showStartupLocalScreen(R.string.startup_storage_recovery_title, recovery = true)
                 return
             }
+            val selected = navigation.selection as? DashboardSelection.OneServer
+            val record = selected?.let { servers.find(it.serverId) }
             if (selected == null || record == null) {
-                showStartupLocalScreen(if (app.container.serverRegistry.capture().records.isEmpty())
+                showStartupLocalScreen(if (servers.records.isEmpty())
                     R.string.startup_servers_onboarding else R.string.startup_servers_choose)
                 if (selected != null) reconcileRemovedSelection(navigation, selected.serverId)
                 return
@@ -262,6 +265,7 @@ class DashboardActivity : AppCompatActivity() {
         setContentView(binding.root)
         binding.root.applyAppTypeface()
         window.applySafeContentInsets(binding.root)
+        configureResponsiveDashboardHeader()
         serverHeaderObserver = runCatching { app.container.serverRegistry.observe { capture ->
             val selectedId = destination.serverId
             val label = selectedId?.let { capture.find(it)?.savedServer?.friendlyName }
@@ -387,11 +391,12 @@ class DashboardActivity : AppCompatActivity() {
                     }
                 }
             })
+        } else {
+            content.addView(MaterialButton(this).apply {
+                setText(R.string.ms029_servers_title)
+                setOnClickListener { openServerPicker() }
+            })
         }
-        content.addView(MaterialButton(this).apply {
-            setText(R.string.ms029_servers_title)
-            setOnClickListener { openServerPicker() }
-        })
         content.addView(MaterialButton(this).apply {
             setText(R.string.startup_storage_recovery_settings)
             setOnClickListener { startActivity(Intent(this@DashboardActivity, SettingsActivity::class.java)) }
@@ -400,7 +405,42 @@ class DashboardActivity : AppCompatActivity() {
             setText(R.string.startup_storage_recovery_updates)
             setOnClickListener { startActivity(Intent(this@DashboardActivity, AndroidAppUpdatesActivity::class.java)) }
         })
-        setContentView(content)
+        setSafeContentView(ScrollView(this).apply { addView(content) })
+    }
+
+    internal fun configureResponsiveDashboardHeader(
+        widthDp: Int = resources.configuration.screenWidthDp,
+        fontScale: Float = resources.configuration.fontScale,
+    ) {
+        if (widthDp <= 0 || (widthDp > 480 && fontScale < 1.5f)) return
+        val header = findViewById<android.widget.LinearLayout>(R.id.dashboard_header_row) ?: return
+        val actions = findViewById<android.widget.LinearLayout>(R.id.dashboard_header_overflow_actions) ?: return
+        val touchHeight = resources.getDimensionPixelSize(R.dimen.collie_touch_target)
+        // A scrolling strip can hide the machine or session entirely. Keep the server
+        // beside the title and let the optional selectors collapse when both are gone.
+        if (binding.hostSwitcher.parent === header) {
+            val selectors = android.widget.LinearLayout(this).apply { gravity = android.view.Gravity.END }
+            listOf(binding.hostSwitcher, binding.sessionSwitcher).forEach {
+                header.removeView(it)
+                selectors.addView(it)
+            }
+            val parent = header.parent as android.view.ViewGroup
+            parent.addView(selectors, parent.indexOfChild(header) + 1, android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = (8 * resources.displayMetrics.density).toInt() })
+        }
+        listOf(binding.dashboardChangesButton, binding.newWorkflowButton, binding.settingsButton).forEachIndexed { index, control ->
+            if (control.parent === header) header.removeView(control)
+            if (control.parent == null) {
+                actions.addView(control, android.widget.LinearLayout.LayoutParams(
+                    if (control === binding.settingsButton) touchHeight else android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    touchHeight,
+                ).apply { if (index > 0) marginStart = (4 * resources.displayMetrics.density).toInt() })
+            }
+            control.minimumHeight = touchHeight
+        }
+        actions.visibility = View.VISIBLE
     }
 
     private fun reconcileRemovedSelection(navigation: DashboardNavigationCapture, missingServerId: ServerId) {
@@ -612,6 +652,7 @@ class DashboardActivity : AppCompatActivity() {
         serverPicker?.close()
         val app = application as CollieApplication
         val container = app.container
+        if (!container.savedServerManagementEnabled) return
         val registry = container.serverRegistry
         val navigation = container.dashboardNavigation
         val controller = DashboardSelectionController(navigation, registry)
@@ -1616,8 +1657,8 @@ class DashboardActivity : AppCompatActivity() {
                         folderResponse = result.value
                         folderPicker.render(folderResponse, cwd.valueOrNull(), repository.writesAllowed(scope))
                     }
-                    is ApiResult.Failure -> if (lease.current()) viewModel.report(MainViewModel.describe(resources, result.error))
-                    is ApiResult.NotModified -> Unit
+                    is ApiResult.Failure -> if (lease.current()) folderPicker.showStarFailure(folder, result.error)
+                    is ApiResult.NotModified -> if (lease.current()) folderPicker.showStarFailure(folder)
                 }
             }
         })
@@ -1818,8 +1859,8 @@ class DashboardActivity : AppCompatActivity() {
                         folderResponse = result.value
                         folderPicker.render(folderResponse, folderParent?.valueOrNull(), repository.writesAllowed(scope))
                     }
-                    is ApiResult.Failure -> if (lease.current()) viewModel.report(MainViewModel.describe(resources, result.error))
-                    is ApiResult.NotModified -> Unit
+                    is ApiResult.Failure -> if (lease.current()) folderPicker.showStarFailure(folder, result.error)
+                    is ApiResult.NotModified -> if (lease.current()) folderPicker.showStarFailure(folder)
                 }
             }
         })

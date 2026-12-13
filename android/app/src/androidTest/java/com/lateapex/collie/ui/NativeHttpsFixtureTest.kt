@@ -72,7 +72,7 @@ class NativeHttpsFixtureTest {
             val resultData = try {
                 onView(withTagValue(equalTo("server-name"))).perform(replaceText("Owned HTTPS fixture"), closeSoftKeyboard())
                 onView(withTagValue(equalTo("server-origin"))).perform(replaceText(origin.value), closeSoftKeyboard())
-                onView(withTagValue(equalTo("device-label"))).perform(replaceText("Owned HTTPS phone"), closeSoftKeyboard())
+                onView(withTagValue(equalTo("device-label"))).perform(replaceText(fixtureDeviceLabel("Owned HTTPS phone")), closeSoftKeyboard())
                 onView(withTagValue(equalTo("pairing-code"))).perform(replaceText(code), closeSoftKeyboard())
                 onView(withTagValue(equalTo("submit"))).perform(scrollTo(), click())
                 awaitNativePairingDone()
@@ -154,7 +154,9 @@ class NativeHttpsFixtureTest {
                 ActivityScenario.launch<PaneActivity>(paneIntent).use { scenario ->
                     val deadline = android.os.SystemClock.uptimeMillis() + 15_000L
                     var visible = false
-                    while (!visible && android.os.SystemClock.uptimeMillis() < deadline) {
+                    // Pane text and the authorizing snapshot arrive independently.
+                    var writable = false
+                    while ((!visible || !writable) && android.os.SystemClock.uptimeMillis() < deadline) {
                         Thread.sleep(100)
                         scenario.onActivity { activity ->
                             fun walk(view: android.view.View): Boolean {
@@ -163,6 +165,7 @@ class NativeHttpsFixtureTest {
                                 return false
                             }
                             visible = walk(activity.window.decorView)
+                            writable = activity.findViewById<android.view.View>(R.id.send_button)?.isEnabled == true
                         }
                     }
                     assertTrue("Actual mounted HTTPS pane read did not render for ${host ?: "lead"}", visible)

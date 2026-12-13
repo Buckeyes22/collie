@@ -1,0 +1,148 @@
+Test class	Method	55-case run	Focused check	Follow-up 55-case run on API 36	Other follow-up groups on API 36	Interrupted API 36 run	Before keyboard wait	Focused passes after keyboard wait	After keyboard wait	Focused recipe checks	Reused installation at capacity	API 36 final	API 37 final	Disposition
+AgentIconsDeviceTest	opencodeBlockMarkPaintsItsThreeOfficialColoursOnDevice	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+AndroidKeystoreConnectionStoreTest	androidKeystoreRoundTripLeavesNoPlaintextAndCanBeWiped	—	—	—	—	—	—	—	—	—	—	Passed	Passed	Passed
+AndroidKeystoreConnectionStoreTest	retainedContentUsesRealKeystoreAndColdScopedExpiryAndRetirementWithoutTouchingPairing	—	—	—	—	—	—	—	—	—	—	Passed	Passed	Passed
+HardeningUiDeviceTest	paneDraftSurvivesRealOrientationChange	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+HardeningUiDeviceTest	scaledPackFormationDrawsAndUsesShiftedTouchAndAccessibilityBounds	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+HardeningUiDeviceTest	settingsDraftControlsRemainTouchReachableAtTwoHundredPercentSystemFont	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+HardeningUiDeviceTest	setupActionsKeepFullLabelsVisibleAtTwoHundredPercentSystemFont	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+LaunchIntentStoreInstrumentedTest	encryptedPendingIntentSurvivesStoreRecreationAsUnknown	—	—	—	—	—	—	—	—	—	—	—	Passed	Passed
+NativeHttpsFixtureTest	actualMountedHttpsPairingPaneAndDashboardUseProductionNativeTransport	—	—	—	Passed	—	—	—	—	—	—	Passed	Passed	Passed
+NativeInteractionTest	claudePromptSelectionSendsItsBoundChoiceAndBlocksFreeTyping	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	codexComposerSendsWithItsVisiblePromptBinding	Passed	—	Passed	—	Failed	Failed	3	Passed	—	Passed	Passed	—	Passed
+NativeInteractionTest	codexComposingTextReplacesThePrefixBeforeSendingOnce	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	commandPaletteSearchSelectsAndSendsTheChosenCommand	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	createWorktreeSendsTheEnteredBranch	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	dashboardSettingsAndBackNavigateThroughVisibleButtons	Passed	Passed	Passed	—	Passed	Passed	—	Passed	—	Passed	Passed	—	Passed
+NativeInteractionTest	dashboardSpacePaneAndBackButtonsFormAWorkingRoute	Passed	Passed	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	digitAndFunctionKeysCanBeReachedAndSent	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	directTypingControlChordPreservesModifier	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	directTypingSendsCharactersSpaceBackspaceAndEnterInOrder	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	disconnectCanBeCancelledThenConfirmedWithoutTouchingStoredCredentials	Failed	Passed	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	everyPrimaryNamedKeyReachesTheTransport	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	gboardKeysReachDirectTyping	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	historySearchNextPreviousAndCloseWork	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	hostPickerChangesTheRequestedScope	Failed	Passed	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	invalidOriginIsExplainedWithoutLeavingSetup	Passed	—	Passed	—	Failed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	keysDrawerArrowReachesTransportExactlyOnce	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	launcherRowCreatesOnceAndOpensItsPane	Passed	Passed	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	modifierInputKeepsItsKeyboardConnectionAcrossPolling	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	networkFailureKeepsTheMirrorAndRecoversWithoutWrites	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	newSpaceFormSubmitsItsLabelAndDirectory	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	newSpaceLongFolderListScrollsToFullyVisibleCreateAndSubmitsOnce	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	newTabCreatesOnceAndOpensItsPane	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	notificationSnoozeAndResumeReachTheServer	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	notificationSwitchSendsItsNewValue	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	openWorktreeWaitsForConfirmation	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	packNodeOpensDetailsAndCloseReturnsToFormation	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	pairingFormConnectsAndEnablesTheDashboard	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	paneActionsOpenAndCloseThroughTouch	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	paneFindSearchAndBackRestoreComposer	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	paneRenameUpdatesTheChosenPaneAndVisibleTitle	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	photoPickerCancelReturnsWithoutLosingTheDraft	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	pollingStopsInBackgroundAndResumesWithoutDuplicatingAReply	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	quickReplySendsExactlyOnce	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	readOnlyPaneKeepsNavigationButDisablesTypingAndKeys	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	rejectedReplyKeepsTheDraftAndShowsTheFailure	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	retiredRunConfirmationCannotDispatchItsReviewedCommand	Passed	—	Passed	—	Passed	Passed	—	Passed	Passed	Failed	Passed	—	Passed
+NativeInteractionTest	revokeDeviceRequiresConfirmationAndTargetsTheChosenLabel	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	sessionPickerChangesTheRequestedScope	Passed	Passed	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	settingsBehaviorAndDraftControlsPersistTheirChoices	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	settingsLinksOpenUpdatesAndPackAndTheirBackButtonsWork	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	settingsPairFormUsesTheEnteredCodeAndLabel	Passed	—	Passed	—	Failed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	settingsTerminalSizeButtonsChangeAndRestoreTheValue	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	showInTerminalOnlyRunsAfterItsExplicitTap	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	spaceSettingsAndReturnAreReachable	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Passed	Passed	—	Passed
+NativeInteractionTest	speechRecordingReturnsATranscriptForReviewWithoutSending	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	stagedKeyQueueRequiresDiscardConfirmationAndNeverSurvivesReopen	Passed	—	Passed	—	Interrupted	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	swipeUpOpensSwitcherAndCloseReturnsToPane	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	tapOpensSwitcherAndBackDismisses	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	tapToTypeOpensTheSoftKeyboard	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	themeButtonsRecreateTheScreenWithTheChosenTheme	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	typedReplyAndSendReachTransportExactlyOnce	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	updatesCheckCancelAndConfirmHaveDistinctEffects	Passed	—	Passed	—	Passed	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeInteractionTest	visibleRunRecoveryReloadsWithoutReplayThenRetriesTheOriginalBody	Passed	—	Passed	—	Passed	Passed	—	Failed	Passed	Failed	Passed	—	Passed
+NativeInteractionTest	wideTablePansHorizontallyInsideTheWrappingMirror	Passed	—	Passed	—	—	Passed	—	Passed	—	Failed	Passed	—	Passed
+NativeLaunchSmokeTest	launcherWithUnsupportedPayloadShowsPhoneLocalSurfaceWithoutWebContent	—	—	—	Passed	—	—	—	—	—	—	Passed	Passed	Passed
+OperatorFontDeviceTest	officialWoff2LoadsWithNativeFontBuilder	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+PaneComposerDeviceTest	everyComposerDoorIsWiredAndDisplayOpensInFlow	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+PhysicalAdmissionAcceptanceTest	actualNativeLinksRejectForeignMalformedAndOutsideMountTargetsWithoutChangingOwner	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalAdmissionAcceptanceTest	actualProcessRestartKeepsRetiredProfileAndRequiresNativePairingRepair	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalAdmissionAcceptanceTest	holdForNormalParentRevocationThenNativeReadRefusalRetiresOnlyOwnedCredential	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCacheAlertsAcceptanceTest	liveCacheContextShowsRealSourceModelAndDecreasingCountdown	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCacheAlertsAcceptanceTest	liveCacheWatchPersistsRequestedNativeToggle	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCacheAlertsAcceptanceTest	liveCrewMemoryAlertRuleCreateThroughNativeUi	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCacheAlertsAcceptanceTest	liveCrewMemoryAlertRuleRemoveThroughNativeUi	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCacheAlertsAcceptanceTest	liveMachineAlertRulePersistsRequestedNativeAction	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCacheAlertsAcceptanceTest	liveMachineChartUsesRealSamplesAndUnavailableMemberShowsHonestGaps	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCacheAlertsAcceptanceTest	liveServerUpdateDismissalPersistsExactOfferAcrossReopen	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCacheAlertsAcceptanceTest	liveServerUpdatesNativeCheckShowsGenuineReleaseWithoutInstalling	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalClaudeJournalImageAcceptanceTest	actualClaudeInputImageProjectsAndRendersThroughScopedNativeHistory	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalClaudeJournalImageAcceptanceTest	heldRealClaudeImageHistoryCannotPublishAfterNativeHostSwitchOrPairingRevocation	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCrewAcceptanceTest	nativeConfirmedTakeoverRecordsCustodyWithoutAssumingRestart	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCrewAcceptanceTest	nativePackReadsAndRefreshesActualStandbyState	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalCrewAcceptanceTest	verifyServingNewLeadAfterParentRestartThroughNormalRefresh	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalDurableControlsAcceptanceTest	holdExistingAbortCustodyForExternalProcessDeath	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalDurableControlsAcceptanceTest	nativeIdleSendSteersWorkingTurnThenStopsWithoutReplayAfterRecreation	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalDurableControlsAcceptanceTest	resolveExistingAbortAfterActualProcessDeathWithoutReplay	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLaunchAcceptanceTest	holdNativeLaunchForExternalProcessDeath	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLaunchAcceptanceTest	nativeConfiguredLaunchCreatesExactlyOnePaneAcrossActivityRecreation	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLaunchAcceptanceTest	recoverSavedLaunchAfterActualProcessDeath	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLinkImportAcceptanceTest	pasteShareOrQrNavigationRequiresContinueAndReadsTheExactPane	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLinkImportAcceptanceTest	qrPairingImportOnlyPairsAfterExplicitOperatorAction	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLiveReadAcceptanceTest	configuredDurableOriginAnswersSendsReadsContextAndHistoryWithoutReplayingAfterRecreation	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLiveReadAcceptanceTest	configuredOriginRendersAtLeastOneLivePane	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLiveReadAcceptanceTest	diagnoseCurrentDurablePromptContextReadOnly	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLiveReadAcceptanceTest	nativeNewTriageStarterCreatesOneActualDurablePane	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLocalPreferencesAcceptanceTest	nativeQuickReplyAndSingleKeyPresetStayOnTheOwnedShellAndKeepComposerLocal	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLocalPreferencesAcceptanceTest	nativeSettingsSizesSurviveActivityRecreationAndReopenedSettings	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalLocalPreferencesAcceptanceTest	zenIsAnExplicitTransientPaneActionAndComposerDrawerCanCloseWithoutSending	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativePushAcceptanceTest	liveDeliveredNotificationHasPrivateCustodyAndNormalTapOpensExactPane	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativePushAcceptanceTest	liveDisableRetiresEnrollmentThroughNativeUi	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativePushAcceptanceTest	liveEnableEnrollsThroughNativeUiAndRealNtfyDistributor	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativePushAcceptanceTest	liveFreshNativeNotificationUiReportsActualAndroidRefusal	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativePushAcceptanceTest	liveNativeNotificationPreferencePersistsExactToggle	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativePushAcceptanceTest	liveNativeNotificationSnoozePersistsRequestedAction	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativePushAcceptanceTest	liveRealPipelineReplaysPreserveWatermarkAndLeaveNoNativeAlert	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativePushCryptoDeviceTest	productionVerifierAcceptsExternalEd25519StandardVectorAndRejectsTampering	—	—	—	—	—	—	—	—	—	—	Passed	—	Passed
+PhysicalNativeUsabilityAcceptanceTest	enabledTalkBackCanOpenSettingsAndReturnFromTheLivePane	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNativeUsabilityAcceptanceTest	nativeThemeChoicesAndLargeTextKeepComposerUsableAboveThePhysicalIme	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNonSpeechMediaAcceptanceTest	liveDocumentsUiCancelPreservesUnsentDraftAndMakesNoUploadOrTerminalSubmission	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNonSpeechMediaAcceptanceTest	liveDocumentsUiPendingUploadCannotCrossNativePaneSwitch	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalNonSpeechMediaAcceptanceTest	liveDocumentsUiUploadAcknowledgesExactFixtureWithoutTerminalSubmission	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalOfflineAcceptanceTest	selectedOfflineChatPhaseUsesRealNativeUiAndCurrentPair	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalOfflineAcceptanceTest	selectedOfflinePhaseUsesRealNativeUiAndCurrentPair	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalOperatorTypefaceAcceptanceTest	actualSettingsSelectionLoadsPersistsAndRestoresTheAdmittedOperatorFont	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalPairingAcceptanceTest	disconnectDisposableAppThroughNativeSettings	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalPairingAcceptanceTest	pairDisposableAppThroughNativeForm	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalPanePinsAcceptanceTest	nativePinUnpinPersistsThroughDashboardSwitcherAndActivityRecreation	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockOrganizationAcceptanceTest	nativeCreateBesideKeepsFocusUntilShowInTerminalAndClosesOnlyItsOwnTab	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockOrganizationAcceptanceTest	nativeCrewGoneSessionRefusesRetainedPaneWithoutPrimaryRedirect	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockOrganizationAcceptanceTest	nativeDashboardSelectsRealCrewHostAndNamedSessionAcrossReopen	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockOrganizationAcceptanceTest	nativeDisposableWorkspaceCreateRenameClosePreservesOriginalCensus	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockOrganizationAcceptanceTest	nativeFolderPickerSelectsRecentAndRestoresFixtureFavouriteState	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockWorkflowsAcceptanceTest	liveChangesLastCommitReadsOwnedHeadAndItsCommittedFileDiff	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockWorkflowsAcceptanceTest	liveChangesOpensListedHarmlessDiffAndCurrentSourceHandoff	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockWorkflowsAcceptanceTest	liveFilesOpensListedUnicodeSourceAndLoadsTheActualRaster	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockWorkflowsAcceptanceTest	liveLoadOlderScrollbackPreservesTheVisibleMirrorLine	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockWorkflowsAcceptanceTest	liveMirrorCopiesSelectedTextAndOpensOnlyConfirmedFileReadOnly	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockWorkflowsAcceptanceTest	liveMirrorMasksHarmlessSyntheticPasswordWithoutChangingItsOwner	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockWorkflowsAcceptanceTest	liveMirrorOpensActualHttpsUrlThroughTheNormalExternalBrowser	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalStockWorkflowsAcceptanceTest	liveShellNativeReplyPreservesUnicodeOutputAndFindMatches	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalVendorJournalAcceptanceTest	nativeHarmlessFollowupRefreshesActualVendorCacheWithoutReplaying	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalVendorJournalAcceptanceTest	nativeHistoryFindNavigatesActualVendorJournalWithoutSending	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalVendorJournalAcceptanceTest	nativeNewStartsConfiguredVendorJournalFixtureOnce	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalVendorJournalAcceptanceTest	readsActualVendorSessionChatAndHistoryWithoutSending	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	holdNativeWorktreeCreateForExternalProcessDeath	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	nativeAbandonOnlyTheExplicitlyOwnedDuplicateLauncherAddRequest	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	nativeHarmlessRunReviewThenConfirmOnceAndRemoveOnlyItsRecentLine	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	nativeOpensAndRemovesOnlyThePreparedUnopenedCheckout	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	nativeRecentRunCleanupRemovesOnlyTheExplicitlyOwnedCompletedLine	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	nativeSavedPlainLauncherUseRenameRemoveAndHarmlessRunPreserveExactInventories	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	nativeWorktreePlanCancelThenCreateAndRemoveExactCleanCheckout	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	recoverSavedWorktreeCreateAfterActualProcessDeath	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+PhysicalWorktreeRecipeAcceptanceTest	removeOnlyAcknowledgedInterruptedWorktreeThroughNativeUi	—	—	—	—	—	—	—	—	—	—	—	—	Physical target and live setup required
+ProxyNativeCustodyTest	productionP256ProofAndSeparateEncryptedIdentitySurviveStoreRecreation	—	—	—	—	—	—	—	—	—	—	—	Passed	Passed
+SystemBarInsetsDeviceTest	launcherContentIsPaddedInsidePhysicalSystemBars	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+SystemBarInsetsDeviceTest	paneContentIsPaddedInsidePhysicalSystemBars	—	—	—	Passed	—	—	—	—	—	—	Passed	—	Passed
+TalkBackDeviceTest	connectedTalkBackFocusesAndActivatesSetupSettingsGear	—	Passed	—	Passed	—	—	—	—	—	—	Passed	—	Passed

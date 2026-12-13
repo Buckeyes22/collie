@@ -29,6 +29,7 @@ import com.lateapex.collie.network.ApiResult
 import android.view.ViewGroup
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -39,6 +40,93 @@ import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 class DashboardShellActivityTest {
+    @Test
+    fun keyboardInputKeepsDashboardOpenAndBackExitsAtTheRootScope() {
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        try {
+            for (action in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
+                activity.dispatchKeyEvent(android.view.KeyEvent(action, android.view.KeyEvent.KEYCODE_TAB))
+            }
+            assertFalse(activity.isFinishing)
+            activity.onBackPressedDispatcher.onBackPressed()
+            assertTrue(activity.isFinishing)
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test
+    fun dashboardTouchDownExtendsTheActiveIdleDeadline() {
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        try {
+            DashboardActivity::class.java.getDeclaredMethod("render", MainUiState::class.java).apply {
+                isAccessible = true
+                invoke(activity, MainUiState(configured = true))
+            }
+            val deadline = DashboardActivity::class.java.getDeclaredField("idleDeadline").apply { isAccessible = true }
+            deadline.setLong(activity, 1L)
+            val now = android.os.SystemClock.uptimeMillis()
+            val event = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, 24f, 24f, 0)
+            try { activity.dispatchTouchEvent(event) } finally { event.recycle() }
+            assertTrue("ACTION_DOWN routed through the Activity extends the idle deadline", deadline.getLong(activity) > 1L)
+            assertTrue("the renewed deadline is based on current wall time", deadline.getLong(activity) >= System.currentTimeMillis())
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test
+    fun pairingCancellationResultClearsPendingNavigationAndReturnsToImporter() {
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java).create()
+        val activity = controller.get()
+        val pendingRevision = DashboardActivity::class.java.getDeclaredField("pendingPairingNavigationRevision")
+            .apply { isAccessible = true }
+        val pendingEpoch = DashboardActivity::class.java.getDeclaredField("pendingPairingLaunchEpoch")
+            .apply { isAccessible = true }
+        val launchEpoch = DashboardActivity::class.java.getDeclaredField("pairingLaunchEpoch")
+            .apply { isAccessible = true }
+        val importParent = DashboardActivity::class.java.getDeclaredField("importPairingParent")
+            .apply { isAccessible = true }
+        pendingRevision.set(activity, 4L)
+        pendingEpoch.set(activity, 2L)
+        launchEpoch.setLong(activity, 2L)
+        importParent.setBoolean(activity, true)
+
+        DashboardActivity::class.java.getDeclaredMethod(
+            "onActivityResult", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, android.content.Intent::class.java,
+        ).apply { isAccessible = true }.invoke(activity, 29029, android.app.Activity.RESULT_CANCELED, null)
+
+        assertEquals("cancel clears the original navigation revision", null, pendingRevision.get(activity))
+        assertEquals("cancel clears the captured launch epoch", null, pendingEpoch.get(activity))
+        assertFalse("cancel clears importer ownership after returning", importParent.getBoolean(activity))
+        assertTrue("a canceled pairing flow returns to its import parent", activity.isFinishing)
+        controller.destroy()
+    }
+
+    @org.robolectric.annotation.Implements(android.app.Activity::class)
+    class ReloadShadow : org.robolectric.shadows.ShadowActivity() {
+        var requests = 0
+        @org.robolectric.annotation.Implementation
+        override fun recreate() { requests++ }
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(shadows = [ReloadShadow::class])
+    fun signInBannerReloadRequestsExactlyOneActivityRecreation() {
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java).create()
+        val activity = controller.get()
+        try {
+            DashboardActivity::class.java.getDeclaredMethod("render", MainUiState::class.java).apply {
+                isAccessible = true
+                invoke(activity, MainUiState(configured = true, authError = true))
+            }
+            val reload = activity.findViewById<View>(R.id.dashboard_connection_reload)
+            assertEquals(View.VISIBLE, reload.visibility)
+            val shadow = org.robolectric.shadow.api.Shadow.extract<ReloadShadow>(activity)
+            assertEquals(0, shadow.requests)
+            assertTrue(reload.performClick())
+            assertEquals(1, shadow.requests)
+        } finally { controller.destroy() }
+    }
+
     private lateinit var legacyActivityFixture: LegacyActivityFixture
     @org.junit.Before fun installLegacyActivityDestinationFixture() {
         legacyActivityFixture = LegacyActivityFixture(androidx.test.core.app.ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
@@ -64,6 +152,7 @@ class DashboardShellActivityTest {
         val scopeRow = DashboardActivity::class.java.declaredMethods.single { it.name == "scopeRow" }.apply {
             isAccessible = true
         }
+        var selected = 0
         fun row(active: Boolean) = scopeRow.invoke(
             activity,
             "Workshop",
@@ -72,7 +161,7 @@ class DashboardShellActivityTest {
             true,
             false,
             R.color.collie_muted,
-            {},
+            { selected += 1 },
         ) as View
 
         val current = row(true)
@@ -80,6 +169,8 @@ class DashboardShellActivityTest {
         assertTrue(current.isSelected)
         assertEquals(activity.getString(R.string.dashboard_scope_current), ViewCompat.getStateDescription(current))
         assertFalse(other.isSelected)
+        assertTrue(other.performClick())
+        assertEquals(1, selected)
         assertEquals(null, ViewCompat.getStateDescription(other))
     }
 
@@ -100,12 +191,58 @@ class DashboardShellActivityTest {
             R.id.session_switcher,
         ).forEach { id ->
             val control = activity.findViewById<View>(id)
-            assertTrue("view $id should retain a 48dp height", control.layoutParams.height >= floor)
+            assertTrue("view $id should retain a 48dp height", control.layoutParams.height >= floor ||
+                (control.layoutParams.height == android.view.ViewGroup.LayoutParams.WRAP_CONTENT && control.minimumHeight >= floor))
         }
         assertTrue(activity.findViewById<View>(R.id.dashboard_connection_reload).layoutParams.width >= floor)
         assertTrue(activity.findViewById<View>(R.id.dashboard_connection_banner).layoutParams.height >= floor)
         assertEquals(activity.getString(R.string.organization_open_accessibility),
             activity.findViewById<View>(R.id.dashboard_organize_button).contentDescription)
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(qualifiers = "w600dp-h900dp")
+    fun narrowLargeTextMovesNewAndSettingsIntoReachableSecondHeaderRow() {
+        val activity = Robolectric.buildActivity(
+            DashboardActivity::class.java,
+            Intent(ApplicationProvider.getApplicationContext(), DashboardActivity::class.java),
+        ).create().get()
+        val newButton = activity.findViewById<View>(R.id.new_workflow_button)
+        val settingsButton = activity.findViewById<View>(R.id.settings_button)
+        val header = activity.findViewById<ViewGroup>(R.id.dashboard_header_row)
+        val actions = activity.findViewById<ViewGroup>(R.id.dashboard_header_overflow_actions)
+
+        assertSame(header, newButton.parent)
+        assertSame(header, settingsButton.parent)
+        activity.configureResponsiveDashboardHeader(widthDp = 411, fontScale = 1f)
+        assertSame(actions, newButton.parent)
+        assertSame(actions, settingsButton.parent)
+        activity.configureResponsiveDashboardHeader(widthDp = 320, fontScale = 2f)
+
+        assertEquals(View.VISIBLE, actions.visibility)
+        assertSame(actions, activity.findViewById<View>(R.id.dashboard_changes_button).parent)
+        val servers = activity.findViewById<View>(R.id.dashboard_servers_button)
+        assertSame(header, servers.parent)
+        val host = activity.findViewById<View>(R.id.host_switcher)
+        val session = activity.findViewById<View>(R.id.session_switcher)
+        val selectors = host.parent as ViewGroup
+        assertSame(selectors, session.parent)
+        assertSame(header.parent, selectors.parent)
+        host.visibility = View.VISIBLE
+        session.visibility = View.VISIBLE
+        val width = (320 * activity.resources.displayMetrics.density).toInt()
+        selectors.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        selectors.layout(0, 0, width, selectors.measuredHeight)
+        assertTrue(host.width > 0 && host.left >= 0 && host.right <= width)
+        assertTrue(session.width > 0 && session.left >= 0 && session.right <= width)
+        assertSame(actions, newButton.parent)
+        assertSame(actions, settingsButton.parent)
+        assertTrue(newButton.layoutParams.height >= activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target))
+        assertTrue(settingsButton.layoutParams.width >= activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target))
+        assertTrue(settingsButton.layoutParams.height >= activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target))
+        assertEquals(activity.getString(R.string.new_title), (newButton as android.widget.TextView).text)
+        assertTrue("The Settings icon remains an accessible named control", settingsButton.contentDescription?.isNotBlank() == true)
     }
 
     @Test
@@ -200,6 +337,8 @@ class DashboardShellActivityTest {
         assertEquals(View.VISIBLE, banner.visibility)
         assertEquals(activity.getString(R.string.read_only_not_paired), banner.text.toString())
         assertTrue(banner.isClickable)
+        assertTrue(banner.performClick())
+        assertEquals(SettingsActivity::class.java.name, shadowOf(activity).nextStartedActivity.component?.className)
     }
 
     @Test

@@ -83,6 +83,19 @@ class FilesViewModelTest {
         assertEquals(FilesMessage.UNSUPPORTED, unsupported.state.value.error)
     }
 
+    @Test fun failedReferenceRetryClassifiesTheOriginalPathInsteadOfOpeningItsParent() {
+        api.failure = ApiFailure.Http(503, "busy", null)
+        val vm = FilesViewModel(Application(), repository, FilesTarget.Pane("w1:p1"), Scope(), "", null, false, "docs/sub")
+        assertEquals(FilesMessage.UNAVAILABLE, vm.state.value.error)
+        assertEquals("docs/sub", vm.state.value.path)
+        api.failure = null
+        vm.refresh()
+        assertEquals("dir:docs/sub", api.fileRoutes.last())
+        assertEquals("docs/sub", vm.state.value.directory)
+        assertFalse(vm.state.value.resolvingReference)
+        assertEquals(null, vm.state.value.path)
+    }
+
     @Test fun acceptedReferenceClassificationOwnsRefreshBackAndRestoreNavigation() {
         val vm = FilesViewModel(Application(), repository, FilesTarget.Pane("w1:p1"), Scope(), "", null, false)
         api.referenceFile = "docs/Main.kt"

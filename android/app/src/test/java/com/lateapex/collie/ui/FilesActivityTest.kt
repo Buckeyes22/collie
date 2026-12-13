@@ -319,6 +319,9 @@ class FilesActivityTest {
                 spans.last().onClick(nextBreadcrumb)
                 shadowOf(Looper.getMainLooper()).idle()
                 assertEquals("old page callbacks cannot navigate a newer page on the successor actor", afterPageChange, fixture.reads.size)
+                val root = (nextBreadcrumb.text as Spanned).getSpans(0, 1, ClickableSpan::class.java).single()
+                root.onClick(nextBreadcrumb)
+                waitForMain { nextBreadcrumb.text.toString() == "/" && fixture.reads.lastOrNull() == "dir:" }
             } finally { successorController.pause().stop().destroy() }
         } finally {
             controller.pause().stop().destroy()
@@ -443,11 +446,122 @@ class FilesActivityTest {
         }
     }
 
+    @Test fun backFromFailedFileReadReturnsToItsFolder() {
+        FilesFixture().use { fixture ->
+            fixture.sourceRead = { ApiResult.Failure(ApiFailure.Http(413, "large", null)) }
+            val intent = FilesActivity.intent(fixture.app, FilesTarget.Pane("p1"), Scope(), path = "Main.kt")
+            val controller = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
+            try {
+                val activity = controller.get()
+                waitForMain { activity.findViewById<View>(R.id.files_retry).isShown }
+                val beforeRetry = fixture.reads.size
+                activity.findViewById<View>(R.id.files_retry).performClick()
+                waitForMain { fixture.reads.size > beforeRetry && activity.findViewById<View>(R.id.files_retry).isShown }
+                assertEquals("path:Main.kt", fixture.reads.last())
+                activity.onBackPressedDispatcher.onBackPressed()
+                waitForMain { fixture.reads.lastOrNull() == "dir:" && activity.findViewById<View>(R.id.files_list).isShown }
+                assertFalse(activity.isFinishing)
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
+
+    @Test fun ignoredFileSwitchReloadsBothListingModes() {
+        FilesFixture().use { fixture ->
+            val intent = FilesActivity.intent(fixture.app, FilesTarget.Pane("p1"), Scope())
+            val controller = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
+            try {
+                val toggle = controller.get().findViewById<android.widget.CompoundButton>(R.id.files_ignored)
+                waitForMain { toggle.isShown && fixture.ignoredReads.isNotEmpty() }
+                val initial = toggle.isChecked
+                for (expected in listOf(!initial, initial)) {
+                    toggle.performClick()
+                    waitForMain { fixture.ignoredReads.last() == expected && toggle.isShown }
+                    assertEquals(expected, toggle.isChecked)
+                    assertEquals("dir:", fixture.reads.last())
+                }
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
+
+    @Test fun previewFoldsJsonAndRequiresConfirmationForExternalLinks() {
+        FilesFixture().use { fixture ->
+            for (path in listOf("config.json", "readme.md")) {
+                val json = path.endsWith(".json")
+                val source = if (json) """{"outer":{"inner":42}}""" else "Visit https://example.org/guide"
+                fixture.sourceRead = { ApiResult.Success(FilesAnswer.Source("/repo", path, source.length.toLong(), 1.0, false, false, source), 200) }
+                val intent = FilesActivity.intent(fixture.app, FilesTarget.Pane("p1"), Scope(), path = path)
+                val controller = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
+                try {
+                    val activity = controller.get()
+                    val preview = activity.findViewById<View>(R.id.files_preview)
+                    waitForMain { preview.isShown }
+                    preview.performClick()
+                    val content = activity.findViewById<ViewGroup>(R.id.files_source_content)
+                    fun rows() = content.descendants().filterIsInstance<TextView>()
+                    if (json) {
+                        val group = rows().single { it.text.contains("outer") }
+                        val leaf = rows().single { it.text.contains("inner") }
+                        val expandedDescription = group.contentDescription
+                        group.performClick()
+                        assertEquals(View.GONE, leaf.visibility)
+                        assertFalse(group.contentDescription == expandedDescription)
+                        group.performClick()
+                        assertEquals(View.VISIBLE, leaf.visibility)
+                        assertEquals(expandedDescription, group.contentDescription)
+                    } else {
+                        val link = rows().single { it.text.contains("https://example.org/guide") }
+                        val text = link.text as Spanned
+                        text.getSpans(0, text.length, android.text.style.ClickableSpan::class.java).single().onClick(link)
+                        assertNull(shadowOf(activity).nextStartedActivity)
+                        val dialog = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+                        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+                        shadowOf(Looper.getMainLooper()).idle()
+                        val launched = requireNotNull(shadowOf(activity).nextStartedActivity)
+                        assertEquals(android.content.Intent.ACTION_VIEW, launched.action)
+                        assertEquals("https://example.org/guide", launched.dataString)
+                    }
+                } finally { controller.pause().stop().destroy() }
+            }
+        }
+    }
+
+    @Test fun unsupportedAnchorOpensSearchableSourceAndFindHighlightsEachMatch() {
+        FilesFixture().use { fixture ->
+            fixture.sourceRead = { path -> ApiResult.Success(FilesAnswer.Source("/repo", path, 9, 1.0, false, false, "Text\ntext"), 200) }
+            val intent = FilesActivity.intent(fixture.app, FilesTarget.Pane("p1"), Scope(), path = "Main.kt", openReference = true, anchor = "part")
+            val controller = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
+            try {
+                val activity = controller.get()
+                waitForMain { activity.findViewById<View>(R.id.files_source_scroll).isShown }
+                val field = activity.findViewById<android.widget.EditText>(R.id.files_find)
+                assertTrue(field.isShown)
+                val find = activity.findViewById<View>(R.id.files_find_next)
+                val text = (activity.findViewById<ViewGroup>(R.id.files_source_content).getChildAt(0) as TextView).text as Spanned
+                fun starts() = text.getSpans(0, text.length, android.text.style.BackgroundColorSpan::class.java).map { text.getSpanStart(it) }
+                field.setText("text")
+                for (position in listOf(0, 5, 0)) {
+                    find.performClick()
+                    assertEquals(listOf(position), starts())
+                }
+                field.setText("absent")
+                find.performClick()
+                assertTrue(starts().isEmpty())
+                assertEquals(activity.getString(R.string.files_no_match), field.error.toString())
+                activity.findViewById<android.widget.EditText>(R.id.files_line).setText("2")
+                activity.findViewById<View>(R.id.files_go_line).performClick()
+                val saved = android.os.Bundle()
+                controller.saveInstanceState(saved)
+                assertEquals(2, saved.getInt("files.state.line"))
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
+
     @Test
     fun deliberateReferenceBreadcrumbBrowsingKeepsNormalHierarchyAfterRecreation() {
         FilesFixture().use { fixture ->
             val intent = FilesActivity.intent(fixture.app, FilesTarget.Pane("p1"), Scope(),
                 path = "docs/guide.md", openReference = true)
+            fixture.owner.envelope(NavigationTarget(NavigationTargetKind.FILES, Scope(), subjectId = "p1", resourceId = "docs/guide.md")).putOn(intent)
             var controller = Robolectric.buildActivity(FilesActivity::class.java, intent).create().start().resume().visible()
             try {
                 var activity = controller.get()
@@ -484,11 +598,13 @@ class FilesActivityTest {
         val store = TestStore(Connection(CollieOrigin("https://files.actor.fixture/"), "phone", "token"))
         val reads = mutableListOf<String>()
         val apiTokens = mutableListOf<String>()
+        val ignoredReads = mutableListOf<Boolean>()
         var sourceRead: suspend (String) -> ApiResult<FilesAnswer> = { path ->
             ApiResult.Success(FilesAnswer.Source("/repo", path, 4, 1.0, false, false, "text"), 200)
         }
         val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun files(connection: Connection, target: FilesTarget, scope: Scope, path: RelativeFilePath?, dir: RelativeFilePath?, ignored: Boolean): ApiResult<FilesAnswer> {
+                ignoredReads += ignored
                 apiTokens.add(requireNotNull(connection.token))
                 reads += if (path != null) "path:${path.value}" else "dir:${dir?.value.orEmpty()}"
                 if (path != null) return sourceRead(path.value)

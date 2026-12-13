@@ -104,7 +104,7 @@ class UpdatesActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL,
         ))
-        column.addView(header(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(60)))
+        column.addView(header(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(24))
@@ -228,7 +228,7 @@ class UpdatesActivity : AppCompatActivity() {
         addView(horizontalRow(dp(12), dp(12)).apply {
             gravity = Gravity.CENTER_VERTICAL
             checkButton = outlinedButton(R.id.updates_check_button, getString(R.string.updates_check_now)) { checkNow() }
-            addView(checkButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+            addView(checkButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             checkResult = metadata("").apply { setPadding(dp(12), 0, 0, 0) }
             addView(checkResult, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         })
@@ -261,13 +261,14 @@ class UpdatesActivity : AppCompatActivity() {
                 androidx.appcompat.R.attr.borderlessButtonStyle,
             ).apply {
                 id = R.id.updates_native_preflight_toggle
+                minHeight = dp(48)
                 isAllCaps = false
                 setOnClickListener {
                     preflightOpen = !preflightOpen
                     renderPreflight(latestState)
                 }
             }
-            addView(preflightToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
+            addView(preflightToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             preflightBody = LinearLayout(this@UpdatesActivity).apply { orientation = LinearLayout.VERTICAL }
             addView(preflightBody)
         }
@@ -278,15 +279,15 @@ class UpdatesActivity : AppCompatActivity() {
                 id = R.id.updates_native_standard_actions
                 orientation = LinearLayout.VERTICAL
                 addView(LinearLayout(this@UpdatesActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
+                    orientation = if (WorkspaceControlLayout.isCompact(this@UpdatesActivity)) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     start = primaryButton(R.id.updates_start_button, getString(R.string.updates_update)) { confirmRoutine() }
                     start.isEnabled = false
                     major = outlinedButton(R.id.updates_native_major_button, getString(R.string.updates_native_major_placeholder)) {
                         confirmMajor()
                     }
-                    addView(start, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginEnd = dp(8) })
-                    addView(major, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginEnd = dp(4) })
+                    addView(start, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+                    addView(major, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
                 })
                 blockedReason = metadata("").apply {
                     id = R.id.updates_native_blocked_reason
@@ -301,13 +302,13 @@ class UpdatesActivity : AppCompatActivity() {
                 dismissOffer = outlinedButton(R.id.updates_native_offer_dismiss_button, "") {
                     latestState?.let(UpdateNativePresentation::dismissibleOfferVersion)?.let { dismiss(it, UpdateDismissalScope.OFFER) }
                 }
-                addView(dismissOffer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { topMargin = dp(4) })
+                addView(dismissOffer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
                 dismissCrew = outlinedButton(R.id.updates_native_crew_dismiss_button, "") {
                     latestState?.let(UpdateNativePresentation::dismissibleCrewVersion)?.let { dismiss(it, UpdateDismissalScope.CREW) }
                 }
-                addView(dismissCrew, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { topMargin = dp(4) })
+                addView(dismissCrew, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
                 remind = outlinedButton(R.id.updates_snooze_button, getString(R.string.updates_native_dismiss)) { snooze() }
-                addView(remind, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { topMargin = dp(4) })
+                addView(remind, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
             }
             addView(standardActions)
             confirmation = LinearLayout(this@UpdatesActivity).apply {
@@ -325,7 +326,7 @@ class UpdatesActivity : AppCompatActivity() {
                 addView(confirmationTitle)
                 addView(confirmationBody)
                 addView(LinearLayout(this@UpdatesActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
+                    orientation = if (WorkspaceControlLayout.isCompact(this@UpdatesActivity)) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     confirmationConfirm = primaryButton(R.id.updates_native_confirmation_confirm, "") {
                         val action = confirmationAction ?: return@primaryButton
@@ -335,7 +336,7 @@ class UpdatesActivity : AppCompatActivity() {
                         confirmationConfirm.setText(R.string.updates_native_starting)
                         action()
                     }
-                    addView(confirmationConfirm, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
+                    addView(confirmationConfirm, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         marginEnd = dp(8)
                     })
                     confirmationCancel = borderlessButton(
@@ -348,7 +349,7 @@ class UpdatesActivity : AppCompatActivity() {
                             confirmation.visibility = View.GONE
                         }
                     }
-                    addView(confirmationCancel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+                    addView(confirmationCancel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(8)
                 })
@@ -596,7 +597,7 @@ class UpdatesActivity : AppCompatActivity() {
             ) {
                 logOpen = !logOpen
                 renderRun(latestState?.let(UpdateNativePresentation::visibleRun) ?: standbyRun)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             if (logOpen) runSection.addView(ScrollView(this).apply {
                 id = R.id.updates_native_log_tail
                 addView(code(run.logTail).apply {
@@ -611,7 +612,7 @@ class UpdatesActivity : AppCompatActivity() {
                 getString(R.string.updates_native_retry),
             ) { confirmRunRetry(run) }.apply {
                 isEnabled = !busy && repository.writesAllowed()
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
             })
         }
@@ -869,6 +870,7 @@ class UpdatesActivity : AppCompatActivity() {
             lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && expectedContext === actor && repository.isCurrent(actor)
 
     private fun header(): View = LinearLayout(this).apply {
+        minimumHeight = dp(60)
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(16), 0, dp(8), 0)
         setBackgroundResource(R.drawable.bg_pane_header)
@@ -886,7 +888,7 @@ class UpdatesActivity : AppCompatActivity() {
             }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
         addView(CollieHeadingTextView(this@UpdatesActivity).apply {
-            text = listOfNotNull(destination.ownerDisplayName, getString(R.string.updates_title)).joinToString(" · ")
+            serverHeading(getString(R.string.updates_title), destination.ownerDisplayName)
             textSize = 18f
             setTextColor(color(R.color.collie_foreground))
             setPadding(dp(8), 0, 0, 0)
@@ -1018,6 +1020,7 @@ class UpdatesActivity : AppCompatActivity() {
         this.id = id
         text = label
         isAllCaps = false
+        isSingleLine = false
         minHeight = dp(48)
         // A refused update is drawn as refused: the themed black fill had no disabled state.
         val states = arrayOf(intArrayOf(android.R.attr.state_enabled), intArrayOf(-android.R.attr.state_enabled))
@@ -1037,6 +1040,7 @@ class UpdatesActivity : AppCompatActivity() {
         this.id = id
         text = label
         isAllCaps = false
+        isSingleLine = false
         minHeight = dp(48)
         setOnClickListener { action() }
     }
@@ -1049,6 +1053,7 @@ class UpdatesActivity : AppCompatActivity() {
         this.id = id
         text = label
         isAllCaps = false
+        isSingleLine = false
         minHeight = dp(48)
         setOnClickListener { action() }
     }

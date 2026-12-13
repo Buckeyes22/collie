@@ -15,14 +15,16 @@ The app follows the agents already running on your server.
 - Find agents waiting for input from the dashboard.
 - Browse spaces, tabs and panes across your configured hosts and sessions.
 - Read transcript history or the terminal mirror, and search older turns.
-- Browse listed Git changes, inspect bounded file diffs, and read the latest commit from panes or spaces.
+- Inspect Git changes and bounded diffs from a pane or space. Commit times use the phone’s time zone.
+- Step through highlighted search results in History and Files. Back returns from a file to its folder.
 - Answer supported agent prompts, send replies, attach images, and use terminal keys.
 - Pair the phone for read and write access and revoke devices through Settings.
 - Read durable-agent Chat, answer asks, send or steer a turn, and stop it through guarded HTTP actions.
 - Inspect Crew state, use a configured deputy ingress, and manage **server** updates.
 - Use New to start a declared worktree-capable agent from the default branch or a chosen ref, with a server-validated parent folder; on supported Herdr runtimes, review and remove an exact linked checkout while preserving its branch.
 
-Native notifications use UnifiedPush with an operator-configured self-hosted ntfy server.
+Enable [background notifications](android/NATIVE_PUSH_CONTRACT.md) for each paired server in Settings.
+Delivery requires UnifiedPush and an operator-configured self-hosted ntfy server.
 Android app updates are discovered, verified and installed separately from server updates. Some agent interactions depend on the bridge's journal and multiplexer
 capabilities; unfamiliar terminal screens may require raw controls.
 
@@ -89,6 +91,8 @@ Start with the guide for your task.
 | [Upstream API compatibility](android/UPSTREAM_API_COMPATIBILITY.md) | Audited server contracts and native adaptations |
 | [Contributing](CONTRIBUTING.md) | Development setup, checks and PR expectations |
 | [Android releases](android/RELEASING.md) | Signing, versioning, acceptance and draft releases |
+| [Android journey audit](android/acceptance/2026-12-13-journeys.md) | Tested flows, fixes and remaining live checks |
+| [Android control audit](android/acceptance/controls.md) | Individual actions, display checks, callback evidence and gaps |
 | [Android changelog](ANDROID_CHANGELOG.md) | Changes for app releases |
 | [Privacy](PRIVACY.md) | Network access, local data, diagnostics and deletion |
 | [Release preparation status](RELEASE_READINESS.md) | Verified checks and remaining launch requirements |

@@ -130,6 +130,7 @@ class HistoryActivity : AppCompatActivity() {
         window.prepareEdgeToEdgeContent()
         binding = ActivityHistoryBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        configureResponsiveHistoryHeader()
         window.applySafeContentInsets(binding.root)
 
         val addressed = destination.target
@@ -275,6 +276,34 @@ class HistoryActivity : AppCompatActivity() {
             restoreFindChrome()
             loadPage(older = false)
         }
+    }
+
+    internal fun configureResponsiveHistoryHeader(
+        widthDp: Int = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt(),
+        fontScale: Float = resources.configuration.fontScale,
+    ) {
+        val stacked = widthDp <= 360 || fontScale >= 1.5f
+        binding.historyHeaderNormal.orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        binding.historyHeaderTitleRow.layoutParams = LinearLayout.LayoutParams(
+            if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else 0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            if (stacked) 0f else 1f,
+        )
+        binding.historyHeaderActionsRow.layoutParams = LinearLayout.LayoutParams(
+            if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { gravity = if (stacked) Gravity.END else Gravity.CENTER_VERTICAL }
+        binding.historyHeaderFind.orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        binding.historyHeaderFindQueryRow.layoutParams = LinearLayout.LayoutParams(
+            if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else 0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            if (stacked) 0f else 1f,
+        )
+        binding.historyHeaderFindActionsRow.layoutParams = LinearLayout.LayoutParams(
+            if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { gravity = if (stacked) Gravity.END else Gravity.CENTER_VERTICAL }
+        binding.historySubtitle.maxLines = if (stacked) 2 else 1
     }
 
     override fun onDestroy() {
@@ -780,12 +809,16 @@ class HistoryActivity : AppCompatActivity() {
     }
 
     private fun paintFindHits() {
+        // A step selects a turn. Emphasize its first visible hit, the same one stepFind reveals.
+        val currentUuid = findStops.getOrNull(findCursor)
+        val currentKey = findHits.firstOrNull { it.key.entryUuid == currentUuid && it.key in historyTextTargets }?.key
+        val byKey = findHits.groupBy(HistorySearchHit::key, HistorySearchHit::match)
         historyTextTargets.forEach { (key, target) ->
-            val matches = findHits.filter { it.key == key }.map(HistorySearchHit::match)
+            val matches = byKey[key].orEmpty()
             target.view.text = HistoryHighlight.render(
                 target.source,
                 matches,
-                -1,
+                if (key == currentKey) 0 else -1,
                 color(R.color.collie_find_match),
                 color(R.color.collie_find_current),
             )
@@ -803,7 +836,7 @@ class HistoryActivity : AppCompatActivity() {
         findHits.firstNotNullOfOrNull { hit ->
             historyTextTargets[hit.key]?.takeIf { hit.key.entryUuid == uuid }
         }?.reveal()
-        turnViews[uuid]?.let(::scrollToView)
+        scrollToTurn(uuid)
     }
 
     private fun stepUserTurn(delta: Int) {
@@ -812,7 +845,7 @@ class HistoryActivity : AppCompatActivity() {
         focusedUuid = uuid
         revealEntry(uuid)
         updateFocusedTurn()
-        turnViews[uuid]?.let(::scrollToView)
+        scrollToTurn(uuid)
     }
 
     private fun revealEntry(uuid: String) {
@@ -833,8 +866,11 @@ class HistoryActivity : AppCompatActivity() {
         }
     }
 
-    private fun scrollToView(view: View) {
+    private fun scrollToTurn(uuid: String) {
         binding.historyScroll.post {
+            // A page load, tool toggle or another jump can replace the rows before layout.
+            if (focusedUuid != uuid) return@post
+            val view = turnViews[uuid] ?: return@post
             val bounds = Rect(0, 0, view.width, view.height)
             binding.historyScroll.offsetDescendantRectToMyCoords(view, bounds)
             val target = bounds.top - (binding.historyScroll.height - view.height).coerceAtLeast(0) / 2

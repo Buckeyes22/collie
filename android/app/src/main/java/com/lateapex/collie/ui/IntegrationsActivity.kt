@@ -13,7 +13,6 @@ import androidx.lifecycle.Lifecycle
 import com.google.android.material.button.MaterialButton
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
-import com.lateapex.collie.data.ScopedReadContext
 import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.AgentManifestStatusResponse
 import com.lateapex.collie.network.ApiFailure
@@ -68,7 +67,7 @@ class IntegrationsActivity : AppCompatActivity() {
         toolbar.addView(MaterialButton(this).apply {
             setText(R.string.host_integrations_back); contentDescription = getString(R.string.host_integrations_back); setOnClickListener { finish() }
         })
-        toolbar.addView(TextView(this).apply { text = listOfNotNull(destination.ownerDisplayName, getString(R.string.host_integrations_title)).joinToString(" · "); textSize = 20f; setPadding(dp(12), 0, 0, 0) })
+        toolbar.addView(TextView(this).apply { serverHeading(getString(R.string.host_integrations_title), destination.ownerDisplayName); textSize = 20f; setPadding(dp(12), 0, 0, 0) })
         root.addView(toolbar)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -121,15 +120,17 @@ class IntegrationsActivity : AppCompatActivity() {
         lifecycleScope.launch {
             lifecycle.whenStarted {
                 if (!isCurrent(scope, captured, epoch)) return@whenStarted
-                // Snapshot each owner lane before publishing any mutation control. Failed or
-                // read-only snapshots leave the screen readable but inert.
-                val authority = repository.snapshot(scope, captured)
-                if (!isCurrent(scope, captured, epoch)) return@whenStarted
-                writeAuthorityAvailable = authority is ApiResult.Success && repository.writesAllowed(scope, null)
                 val integrations = repository.hostIntegrations(scope, captured)
                 if (!isCurrent(scope, captured, epoch)) return@whenStarted
                 val details = if (integrations is ApiResult.Success) repository.hostIntegrationStatus(scope, captured) else null
                 if (!isCurrent(scope, captured, epoch)) return@whenStarted
+                // An unsupported optional read invalidates any prior write grant. Resolve it
+                // before taking the snapshot so displayed actions match current authority.
+                val manifests = if (integrations is ApiResult.Success) repository.agentManifestStatus(scope, captured) else null
+                if (!isCurrent(scope, captured, epoch)) return@whenStarted
+                val authority = if (integrations is ApiResult.Success) repository.snapshot(scope, captured) else null
+                if (!isCurrent(scope, captured, epoch)) return@whenStarted
+                writeAuthorityAvailable = authority is ApiResult.Success && repository.writesAllowed(scope, null)
                 integrationDetailsAvailable = details is ApiResult.Success && details.value.versionStatus == "available"
                 wipePluginViews(content)
                 when (integrations) {
@@ -148,22 +149,13 @@ class IntegrationsActivity : AppCompatActivity() {
                     button(R.string.host_letta_uninstall) { confirm(HostOperationIntent(HostOperationKind.LETTA, IntegrationAction.UNINSTALL), scope, captured) }
                     button(R.string.host_manifest_reload) { confirm(HostOperationIntent(HostOperationKind.MANIFEST_RELOAD), scope, captured) }
                     button(R.string.host_manifest_refresh) { confirm(HostOperationIntent(HostOperationKind.MANIFEST_REFRESH), scope, captured) }
-                    loadManifests(scope, captured, epoch)
+                    if (manifests is ApiResult.Success) renderManifests(manifests.value)
+                    else text(R.string.host_manifest_unavailable)
                 }
                 is ApiResult.Failure -> showFailure(integrations.error)
                 is ApiResult.NotModified -> text(R.string.host_integrations_stale)
                 }
                 busy = false
-            }
-        }
-    }
-
-    private fun loadManifests(scope: Scope, captured: ScopedReadContext, epoch: Long) {
-        lifecycleScope.launch {
-            when (val result = repository.agentManifestStatus(scope, captured)) {
-                is ApiResult.Success -> if (isCurrent(scope, captured, epoch)) renderManifests(result.value)
-                is ApiResult.Failure -> if (isCurrent(scope, captured, epoch)) text(R.string.host_manifest_unavailable)
-                is ApiResult.NotModified -> if (isCurrent(scope, captured, epoch)) text(R.string.host_manifest_unavailable)
             }
         }
     }
@@ -185,11 +177,11 @@ class IntegrationsActivity : AppCompatActivity() {
         busyEpoch = epoch
         lifecycleScope.launch {
             val planned = repository.planHostOperation(intent, scope, captured)
-            if (!isCurrent(scope, captured, epoch) || !canWrite(scope, captured)) {
+            if (!isCurrent(scope, captured, epoch)) {
                 if (busyEpoch == epoch) busy = writeInFlight
                 return@launch
             }
-            if (planned !is ApiResult.Success || planned.value.plan == null) {
+            if (planned !is ApiResult.Success || planned.value.plan == null || !canWrite(scope, captured)) {
                 busy = false
                 showFailure((planned as? ApiResult.Failure)?.error)
                 return@launch
@@ -255,6 +247,11 @@ class IntegrationsActivity : AppCompatActivity() {
     }
 
     private fun showFailure(error: ApiFailure?) {
+        // A transport failure revokes the grant even though the read actor is still current.
+        if (!repository.writesAllowed(host, null)) {
+            writeAuthorityAvailable = false
+            wipePluginViews(content)
+        }
         val message = when (error) {
             is ApiFailure.Http -> error.message ?: getString(R.string.host_integrations_unavailable)
             is ApiFailure.Protocol -> error.message

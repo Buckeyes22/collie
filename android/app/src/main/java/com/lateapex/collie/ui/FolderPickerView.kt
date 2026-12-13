@@ -6,8 +6,10 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.view.doOnNextLayout
 import com.google.android.material.button.MaterialButton
 import com.lateapex.collie.R
+import com.lateapex.collie.network.ApiFailure
 import com.lateapex.collie.network.FoldersResponse
 
 internal data class FolderChoice(val value: String?, val label: String, val favourite: Boolean)
@@ -26,16 +28,31 @@ internal class FolderPickerView(
     private val onSelect: (String?) -> Unit,
     private val onStar: (String, Boolean) -> Unit,
 ) : LinearLayout(context) {
-    private var folders: FoldersResponse? = null
+    private val folderRows = mutableMapOf<String, LinearLayout>()
     private var selected: String? = null
     private var canStar = false
+    private val starError = label("").apply {
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        setTextColor(ContextCompat.getColor(context, R.color.collie_destructive))
+    }
+
+    /** Keep failure feedback inside the current sheet, beside the action that failed. */
+    fun showStarFailure(folder: String, error: ApiFailure? = null) {
+        removeView(starError)
+        val row = folderRows[folder] ?: return
+        addView(starError, indexOfChild(row) + 1)
+        starError.text = if (error == null) context.getString(R.string.folder_star_failed_unknown)
+            else context.getString(R.string.folder_star_failed, MainViewModel.describe(resources, error))
+        starError.doOnNextLayout { it.requestRectangleOnScreen(android.graphics.Rect(0, 0, it.width, it.height)) }
+    }
 
     init { orientation = VERTICAL }
 
     fun render(response: FoldersResponse?, selectedFolder: String?, allowStar: Boolean = true) {
-        folders = response
+        folderRows.clear()
         selected = selectedFolder
         canStar = allowStar
+        starError.text = ""
         removeAllViews()
         if (response == null) {
             addView(label(context.getString(R.string.folder_list_unavailable)))
@@ -51,7 +68,11 @@ internal class FolderPickerView(
         addView(label(title))
         if (paths.isEmpty()) {
             addView(label(context.getString(R.string.folder_list_empty)))
-        } else paths.forEach { path -> addView(folderRow(path, path, starred)) }
+        } else paths.forEach { path ->
+            val row = folderRow(path, path, starred)
+            folderRows[path] = row
+            addView(row)
+        }
     }
 
     private fun folderRow(value: String?, visiblePath: String, starred: Boolean): LinearLayout = LinearLayout(context).apply {

@@ -212,8 +212,8 @@ internal class SpaceViewModel(
 
     suspend fun closeTab(tabId: String): ApiResult<ActionResponse> = repository.closeTab(scope, tabId)
 
-    suspend fun createWorkspace(label: String?, cwd: String?): ApiResult<CreateResponse> =
-        repository.createWorkspace(scope, label, cwd)
+    suspend fun createWorkspace(label: String?, cwd: String?, context: ScopedReadContext): ApiResult<CreateResponse> =
+        repository.createWorkspace(scope, label, cwd, context)
 
     fun report(message: String?) {
         mutableState.value = mutableState.value.copy(error = message)

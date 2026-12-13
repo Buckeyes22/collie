@@ -31,6 +31,30 @@ class AndroidAppUpdatesActivityTest {
         assertNotNull(androidx.work.WorkManager.getInstance(context))
     }
 
+    @Test fun releasePageUsesThePublicFallbackAndBackDoesNotInstall() {
+        val controller = Robolectric.buildActivity(AndroidAppUpdatesActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        try {
+            fun tap(label: Int) {
+                val root = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
+                val views = mutableListOf<android.widget.Button>()
+                fun visit(v: android.view.View) {
+                    if (v is android.widget.Button && v.text.toString() == activity.getString(label)) views += v
+                    if (v is android.view.ViewGroup) for (i in 0 until v.childCount) visit(v.getChildAt(i))
+                }
+                visit(root)
+                assertTrue(views.single().performClick())
+            }
+            tap(R.string.android_updates_release_page)
+            val intent = requireNotNull(Shadows.shadowOf(activity).nextStartedActivity)
+            assertEquals(android.content.Intent.ACTION_VIEW, intent.action)
+            assertEquals("https://github.com/Buckeyes22/collie/releases", intent.dataString)
+            tap(R.string.android_updates_back)
+            assertTrue(activity.isFinishing)
+            assertFalse(activity.findViewById<android.view.View>(R.id.android_updates_install_button).isEnabled)
+        } finally { controller.pause().stop().destroy() }
+    }
+
     @Test
     fun nativeUpdateScreenStartsIdleAndRequiresSeparateDownloadAndInstallActions() {
         val activity = Robolectric.buildActivity(AndroidAppUpdatesActivity::class.java).create().start().resume().get()
@@ -98,6 +122,35 @@ class AndroidAppUpdatesActivityTest {
         assertEquals(activity.getString(R.string.android_updates_current), status.text)
         assertTrue(status.contentDescription.toString().contains(status.text))
         controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun cancelButtonRetiresOnlyTheDisplayedQueuedDownloadWithoutStartingAWorker() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        com.lateapex.collie.data.SignedUpdateUiFixture(context, originalWorkerFactory).use { fixture ->
+            val witness = kotlinx.coroutines.runBlocking { fixture.reserveDownload() }
+            val manager = androidx.work.WorkManager.getInstance(context)
+            val controller = Robolectric.buildActivity(AndroidAppUpdatesActivity::class.java)
+            val activity = controller.get()
+            activity.originalRepositoryForTests = fixture.repository
+            controller.create().start().resume()
+            try {
+                com.lateapex.collie.data.ApkDownloadWorker.enqueue(context, witness.operationId)
+                val cancel = activity.findViewById<android.widget.Button>(R.id.android_updates_cancel_button)
+                awaitMain { cancel.visibility == android.view.View.VISIBLE && cancel.isEnabled }
+                assertTrue(cancel.performClick())
+                awaitMain {
+                    manager.getWorkInfosByTag(witness.operationId).get(5, java.util.concurrent.TimeUnit.SECONDS)
+                        .any { it.state == androidx.work.WorkInfo.State.CANCELLED }
+                }
+                assertEquals("canceled", fixture.repository.currentOperation()?.lifecycleState)
+                assertEquals(0, originalWorkerFactory.matchedOriginals.get())
+            } finally {
+                controller.pause().stop().destroy()
+                manager.cancelUniqueWork(com.lateapex.collie.data.ApkDownloadWorker.uniqueWorkName(witness.operationId))
+                    .result.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
     }
 
     @Test

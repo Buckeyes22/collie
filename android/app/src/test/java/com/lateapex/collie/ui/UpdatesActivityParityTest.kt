@@ -7,7 +7,9 @@ import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
-import com.lateapex.collie.data.EncryptedConnectionStore
+import com.lateapex.collie.domain.Connection
+import com.lateapex.collie.domain.Scope
+import com.lateapex.collie.network.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -24,6 +26,19 @@ class UpdatesActivityParityTest {
     private val application = ApplicationProvider.getApplicationContext<CollieApplication>()
     private lateinit var legacyActivityFixture: LegacyActivityFixture
     private lateinit var owner: SavedFixtureOwner
+    private val dismissals = mutableListOf<Pair<String, UpdateDismissalScope>>()
+    private val responseApi = object : CollieApi by UnavailableFixtureApi {
+        override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(
+            SnapshotResponse("connected", device = DeviceAuthorization(true, "phone", true),
+                agents = emptyList(), shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1), 200)
+        // All parity cases render a specific state. Background polling must neither supply
+        // an earlier default presentation nor invalidate the approved snapshot.
+        override suspend fun updateState(connection: Connection) = ApiResult.NotModified(null)
+        override suspend fun dismissUpdate(connection: Connection, version: String, scope: UpdateDismissalScope): ApiResult<UpdateInfo> {
+            dismissals += version to scope
+            return ApiResult.Failure(ApiFailure.Network("Offline"))
+        }
+    }
     private val activityCleanup = mutableListOf<() -> Unit>()
 
     @Before
@@ -32,7 +47,7 @@ class UpdatesActivityParityTest {
         legacyActivityFixture = LegacyActivityFixture(application)
         owner = LegacyFixtureDependencies.captureOwner(application.container,
             com.lateapex.collie.domain.Connection(com.lateapex.collie.domain.CollieOrigin("https://updates-parity.fixture.invalid/"),
-                "Updates parity", "fixture-token"), com.lateapex.collie.network.UnavailableFixtureApi)
+                "Updates parity", "fixture-token"), responseApi)
     }
 
     @After
@@ -71,6 +86,13 @@ class UpdatesActivityParityTest {
             activity.findViewById<TextView>(R.id.updates_native_confirmation_body).text,
         )
 
+        listOf(R.id.updates_start_button, R.id.updates_native_offer_dismiss_button,
+            R.id.updates_snooze_button, R.id.updates_native_confirmation_confirm,
+            R.id.updates_native_confirmation_cancel).forEach { id ->
+            val button = activity.findViewById<View>(id)
+            assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, button.layoutParams.height)
+            assertTrue(button.minimumHeight >= activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target))
+        }
         activity.findViewById<View>(R.id.updates_native_confirmation_confirm).performClick()
         assertTrue(started)
         assertFalse(activity.findViewById<View>(R.id.updates_native_confirmation_confirm).isEnabled)
@@ -209,6 +231,71 @@ class UpdatesActivityParityTest {
         assertTrue(confirmed.acknowledged)
         activity.renderForTest(confirmed.state)
         assertEquals(View.GONE, activity.findViewById<View>(R.id.updates_native_offer_dismiss_button).visibility)
+    }
+
+    @Test fun preflightExpandsAndCollapsesAndMajorUpdateRequiresReview() {
+        val activity = launchUpdates(latest = "1.8.0", preflightRed = 1)
+        val toggle = activity.findViewById<View>(R.id.updates_native_preflight_toggle)
+        val body = (toggle.parent as ViewGroup).getChildAt(1)
+        val initial = toggle.contentDescription
+        assertEquals(View.VISIBLE, body.visibility)
+        assertTrue(toggle.performClick())
+        assertEquals(View.GONE, body.visibility)
+        assertTrue(initial != toggle.contentDescription)
+        assertTrue(toggle.performClick())
+        assertEquals(View.VISIBLE, body.visibility)
+        assertTrue((body as ViewGroup).childCount > 0)
+        assertEquals(initial, toggle.contentDescription)
+        org.robolectric.Shadows.shadowOf(activity.mainLooper).idle()
+        activity.renderForTest(updateState(major = "2.0.0").copy(preflight = PreflightReport(1, "green", emptyList())))
+        val major = activity.findViewById<View>(R.id.updates_native_major_button)
+        assertTrue(major.isEnabled)
+        assertTrue(major.performClick())
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.updates_native_confirmation).visibility)
+        assertEquals(activity.getString(R.string.updates_native_major_confirm_title, "2.0.0"),
+            activity.findViewById<TextView>(R.id.updates_native_confirmation_title).text.toString())
+        assertTrue(activity.findViewById<View>(R.id.updates_native_confirmation_cancel).performClick())
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.updates_native_standard_actions).visibility)
+    }
+
+    @Test fun interruptedRunRevealsItsLogOnDemandAndRetriesTheOriginalTarget() {
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
+        org.robolectric.Shadows.shadowOf(activity.mainLooper).idle()
+        val state = updateState(latest = "1.9.0", runState = "interrupted")
+        activity.renderForTest(state.copy(run = requireNotNull(state.run).copy(to = "1.8.0", logTail = "Interrupted step")))
+        fun toggle() = activity.findViewById<View>(R.id.updates_native_log_toggle)
+        fun log() = activity.findViewById<ViewGroup>(R.id.updates_native_log_tail)
+        assertEquals(null, log())
+        assertTrue(toggle().performClick())
+        assertEquals("Interrupted step", (log().getChildAt(0) as TextView).text.toString())
+        assertTrue(toggle().performClick())
+        assertEquals(null, log())
+        val retry = activity.findViewById<View>(R.id.updates_native_retry_button)
+        assertTrue(retry.isEnabled)
+        assertTrue(retry.performClick())
+        assertEquals(activity.getString(R.string.updates_native_confirm_title, "1.8.0"),
+            activity.findViewById<TextView>(R.id.updates_native_confirmation_title).text.toString())
+        assertTrue(activity.findViewById<View>(R.id.updates_native_confirmation_cancel).performClick())
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.updates_native_confirmation).visibility)
+    }
+
+    @Test fun noticeButtonsDispatchTheExactScopeAndRemainAvailableAfterFailure() {
+        val activity = start(Robolectric.buildActivity(UpdatesActivity::class.java)).get()
+        for ((id, scope) in listOf(R.id.updates_native_offer_dismiss_button to UpdateDismissalScope.OFFER,
+            R.id.updates_native_crew_dismiss_button to UpdateDismissalScope.CREW)) {
+            val version = if (scope == UpdateDismissalScope.OFFER) "1.8.0" else "1.9.0"
+            activity.renderForTest(if (scope == UpdateDismissalScope.OFFER) updateState(latest = version) else updateState(crewTarget = version))
+            val button = activity.findViewById<View>(id)
+            assertEquals(View.VISIBLE, button.visibility)
+            assertTrue(button.performClick())
+            org.robolectric.Shadows.shadowOf(activity.mainLooper).idle()
+            assertEquals(version to scope, dismissals.last())
+            assertEquals(View.VISIBLE, button.visibility)
+            assertTrue(button.isEnabled)
+            assertTrue(activity.findViewById<TextView>(R.id.updates_native_error).text.contains(
+                activity.getString(R.string.updates_native_dismiss_failed)))
+        }
+        assertEquals(2, dismissals.size)
     }
 
     private fun updateState(

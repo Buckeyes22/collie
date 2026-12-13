@@ -1,9 +1,16 @@
 package com.lateapex.collie.notifications
 
 import android.content.Context
+import android.provider.Settings
+import android.widget.Button
+import android.view.ViewGroup
+import androidx.core.view.descendants
+import com.lateapex.collie.R
+import com.lateapex.collie.ui.NativeNotificationsActivity
 import android.Manifest
 import android.app.Application
 import android.app.NotificationManager
+import android.os.Bundle
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.AppContainer
 import com.lateapex.collie.data.AgentFixtureCipher
@@ -54,6 +61,118 @@ import java.util.UUID
 @RunWith(RobolectricTestRunner::class)
 class NativePushRuntimeRoutingTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun disableButtonRetiresOnlyTheChosenPendingEnrollment() {
+        val (app, registry) = appFixture()
+        val suffix = UUID.randomUUID().toString().replace("-", "")
+        val key = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val a = insert(app, "https://disable-a-$suffix.example/", "a-$suffix")
+        val b = insert(app, "https://disable-b-$suffix.example/", "b-$suffix")
+        val one = "first_$suffix"
+        val two = "second_$suffix"
+        registry.write(owner(a), enrollment(owner(a), one, "pending_a_$suffix", key).copy(registrationId = null))
+        registry.write(owner(b), enrollment(owner(b), two, "pending_b_$suffix", key).copy(registrationId = null))
+        val controller = Robolectric.buildActivity(NativeNotificationsActivity::class.java).create().start().resume()
+        try {
+            val activity = controller.get()
+            val action = activity.findViewById<ViewGroup>(android.R.id.content).descendants.filterIsInstance<Button>().single {
+                it.text == activity.getString(R.string.native_notifications_disable) &&
+                    it.contentDescription.contains("disable-a-$suffix")
+            }
+            assertTrue(action.performClick())
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (registry.readInstance(owner(a), one)?.retired != true && System.nanoTime() < deadline) {
+                shadowOf(activity.mainLooper).idle()
+                Thread.sleep(5)
+            }
+            assertTrue(registry.readInstance(owner(a), one)!!.retired)
+            assertFalse(registry.readInstance(owner(b), two)!!.retired)
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun firstNotificationSetupOffersBothActionsAndAppSettingsBeforeChannelCreation() {
+        val (app, _) = appFixture()
+        val record = insert(app, "https://alerts.example/", "fixture-alerts")
+        val controller = Robolectric.buildActivity(NativeNotificationsActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val root = activity.findViewById<ViewGroup>(android.R.id.content)
+            fun button(id: Int) = root.descendants.filterIsInstance<Button>().first { it.text == activity.getString(id) }
+            val enable = button(R.string.native_notifications_enable)
+            val disable = button(R.string.native_notifications_disable)
+            assertTrue(enable.contentDescription.contains(record.savedServer.friendlyName))
+            assertTrue(disable.contentDescription.contains(record.savedServer.friendlyName))
+            val actions = enable.parent as ViewGroup
+            val width = (280 * activity.resources.displayMetrics.density).toInt()
+            actions.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY), 0)
+            actions.layout(0, 0, width, actions.measuredHeight)
+            assertTrue(disable.top >= enable.bottom && disable.width > 0)
+            button(R.string.native_notifications_channel_settings).performClick()
+            val settings = shadowOf(activity).nextStartedActivity
+            assertEquals(Settings.ACTION_APP_NOTIFICATION_SETTINGS, settings.action)
+            assertEquals(activity.packageName, settings.getStringExtra(Settings.EXTRA_APP_PACKAGE))
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun pendingPermissionRestoresTheTappedServerAndCredentialAfterRecreation() {
+        val (app, registry) = appFixture()
+        val suffix = UUID.randomUUID().toString().replace("-", "")
+        val a = insert(app, "https://permission-a-$suffix.example/", "permission-a-$suffix")
+        val b = insert(app, "https://permission-b-$suffix.example/", "permission-b-$suffix")
+        val beforeSelection = app.dashboardNavigation.capture()
+        assertTrue(app.dashboardNavigation.select(beforeSelection.revision, DashboardSelection.OneServer(b.serverId))
+            is NavigationMutationResult.Committed)
+
+        val first = Robolectric.buildActivity(NativeNotificationsActivity::class.java).setup()
+        val activity = first.get()
+        fun enableButton(ownerName: String): Button =
+            activity.findViewById<ViewGroup>(android.R.id.content).descendants.filterIsInstance<Button>().single {
+                it.text == activity.getString(R.string.native_notifications_enable) &&
+                    it.contentDescription.toString().endsWith(" · $ownerName")
+            }
+
+        try {
+            assertEquals("These saved servers share their display name", a.savedServer.friendlyName, b.savedServer.friendlyName)
+            val clicked = enableButton(a.normalizedBaseUrl.value)
+            assertNotEquals(clicked.contentDescription, enableButton(b.normalizedBaseUrl.value).contentDescription)
+            assertTrue("A's paired server has an enabled enrollment control", clicked.isEnabled)
+            assertTrue(clicked.performClick())
+            val request = requireNotNull(shadowOf(activity).lastRequestedPermission)
+
+            val saved = Bundle()
+            first.pause().saveInstanceState(saved)
+            assertEquals("The pending target is the tapped A row, despite B being selected",
+                a.serverId.value, saved.getString("pendingServerId"))
+            assertEquals(a.credentialIncarnationId, saved.getString("pendingServerIncarnation"))
+            assertNull("The permission prompt does not enroll before the OS result", registry.read(owner(a)))
+            first.stop().destroy()
+
+            val restored = Robolectric.buildActivity(NativeNotificationsActivity::class.java).create(saved).start().resume()
+            try {
+                val next = Bundle()
+                restored.pause().saveInstanceState(next)
+                assertEquals(a.serverId.value, next.getString("pendingServerId"))
+                assertEquals(a.credentialIncarnationId, next.getString("pendingServerIncarnation"))
+                assertEquals(DashboardSelection.OneServer(b.serverId), app.dashboardNavigation.capture().selection)
+                assertNull("B never receives A's permission-pending registration", registry.read(owner(b)))
+                restored.resume()
+                assertTrue(restored.get().activityResultRegistry.dispatchResult(request.requestCode, false))
+                val denied = Bundle()
+                restored.pause().saveInstanceState(denied)
+                assertNull(denied.getString("pendingServerId"))
+                assertNull(denied.getString("pendingServerIncarnation"))
+                assertNull(registry.read(owner(a)))
+                assertNull(registry.read(owner(b)))
+            } finally { restored.stop().destroy() }
+        } finally {
+            if (!first.get().isDestroyed) first.pause().stop().destroy()
+        }
+    }
 
     @Test fun sameSlotTapReturnsTheExactSavedOwnerAndRejectsItsReplacedIncarnation() {
         val (app, registry) = appFixture()

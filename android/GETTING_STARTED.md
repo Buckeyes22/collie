@@ -6,9 +6,9 @@ Connect the native app to your own Collie server and pair your phone for termina
 
 You need Android 16 (API 36) or newer and a reachable Collie HTTPS server.
 
-The app is a client of the bridge API. Install the server using the upstream
+The app is a client of the bridge API. The current API reference baseline is Collie server 1.21.0.
+Older versions may not support every Android feature. Install the server using the upstream
 [installation guide](https://github.com/AltanS/collie/blob/main/docs/install.md) if needed.
-The current development baseline is Collie server 1.19.0; other versions need compatibility testing.
 For the default setup, sign the host and phone into the same Tailscale network.
 
 > **Caution.** Terminal control runs with the host user's privileges. Keep the server behind
@@ -18,9 +18,9 @@ For the default setup, sign the host and phone into the same Tailscale network.
 
 Download Android APKs from this fork's Releases page once a release is published.
 
-There is no published Android APK yet. The first release needs signing configuration and the
-[release acceptance checks](RELEASING.md#device-acceptance). Until then, build a debug APK using
-the [developer guide](README.md#validate-and-build).
+Android releases use `android-vX.Y.Z` tags. Check this fork's Releases page for a published APK.
+The release workflow may create drafts that are not ready to install. If no published APK is
+available, build a debug APK using the [developer guide](README.md#validate-and-build).
 
 Published APKs will be named `collie-android-X.Y.Z.apk` under `android-vX.Y.Z` tags at
 [Buckeyes22/collie releases](https://github.com/Buckeyes22/collie/releases). Server tarballs from
@@ -38,7 +38,11 @@ uninstalling deletes local app data and requires pairing again.
 
 ## Connect and pair
 
-Get the server's HTTPS URL from the host and enter it in the app's empty server field.
+On first launch, tap **Servers** → **Add server**. To add another server later, open
+the dashboard's server picker and tap **Add server**. Use **Manage servers** to edit
+local names, order and monitoring preferences.
+
+Get the HTTPS address from the host.
 
 ```bash
 collie url
@@ -53,28 +57,25 @@ herdr plugin action invoke url --plugin herdr.collie
 Use the HTTPS deployment URL, such as `https://collie.example.com/` or
 `https://collie.example.com/tools/collie/`, without a query, fragment or embedded credentials. The app rejects plain HTTP and invalid certificates.
 
-1. Enter the server URL in Collie.
-2. Choose a device label you can recognize later.
-3. Generate a pairing code on the host:
-
-   ```bash
-   collie pair
-   ```
-
-4. Enter the short-lived code in the app.
-5. Tap **Pair and connect**.
+1. Enter the HTTPS address and a **Server name** for the picker on this phone.
+2. Choose a **Device label** you will recognize on the server.
+3. Generate a short-lived code on the host with `collie pair`.
+4. Enter the code and tap **Pair server**.
 
 On a Herdr-managed server, invoke `collie pair` using the server checkout's compiled binary if
 the `collie` name is not on PATH; the server's [commands guide](../docs/commands.md) covers this.
 Enter pairing codes manually in the native app; browser pairing links are not registered as
 Android App Links.
 
-The dashboard should load after pairing. A harmless reply in a disposable test pane confirms
-write access. Reads alone do not prove that writes are authorized.
+The dashboard should load after pairing. Saved servers keep separate pairing credentials and
+connection state. A harmless reply in a disposable test pane confirms write access. Reads alone do
+not prove that writes are authorized.
 
-**Connect read-only** is available for older servers that permit tokenless reads. Collie 1.19.0
-requires pairing for reads as well as writes. Terminal actions stay disabled until pairing and a
-fresh server snapshot establish write access. Expired devices need a new pairing code.
+Pairing is required for this setup. Terminal actions stay disabled until a fresh server
+snapshot confirms write access. Expired devices need a new pairing code.
+
+If Collie reports that saved storage is unavailable, use the recovery screen to retry.
+Local Settings and app updates remain available while server management is unavailable.
 
 ## Daily use
 
@@ -84,9 +85,22 @@ Tap a pane to read the transcript or terminal mirror. Use supported prompt butto
 field, Quick replies or Keys. Direct terminal typing needs a deliberate mode choice; a changed
 or unrecognized prompt can refuse a send.
 
+Open **History** from a pane to page through older turns or search within the transcript. Moving
+between matches highlights the selected result. In **Files**, use the source search and line
+controls to find text or a line. Back returns from a file to its folder, including after the screen
+is recreated. A missing or interrupted linked-file read can be retried from the Files screen.
+
+The **Changes** screen shows recent commits with local dates. **Chat** for a saved durable-agent pane
+keeps draft edits made while a send is in progress. In the pane composer, the recording control
+remains available to stop audio capture while a draft is being edited.
+
 Voice input requires microphone permission and a server-configured speech-to-text provider.
-The app's notification preferences control server preferences; native background push is not
-implemented. Foreground polling pauses when the app leaves the foreground.
+The app's notification preferences control server preferences. For phone alerts, the operator must
+configure `COLLIE_NATIVE_PUSH_ORIGIN` with the exact origin of a self-hosted HTTPS ntfy provider.
+`COLLIE_NATIVE_PUSH_TOKEN` is optional and remains on the server. Install and configure an ntfy
+UnifiedPush distributor on the phone, then open **Background notifications** in Settings and enable
+it for each paired server. Android may ask for notification permission. Foreground polling pauses
+when the app leaves the foreground. Push enrollment is separate.
 
 The **Server updates** screen manages the bridge. Install a newer Android APK separately from
 this fork's Releases page, preserving the same signer.
@@ -103,7 +117,7 @@ Use these checks before filing an issue.
 | Pairing refused | Generate a fresh code and check the server's identity and ingress policy. |
 | Read-only after pairing | Refresh and inspect device authorization; a revoked or unverified device cannot write. |
 | No history | The server needs a journal adapter and a session log for that pane. |
-| No background notification | Native background push is not implemented. |
+| No background notification | Check the server's ntfy provider configuration, the installed UnifiedPush distributor, enrollment status for that server, Android notification permission and channel settings, and the server's notification preferences or snooze state. |
 | Update screen changed the server only | Update the APK separately; server and app versions are independent. |
 
 Include the Android app version, server version, device model, Android version, and reproduction

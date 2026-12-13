@@ -139,7 +139,7 @@ class MachinesActivity : AppCompatActivity() {
             setOnClickListener { returnToDashboard() }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
         addView(CollieHeadingTextView(this@MachinesActivity).apply {
-            text = listOfNotNull(destination.ownerDisplayName, getString(R.string.machines_title)).joinToString(" · ")
+            serverHeading(getString(R.string.machines_title), destination.ownerDisplayName)
             textSize = 18f
             setTextColor(color(R.color.collie_foreground))
             setPadding(dp(8), 0, 0, 0)
@@ -150,6 +150,7 @@ class MachinesActivity : AppCompatActivity() {
             minHeight = dp(48)
             setOnClickListener { viewModel.refresh() }
         })
+        stackCrowdedHeader()
     }
 
     private fun render(state: MachinesScreenState) {

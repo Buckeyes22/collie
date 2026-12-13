@@ -1,24 +1,23 @@
 # Native push payload contract
 
-This document records the prepared version 1 payload contract shared by the bridge and Android
-client. It defines decoding and validation only. It does not enable native push delivery or select a
-provider.
+The bridge and Android share the version 1 payload format. The decoder validates the
+message. Registration, delivery and notification display are separate runtime steps.
 
 ## Current implementation
 
-`bridge/native-push-contract.ts` and
-`app/src/main/java/com/lateapex/collie/notifications/NativePushPayload.kt` implement pure decoders.
-The bridge module also defines generic provider and registration types, but no concrete provider
-implements them. Both decoders consume the shared fixture corpus at
-`app/src/test/resources/native-push-v1.fixtures.json`. Unknown fields are rejected at the payload
-and target levels.
-
-The prepared bridge types are `NativePushProvider<Destination>`, whose `deliver` method returns
-`accepted`, `retired`, or `retry` (optionally with `retryAfterMs`), and
-`NativePushRegistration<Destination>`, which holds `registrationId`, `pairedDeviceId`,
-`installationId`, and a provider-specific `destination`. The destination type is expected to
-represent a validated server-private address. These interfaces define a seam; they do not send
-messages, authenticate a request, persist registrations, or install a delivery service.
+- The [bridge registration store](../bridge/native-push.ts) persists registrations,
+  signs payloads and retries deferred delivery. The [ntfy provider](../bridge/native-push-provider.ts)
+  uses the operator's self-hosted ntfy origin. The bridge enables this integration when
+  `COLLIE_NATIVE_PUSH_ORIGIN` is configured. Browser Web Push remains separate.
+- The [Android runtime](app/src/main/java/com/lateapex/collie/notifications/NativePushRuntime.kt)
+  registers through UnifiedPush. In server Settings, **Background notifications** offers
+  separate controls for each paired server. Android permission and an available distributor
+  are required. When the channel is missing or app notifications are disabled, the settings
+  shortcut opens app notification settings.
+- The [bridge decoder](../bridge/native-push-contract.ts) and
+  [Android decoder](app/src/main/java/com/lateapex/collie/notifications/NativePushPayload.kt)
+  share a [fixture corpus](app/src/test/resources/native-push-v1.fixtures.json).
+  Both reject unknown payload and target fields.
 
 The decoder requires the caller to supply the expected `registrationId`, current time in epoch
 milliseconds, and the last accepted sequence for that registration and slot. The caller must treat
@@ -78,10 +77,7 @@ The payload has no field for an origin, provider credential, bearer token, pairi
 Targets encode Collie screen and scope identity, not an external URL; an external destination
 cannot be supplied through a target.
 
-## Proposed registration and delivery boundary
-
-These are integration constraints for future provider work; they are not implemented endpoints or
-delivery behavior, even though the pure TypeScript interfaces for the seam now exist:
+## Registration and delivery requirements
 
 - Registration must be authorized as the paired device that owns it. The transport boundary must
   authenticate delivery before the decoder runs; a matching `registrationId` alone is not proof.
@@ -100,13 +96,11 @@ delivery behavior, even though the pure TypeScript interfaces for the seam now e
 - A notification tap may navigate to the decoded Collie target only. It never grants device-write
   authority or triggers a terminal command.
 
-Provider choice, provider credentials, registration routes, delivery routes, Android notification
-permission, notification UI/channels, durable sequence ledgers and receiver tombstones, delivery,
-and end-to-end delivery tests remain unimplemented. Provider choices are deferred, not
-recommendations. Android's payload `toString()` omits title and body so incidental logging does not
-expose display text.
+Android omits the title and body from the payload's `toString()` to avoid exposing display text
+in incidental logs. See the [journey audit](acceptance/2026-12-13-journeys.md) for the
+distinction between local signature and routing tests and live distributor delivery.
 
-## Contract checks
+## Original decoder checks
 
 The bridge and Android tests consume the same 48-case fixture file. It covers accepted targets,
 expiry, duplicates, reordering, field limits, Unicode whitespace and prohibited fields. Separate
@@ -115,4 +109,4 @@ tests reject malformed JSON, oversized input and invalid receiver context.
 Validation passed 49 Bun contract tests and 3 Android JUnit tests, including the shared corpus.
 The Kotlin tests used the cached Kotlin 2.0.21 compiler and JUnit directly because Gradle could
 not start its local daemon socket in this session. These results establish decoder behavior;
-device and live-delivery acceptance remain open.
+they did not exercise a device or a live distributor.

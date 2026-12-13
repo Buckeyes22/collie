@@ -96,7 +96,28 @@ class StartupApplicationIntegrationTest {
         val main = Robolectric.buildActivity(com.lateapex.collie.ui.DashboardActivity::class.java).create().get()
         assertFalse(ActivityServerDestination.retain(main, graph).hasLane)
         val root = main.findViewById<android.widget.FrameLayout>(android.R.id.content)
+        assertTrue(root.getChildAt(0) is android.widget.ScrollView)
         assertTrue(text(root).contains(main.getString(R.string.startup_storage_recovery_title)))
+        assertTrue(text(root).contains(main.getString(R.string.startup_storage_recovery_retry)))
+        assertTrue(text(root).contains(main.getString(R.string.startup_storage_recovery_settings)))
+        assertTrue(text(root).contains(main.getString(R.string.startup_storage_recovery_updates)))
+        assertFalse(text(root).contains(main.getString(R.string.ms029_servers_title)))
+        fun buttons(view: android.view.View): List<android.widget.Button> = when (view) {
+            is android.widget.Button -> listOf(view)
+            is android.view.ViewGroup -> (0 until view.childCount).flatMap { buttons(view.getChildAt(it)) }
+            else -> emptyList()
+        }
+        val retry = buttons(root).single { it.text == main.getString(R.string.startup_storage_recovery_retry) }
+        assertTrue(retry.performClick())
+        assertFalse(retry.isEnabled)
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        while (!retry.isEnabled && System.nanoTime() < deadline) {
+            org.robolectric.Shadows.shadowOf(main.mainLooper).idle()
+            Thread.sleep(5)
+        }
+        assertTrue(retry.isEnabled)
+        assertTrue(app.container.startupState is StartupMigrationState.RecoveryRequired)
+        assertFalse(app.container.serverOwnedEntryPointsEnabled)
         main.finish()
     }
 

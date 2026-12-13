@@ -53,7 +53,17 @@ class ServerManagementCompositionTest {
         try {
             val destination = ActivityServerDestination.retain(activity, graph)
             val actor = requireNotNull(destination.repository.readContext(requireNotNull(destination.target).scope))
-            DashboardActivity::class.java.getDeclaredMethod("openServerPicker").apply { isAccessible = true }.invoke(activity)
+            val render = DashboardActivity::class.java.getDeclaredMethod("render", MainUiState::class.java)
+                .apply { isAccessible = true }
+            render.invoke(activity, MainUiState(configured = true, pairingRequired = true))
+            assertTrue(activity.findViewById<View>(R.id.setup_settings_button).performClick())
+            assertEquals(SettingsActivity::class.java.name, shadowOf(activity).nextStartedActivity.component?.className)
+            assertTrue(activity.findViewById<View>(R.id.saved_pairing_review_button).performClick())
+            assertTrue(org.robolectric.shadows.ShadowDialog.getLatestDialog().isShowing)
+            org.robolectric.shadows.ShadowDialog.getLatestDialog().dismiss()
+            idle()
+            render.invoke(activity, MainUiState(configured = true, paired = true))
+            assertTrue(activity.findViewById<View>(R.id.dashboard_servers_button).performClick())
             val picker = DashboardActivity::class.java.getDeclaredField("serverPicker").apply { isAccessible = true }
                 .get(activity) as ServerPickerManagement
             val mutations = ServerPickerManagement::class.java.getDeclaredField("mutations").apply { isAccessible = true }
@@ -63,10 +73,28 @@ class ServerManagementCompositionTest {
                 mutations.submit {}.get(3, java.util.concurrent.TimeUnit.SECONDS)
                 idle()
             }
-            picker.showManageServers()
-            idle()
             fun rows() = ServerPickerManagement::class.java.getDeclaredField("activeRows").apply { isAccessible = true }
                 .get(picker) as LinearLayout
+            idle()
+            // Render an unavailable capture without damaging the real fixture registry.
+            val type = ServerPickerManagement::class.java
+            type.getDeclaredField("captureFailed").apply { isAccessible = true }.setBoolean(picker, true)
+            val epoch = type.getDeclaredField("presentationEpoch").apply { isAccessible = true }.getLong(picker)
+            type.getDeclaredMethod("render", LinearLayout::class.java, Long::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+                .invoke(picker, rows(), epoch, false, false)
+            val retry = descendants(rows()).filterIsInstance<TextView>()
+                .single { it.text.toString() == activity.getString(R.string.ms029_retry) }
+            assertTrue(retry.performClick())
+            assertFalse(retry.isAttachedToWindow)
+            val add = descendants(rows()).filterIsInstance<TextView>()
+                .single { it.text.toString() == activity.getString(R.string.ms029_add_server) }
+            assertTrue(add.performClick())
+            val pairing = requireNotNull(shadowOf(activity).nextStartedActivity)
+            assertEquals(ServerPairingActivity::class.java.name, pairing.component?.className)
+            assertEquals(navigation.revision, graph.dashboardNavigation.capture().revision)
+            picker.showManageServers()
+            idle()
             fun card(mount: String): ViewGroup = descendants(rows()).filterIsInstance<ViewGroup>()
                 .first { it.contentDescription?.contains(mount) == true }
             fun action(resource: Int): View = descendants(card("/mount")).filterIsInstance<TextView>()
@@ -100,6 +128,11 @@ class ServerManagementCompositionTest {
             assertTrue(move.isEnabled)
             move.performClick()
             settled { registry.capture().records.sortedBy { it.savedServer.sortOrder }.map { it.serverId } == listOf(b.serverId, a.serverId) }
+
+            val up = action(R.string.ms029_move_up)
+            assertTrue(up.isEnabled)
+            assertTrue(up.performClick())
+            settled { registry.capture().records.sortedBy { it.savedServer.sortOrder }.map { it.serverId } == listOf(a.serverId, b.serverId) }
 
             for (original in listOf(a, b)) {
                 val current = requireNotNull(registry.find(original.serverId))

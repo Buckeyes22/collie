@@ -56,6 +56,8 @@ class AgentControlReceiptRoutingTest {
         private val routing = LegacyActivityFixture(app)
         private val connection = Connection(CollieOrigin("https://agent-receipt.fixture/"), "phone A", "fixture-token-a")
         var writes = 0
+        var viewReads = 0
+        val applied = mutableListOf<AgentViewRequest>()
         val wires = mutableListOf<ByteArray>()
         val metadataReads = mutableListOf<Pair<Connection, String?>>()
         val operationScopes = mutableListOf<Scope>()
@@ -80,7 +82,16 @@ class AgentControlReceiptRoutingTest {
                     metadataReads += (args[0] as Connection) to id
                     ApiResult.Success(MetadataRouteResponse(true, target = "pane", operation = id?.let { operation(it, "agentMetadata") }), 200)
                 }
-                "agentView" -> ApiResult.Success(AgentViewRouteResponse(true, authoritative = true, reconcileRequired = false), 200)
+                "agentView" -> {
+                    viewReads++
+                    ApiResult.Success(AgentViewRouteResponse(true, authoritative = true, reconcileRequired = false), 200)
+                }
+                "setAgentView" -> {
+                    val request = args!![1] as AgentViewRequest
+                    applied.add(request)
+                    ApiResult.Success(AgentViewRouteResponse(true, requestId = request.requestId,
+                        source = "collie.native.fixture", receipt = true), 200)
+                }
                 "controlOperation" -> {
                     operationScopes += args!![1] as Scope
                     ApiResult.Success(ControlOperationResponse(true, operation(args[2] as String, "agentViews")), 200)
@@ -146,6 +157,73 @@ class AgentControlReceiptRoutingTest {
         private fun operation(id: String, capability: String): ControlOperation {
             val now = System.currentTimeMillis()
             return ControlOperation(1, id, "unknown", capability, "a".repeat(64), now, now)
+        }
+    }
+
+    @Test fun metadataRefreshAndSaveValidateAndSubmitTheEditedValues() {
+        Fixture().use { f ->
+            val controller = Robolectric.buildActivity(AgentMetadataActivity::class.java, f.metadataIntent()).create().start().resume()
+            try {
+                val activity = controller.get()
+                f.assertActor(activity)
+                val before = f.metadataReads.size
+                assertTrue(button(activity, R.string.agent_metadata_refresh).performClick())
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(f.metadataReads.size > before)
+                val fields = descendants(activity.window.decorView).filterIsInstance<android.widget.EditText>().toList()
+                assertEquals(5, fields.size)
+                listOf(" Review ", "Builder", "status", "ready", "0").forEachIndexed { i, text -> fields[i].setText(text) }
+                assertTrue(button(activity, R.string.agent_metadata_save).performClick())
+                assertEquals(0, f.writes)
+                assertTrue(descendants(activity.window.decorView).filterIsInstance<TextView>().any {
+                    it.text.toString() == activity.getString(R.string.agent_metadata_invalid)
+                })
+                fields.last().setText("90")
+                assertTrue(button(activity, R.string.agent_metadata_save).performClick())
+                assertEquals(1, f.writes)
+                val sent = f.app.container.json.decodeFromString(PaneMetadataRequest.serializer(), f.wires.single().decodeToString())
+                assertEquals("Review", sent.title)
+                assertEquals("Builder", sent.displayAgent)
+                assertEquals("codex", sent.agent)
+                assertEquals(mapOf("status" to "ready"), sent.tokens)
+                assertEquals(90_000L, sent.ttlMs)
+                f.releaseWrite()
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
+
+    @Test fun viewPreviewIsLocalAndOnlyAnExplicitApplyPostsTheReviewedFilter() {
+        Fixture().use { f ->
+            val controller = Robolectric.buildActivity(AgentViewActivity::class.java, f.viewIntent()).create().start().resume()
+            try {
+                val activity = controller.get()
+                f.assertActor(activity)
+                val before = f.viewReads
+                assertTrue(button(activity, R.string.agent_view_refresh).performClick())
+                shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(f.viewReads > before)
+                val fields = descendants(activity.window.decorView).filterIsInstance<android.widget.EditText>().toList()
+                assertEquals(3, fields.size)
+                fields[0].setText("invalid")
+                assertTrue(button(activity, R.string.agent_view_preview_local).performClick())
+                assertTrue(descendants(activity.window.decorView).filterIsInstance<TextView>().any {
+                    it.text.toString() == activity.getString(R.string.agent_view_invalid)
+                })
+                val filter = """{"op":"eq","field":"agent","value":"codex"}"""
+                fields[0].setText(filter)
+                fields[1].setText("[]")
+                fields[2].setText(" Local review ")
+                assertTrue(button(activity, R.string.agent_view_preview_local).performClick())
+                assertTrue(descendants(activity.window.decorView).filterIsInstance<TextView>().any {
+                    it.text.toString() == activity.getString(R.string.agent_view_local_count, 1, 0)
+                })
+                assertTrue(f.applied.isEmpty())
+                assertTrue(button(activity, R.string.agent_view_apply_terminal).performClick())
+                val sent = f.applied.single()
+                assertEquals(filter, sent.filter.toString())
+                assertEquals("Local review", sent.label)
+                assertTrue(sent.sort.isEmpty())
+            } finally { controller.pause().stop().destroy() }
         }
     }
 

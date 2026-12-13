@@ -22,6 +22,14 @@
         android:orientation="horizontal"
         android:paddingHorizontal="8dp">
 
+        <LinearLayout
+            android:id="@+id/pane_header_title_row"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
         <androidx.appcompat.widget.AppCompatImageButton
             android:id="@+id/back_button"
             style="@style/Widget.Collie.Header.IconButton"
@@ -108,6 +116,15 @@
                 android:visibility="gone" />
         </LinearLayout>
 
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/pane_header_actions_row"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
         <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/files_button"
             style="@style/Widget.AppCompat.Button.Borderless"
@@ -125,6 +142,7 @@
             android:padding="10dp"
             android:src="@drawable/ic_pane_more"
             app:tint="@color/collie_foreground" />
+        </LinearLayout>
     </LinearLayout>
 
     <LinearLayout
@@ -165,7 +183,7 @@
                 android:contentDescription="@string/pane_new_tab"
                 android:text="@string/pane_add_symbol"
                 android:textAllCaps="false"
-                android:textSize="20sp" />
+                android:textSize="20dp" />
 
             <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/hide_tabs_button"

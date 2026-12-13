@@ -62,13 +62,14 @@ class ChangesActivityTest {
         }
         val file = ChangedFile("src/a.kt", null, ChangeStatus.MODIFIED, 1, 0, false)
         var diffReads = 0
+        val lookups = mutableListOf<ChangesLookup>()
         val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                 ApiResult.Success(
                     ChangesListAnswer(target, "Project", null, ChangesListState.Available(
                         "/opaque/server/root", listOf(ChangedRepo(".", "repo", listOf(file))), false, false, emptyList(),
                     )), 200,
-                )
+                ).also { lookups += lookup }
 
             override suspend fun changeDiff(
                 connection: Connection,
@@ -99,6 +100,17 @@ class ChangesActivityTest {
             assertTrue(findText(content, "M  src/a.kt") != null)
             assertEquals("Changes", activity.findViewById<TextView>(R.id.changes_title).text.toString())
 
+            val initial = lookups.last()
+            val depth = if (initial.depth == 4) 1 else 4
+            findText(content, activity.getString(R.string.changes_depth_label, initial.depth))!!.performClick()
+            val picker = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+            picker.listView.performItemClick(null, depth - 1, (depth - 1).toLong())
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(initial.copy(depth = depth), lookups.last())
+            findText(content, activity.getString(R.string.changes_nested))!!.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(ChangesLookup(depth, !initial.nested), lookups.last())
+
             findText(content, "M  src/a.kt")!!.performClick()
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals(1, diffReads)
@@ -112,6 +124,10 @@ class ChangesActivityTest {
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(findText(controller.get().findViewById(R.id.changes_content), "   1 │ +new line") != null)
             assertEquals(1, diffReads)
+            controller.get().onBackPressedDispatcher.onBackPressed()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNotNull(findText(controller.get().findViewById(R.id.changes_content), "M  src/a.kt"))
+            assertFalse(controller.get().isFinishing)
         } finally {
             controller.pause().stop().destroy()
         }
@@ -142,7 +158,12 @@ class ChangesActivityTest {
     }
 
     @Test
-    fun truncatedLastCommitShowsIncompleteNoticeAndItsFileUsesCommitDiffEndpoint() {
+    fun truncatedLastCommitShowsIncompleteNoticeAndItsFileUsesCommitDiffEndpoint() = verifyLatest(false)
+
+    @Test
+    fun cleanRepositoryCanStillReadLastCommit() = verifyLatest(true)
+
+    private fun verifyLatest(clean: Boolean) {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         val store = connectedStore()
         val file = ChangedFile("src/a.kt", null, ChangeStatus.MODIFIED, 1, 0, false)
@@ -152,7 +173,8 @@ class ChangesActivityTest {
         val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                 ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
-                    "/opaque/root", listOf(ChangedRepo(".", "repo", listOf(file))), false, false, emptyList(),
+                    "/opaque/root", if (clean) emptyList() else listOf(ChangedRepo(".", "repo", listOf(file))),
+                    false, false, if (clean) listOf(com.lateapex.collie.network.CleanRepo(".", "repo")) else emptyList(),
                 )), 200)
 
             override suspend fun changeCommit(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup, repo: String, commitHash: String?) =
@@ -192,7 +214,12 @@ class ChangesActivityTest {
     }
 
     @Test
-    fun commitHistoryPagesWithoutDuplicatesAndReturnsFromSelectedCommitDetail() {
+    fun commitHistoryPagesWithoutDuplicatesAndReturnsFromSelectedCommitDetail() = verifyHistory(true)
+
+    @Test
+    fun modifiedRepositoryCanStillPageHistory() = verifyHistory(false)
+
+    private fun verifyHistory(clean: Boolean) {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         val store = connectedStore()
         val target = ChangesTarget.Workspace("workspace")
@@ -203,7 +230,8 @@ class ChangesActivityTest {
         val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
             override suspend fun changes(connection: Connection, target: ChangesTarget, scope: Scope, lookup: ChangesLookup) =
                 ApiResult.Success(ChangesListAnswer(target, "Project", null, ChangesListState.Available(
-                    "/opaque/root", emptyList(), false, false, listOf(com.lateapex.collie.network.CleanRepo(".", "repo")),
+                    "/opaque/root", if (clean) emptyList() else listOf(ChangedRepo(".", "repo", listOf(commitFile))),
+                    false, false, if (clean) listOf(com.lateapex.collie.network.CleanRepo(".", "repo")) else emptyList(),
                 )), 200)
 
             override suspend fun changeCommitHistory(
@@ -226,7 +254,7 @@ class ChangesActivityTest {
             ): ApiResult<ChangeCommitAnswer> {
                 detailReads++
                 return ApiResult.Success(ChangeCommitAnswer(target, "Project", ChangeCommitState.Available(
-                    repo, "repo", ChangeCommitInfo(commitHash!!, commitHash.take(7), "revision ${hashes.indexOf(commitHash)}", "author", 1),
+                    repo, "repo", ChangeCommitInfo(commitHash!!, commitHash.take(7), "revision ${hashes.indexOf(commitHash)}", "author", 1_700_000_000L),
                     listOf(commitFile), false,
                 )), 200)
             }
@@ -242,7 +270,9 @@ class ChangesActivityTest {
             findText(content, "Commit history")!!.performClick()
             shadowOf(Looper.getMainLooper()).idle()
             content = controller.get().findViewById(R.id.changes_content)
-            assertNotNull(findText(content, hashes[0].take(7) + "  revision 0"))
+            val firstCommit = requireNotNull(findText(content, hashes[0].take(7) + "  revision 0"))
+            assertTrue(firstCommit.text.contains("2023"))
+            assertFalse(firstCommit.text.contains("1700000000"))
             assertNotNull(findText(content, hashes[1].take(7) + "  revision 1"))
             findText(content, "Older commits")!!.performClick()
             shadowOf(Looper.getMainLooper()).idle()
@@ -256,7 +286,7 @@ class ChangesActivityTest {
             shadowOf(Looper.getMainLooper()).idle()
             content = controller.get().findViewById(R.id.changes_content)
             assertEquals(1, detailReads)
-            assertNotNull(findText(content, "revision 1"))
+            assertTrue(requireNotNull(findText(content, "revision 1")).text.contains("2023"))
             assertNotNull(findText(content, "Selected commit"))
             assertNull(findText(content, "Last commit"))
             assertNotNull(findText(content, "M  src/a.kt"))
@@ -265,6 +295,9 @@ class ChangesActivityTest {
             content = controller.get().findViewById(R.id.changes_content)
             assertNotNull(findText(content, hashes[0].take(7) + "  revision 0"))
             assertEquals(listOf(hashes[0], hashes[1], hashes[2]), seen)
+            findText(content, app.getString(R.string.changes_back_to_list))!!.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNotNull(findText(content, "Commit history"))
         } finally {
             controller.pause().stop().destroy()
         }
@@ -374,6 +407,12 @@ class ChangesActivityTest {
             content = recreatedActivity.findViewById(R.id.changes_content)
             assertEquals(100, fileRowCount(content))
             assertNotNull(findText(content, "Files 101–200 of 20000"))
+            findText(content, app.getString(R.string.changes_previous_files))!!.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNotNull(findText(content, "Files 1–100 of 20000"))
+            recreatedActivity.findViewById<View>(R.id.changes_back).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(recreatedActivity.isFinishing)
         } finally {
             controller.pause().stop().destroy()
         }

@@ -31,6 +31,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+private val commitTimestamp = java.time.format.DateTimeFormatter
+    .ofLocalizedDateTime(java.time.format.FormatStyle.MEDIUM)
+    .withLocale(java.util.Locale.ENGLISH)
+
+internal fun ChangeCommitInfo.displayTime(): String =
+    commitTimestamp.withZone(java.time.ZoneId.systemDefault()).format(java.time.Instant.ofEpochSecond(timeSeconds))
+
 internal data class ChangesScreenState(
     val loading: Boolean = false,
     val list: ChangesListAnswer? = null,
@@ -239,7 +246,7 @@ internal class ChangesViewModel(
                             append(state.commit.subject)
                             append("\n\n").append(state.commit.shortHash)
                             append(" · ").append(state.commit.author)
-                            append(" · ").append(state.commit.timeSeconds)
+                            append(" · ").append(state.commit.displayTime())
                         }
                         mutableState.value = mutableState.value.copy(
                             loading = false, selection = selection,

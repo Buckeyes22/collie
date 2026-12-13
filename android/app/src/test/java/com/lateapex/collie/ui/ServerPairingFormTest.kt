@@ -2,10 +2,14 @@ package com.lateapex.collie.ui
 
 import android.content.Context
 import android.view.ContextThemeWrapper
+import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ApplicationProvider
 import com.google.android.material.button.MaterialButton
 import com.lateapex.collie.ControlledStartupApplication
@@ -136,12 +140,29 @@ class ServerPairingFormTest {
         val root = activity.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0) as android.view.ViewGroup
         assertEquals(activity.getString(R.string.server_pairing_failure_unavailable),
             (root.getChildAt(0) as TextView).text.toString())
-        activityControllerDestroy(activity)
+        val cancel = descendants(root).filterIsInstance<MaterialButton>().single {
+            it.text.toString() == activity.getString(R.string.server_pairing_cancel)
+        }
+        assertTrue(cancel.performClick())
+        assertTrue(activity.isFinishing)
     }
 
-    private fun activityControllerDestroy(activity: ServerPairingActivity) {
-        // This helper is used only for malformed routes that never create a controller.
-        activity.finish()
+    private fun assertScrollableAboveKeyboard(view: android.view.ViewGroup) {
+        val scroll = view.getChildAt(0)
+        assertTrue(scroll is android.widget.ScrollView)
+        ViewCompat.dispatchApplyWindowInsets(
+            view,
+            WindowInsetsCompat.Builder()
+                .setInsets(WindowInsetsCompat.Type.systemBars(), Insets.of(0, 42, 0, 24))
+                .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, 260))
+                .build(),
+        )
+        assertEquals(42, view.paddingTop)
+        assertEquals(260, view.paddingBottom)
+        val exact = View.MeasureSpec.EXACTLY
+        view.measure(View.MeasureSpec.makeMeasureSpec(360, exact), View.MeasureSpec.makeMeasureSpec(420, exact))
+        view.layout(0, 0, 360, 420)
+        assertTrue("The last controls remain reachable with the keyboard open", scroll.canScrollVertically(1))
     }
 
     @Test fun productionActivityOpensOnlyAfterReadyAndUsesSecureFreshForm() {
@@ -156,7 +177,9 @@ class ServerPairingFormTest {
         val activity = activityController.get()
         fun assertPairingPrivacyContract(): EditText {
             val content = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
-            val form = content.getChildAt(0) as ServerPairingForm
+            val viewport = content.getChildAt(0) as android.widget.FrameLayout
+            val form = viewport.getChildAt(0) as ServerPairingForm
+            assertScrollableAboveKeyboard(viewport)
             val formContent = form.getChildAt(0)
             assertEquals(android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS,
                 form.importantForAutofill)
@@ -323,6 +346,7 @@ class ServerPairingFormTest {
         val activity = activityController.get()
         val content = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
         val firstRoot = content.getChildAt(0) as android.view.ViewGroup
+        assertScrollableAboveKeyboard(firstRoot)
         val firstAck = reviewButton(firstRoot)
         assertNotNull(firstAck)
         assertTrue(descendants(firstRoot).filterIsInstance<TextView>()
@@ -352,6 +376,12 @@ class ServerPairingFormTest {
         assertNotSame(replacementRoot, reopenedRoot)
         assertNotNull(reviewButton(reopenedRoot))
         requireNotNull(replacementAck).performClick()
+        assertEquals(listOf(currentMarker), app.container.serverPairingService.uncertainAttempts())
+        val cancel = descendants(reopenedRoot).filterIsInstance<MaterialButton>().single {
+            it.text.toString() == activity.getString(R.string.server_pairing_cancel)
+        }
+        assertTrue(cancel.performClick())
+        assertTrue(activity.isFinishing)
         assertEquals(listOf(currentMarker), app.container.serverPairingService.uncertainAttempts())
         activityController.destroy()
     }

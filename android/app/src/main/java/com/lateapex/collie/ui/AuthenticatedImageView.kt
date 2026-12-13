@@ -12,6 +12,7 @@ import android.widget.ImageView
 import android.widget.TextView
 import android.widget.LinearLayout
 import android.widget.Button
+import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
 import com.lateapex.collie.R
 import com.lateapex.collie.data.ScopedImageLoader
@@ -215,6 +216,12 @@ private object ImageViewer {
                 detector.onTouchEvent(event)
                 when (event.actionMasked) {
                     android.view.MotionEvent.ACTION_DOWN -> { lastX = event.x; lastY = event.y }
+                    android.view.MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount == 2) {
+                        // The remaining finger starts the drag where the pinch ended.
+                        val remaining = 1 - event.actionIndex
+                        lastX = event.getX(remaining)
+                        lastY = event.getY(remaining)
+                    }
                     android.view.MotionEvent.ACTION_MOVE -> if (event.pointerCount == 1) {
                         matrix.postTranslate(event.x - lastX, event.y - lastY)
                         imageMatrix = matrix
@@ -254,8 +261,8 @@ private object ImageViewer {
         }
         dialog.show()
         dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        view.post {
-            if (!dialog.isShowing || !loader.isCurrent(readContext) || bitmap.isRecycled) return@post
+        view.doOnLayout {
+            if (!dialog.isShowing || !loader.isCurrent(readContext) || bitmap.isRecycled) return@doOnLayout
             val source = RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat())
             val target = RectF(0f, 0f, view.width.toFloat(), view.height.toFloat())
             matrix.setRectToRect(source, target, Matrix.ScaleToFit.CENTER)

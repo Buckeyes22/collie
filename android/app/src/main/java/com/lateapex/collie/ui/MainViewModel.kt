@@ -618,8 +618,31 @@ class MainViewModel internal constructor(
         scope: Scope = currentScope,
     ): ApiResult<WorktreeOpenResponse> = repository.openWorktree(workspaceId, path, scope)
 
-    suspend fun planWorktreeRemoval(workspaceId: String, force: Boolean = false, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null): ApiResult<com.lateapex.collie.network.WorktreeRemovePlanResponse> =
-        repository.planWorktreeRemoval(workspaceId, force, scope, expectedContext)
+    suspend fun planWorktreeRemoval(
+        workspaceId: String,
+        force: Boolean = false,
+        scope: Scope = currentScope,
+        expectedContext: ScopedReadContext? = null,
+    ): ApiResult<com.lateapex.collie.network.WorktreeRemovePlanResponse> {
+        // A dirty-worktree refusal clears write authorization. The user's separate force
+        // review must recheck this same actor before presenting an actionable plan.
+        if (force && expectedContext != null) {
+            if (!repository.isCurrent(expectedContext) || expectedContext.requestScope != scope) return staleScopeResult()
+            if (!repository.writesAllowed(scope, expectedContext.key.subjectIdentity)) {
+                when (val refreshed = repository.snapshot(scope, expectedContext)) {
+                    is ApiResult.Failure -> return refreshed
+                    is ApiResult.NotModified -> return refreshed
+                    is ApiResult.Success -> {
+                        if (!repository.isCurrent(expectedContext)) return staleScopeResult()
+                        if (!repository.writesAllowed(scope, expectedContext.key.subjectIdentity)) {
+                            return ApiResult.Failure(ApiFailure.Http(403, "device not authorised", "device.not_authorised"))
+                        }
+                    }
+                }
+            }
+        }
+        return repository.planWorktreeRemoval(workspaceId, force, scope, expectedContext)
+    }
 
     suspend fun removeWorktreeIntent(workspaceId: String, requestId: String, planToken: String, force: Boolean, scope: Scope = currentScope, expectedContext: ScopedReadContext? = null, plan: com.lateapex.collie.network.WorktreeRemovePlanResponse? = null): ApiResult<com.lateapex.collie.network.WorktreeRemoveResponse> =
         repository.removeWorktreeIntent(workspaceId, requestId, planToken, force, scope, expectedContext, plan)

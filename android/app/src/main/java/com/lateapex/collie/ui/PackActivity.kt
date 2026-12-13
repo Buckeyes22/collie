@@ -387,7 +387,7 @@ class PackActivity : AppCompatActivity() {
             }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
         addView(CollieHeadingTextView(this@PackActivity).apply {
-            text = listOfNotNull(destination.ownerDisplayName, getString(R.string.pack_title)).joinToString(" · ")
+            serverHeading(getString(R.string.pack_title), destination.ownerDisplayName)
             textSize = 18f
             setTextColor(color(R.color.collie_foreground))
             setPadding(dp(8), 0, 0, 0)
@@ -399,6 +399,7 @@ class PackActivity : AppCompatActivity() {
             setOnClickListener { startActivity(destination.putOn(Intent(this@PackActivity, MachinesActivity::class.java),
                 NavigationTarget(NavigationTargetKind.MACHINES, returnScope))) }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+        stackCrowdedHeader()
     }
 
     private fun emptyCard(): LinearLayout = LinearLayout(this).apply {

@@ -26,6 +26,7 @@ internal data class FilesScreenState(
     val loading: Boolean = true,
     val answer: FilesAnswer? = null,
     val path: String? = null,
+    val resolvingReference: Boolean = false,
     val directory: String = "",
     val ignored: Boolean = false,
     val error: FilesMessage? = null,
@@ -71,7 +72,7 @@ internal class FilesViewModel(
             pageRetired = true
             val currentFailure = repository.accessFailure
             val previous = mutableState.value
-            mutableState.value = FilesScreenState(loading = false, path = previous.path,
+            mutableState.value = FilesScreenState(loading = false, path = previous.path, resolvingReference = previous.resolvingReference,
                 directory = previous.directory, ignored = previous.ignored,
                 error = if (reason == AuthorityInvalidation.ACCESS_FROZEN && currentFailure != null) failure(currentFailure)
                     else if (reason == AuthorityInvalidation.PAIRING_RETIRED) FilesMessage.UNAUTHORIZED else FilesMessage.NOT_CONNECTED)
@@ -101,7 +102,11 @@ internal class FilesViewModel(
     fun refresh() {
         val current = mutableState.value
         val path = current.path?.let(RelativeFilePath::parse)
-        if (path != null) read(path) else loadDirectory(current.directory, current.ignored)
+        when {
+            path == null -> loadDirectory(current.directory, current.ignored)
+            current.resolvingReference -> openReference(path.value)
+            else -> read(path)
+        }
     }
 
     fun openDirectory(path: String) {
@@ -128,9 +133,9 @@ internal class FilesViewModel(
 
     /** A printed/document link is classified by the server's scoped read routes, never extension. */
     fun openReference(path: String) {
-        val relative = RelativeFilePath.parse(path) ?: return
+        val relative = RelativeFilePath.parse(path) ?: return openFile(path)
         val parent = relative.value.substringBeforeLast('/', "")
-        request(FilesScreenState(loading = true, directory = parent, ignored = mutableState.value.ignored)) { context ->
+        request(FilesScreenState(loading = true, path = relative.value, resolvingReference = true, directory = parent, ignored = mutableState.value.ignored)) { context ->
             when (val directory = repository.files(target, scope, dir = relative, ignored = mutableState.value.ignored, expectedContext = context)) {
                 is ApiResult.Success -> if (directory.value is FilesAnswer.Listing) directory else repository.files(target, scope, path = relative, expectedContext = context)
                 else -> repository.files(target, scope, path = relative, expectedContext = context)
@@ -217,7 +222,7 @@ internal class FilesViewModel(
                             is FilesAnswer.Unavailable -> loading
                         }
                         mutableState.value = if (accepted) {
-                            navigation.copy(loading = false, answer = result.value, error = error, acceptedContext = context)
+                            navigation.copy(loading = false, resolvingReference = false, answer = result.value, error = error, acceptedContext = context)
                         } else {
                             loading.copy(loading = false, answer = null, error = error ?: FilesMessage.MALFORMED, acceptedContext = null)
                         }

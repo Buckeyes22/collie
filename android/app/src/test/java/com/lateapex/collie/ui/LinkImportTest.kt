@@ -13,6 +13,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
+import com.lateapex.collie.data.SavedServerRemovalResult
 import com.lateapex.collie.domain.CollieOrigin
 import com.lateapex.collie.domain.Connection
 import org.junit.Assert.*
@@ -57,6 +58,24 @@ class LinkImportTest {
         fixtureOwners.asReversed().forEach { runCatching { it.remove() } }
         fixtureOwners.clear()
         LegacyFixtureDependencies.close(app.container)
+    }
+
+    @Test fun cancellingAnAdmittedPreviewCannotHandOffOrPair() {
+        val before = app.container.serverRegistry.capture()
+        val candidate = requireNotNull(LinkImportCoordinator.parseExternal(pairUrl))
+        val id = LinkImportHandoff.putPreview(LinkImportHandoff.Prepared(candidate, ownerFor(candidate)))
+        val controller = Robolectric.buildActivity(LinkImportActivity::class.java,
+            LinkImportActivity.intent(app).putExtra(LinkImportHandoff.EXTRA_ID, id)).create().start().resume()
+        val activity = controller.get()
+        try {
+            val proceed = activity.findViewById<android.view.View>(R.id.link_import_continue)
+            assertTrue(proceed.isEnabled)
+            assertTrue(activity.findViewById<android.view.View>(android.R.id.button2).performClick())
+            assertTrue(activity.isFinishing)
+            proceed.performClick()
+            assertNull(shadowOf(activity).nextStartedActivity)
+            assertEquals(before, app.container.serverRegistry.capture())
+        } finally { controller.pause().stop().destroy() }
     }
 
     @Test fun pairedPaneAndHistoryRequireExactOriginMountAndBoundedTargets() {
@@ -164,10 +183,72 @@ class LinkImportTest {
             resolved.currentCredentialIncarnation)
         assertNull("A successor cannot authorize pairing against a different endpoint", LinkImportCoordinator.parse(
             "https://other.example/settings?pair=ABCD-EF23", replacement))
-        assertTrue("Original-owner removal retires the successor by its saved registry witness",
-            successor.remove() is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
+        removeAndAwaitCleanup(successor)
         assertNull("Removal leaves no saved owner at the retired endpoint",
             app.container.serverRegistry.capture().records.singleOrNull { it.normalizedBaseUrl == origin })
+    }
+
+    @Test fun cancellingQrPickerClearsThePreviousReviewWithoutDecodingOrNavigating() {
+        val controller = Robolectric.buildActivity(LinkImportActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        try {
+            val field = activity.findViewById<EditText>(R.id.link_import_input)
+            val proceed = activity.findViewById<android.view.View>(R.id.link_import_continue)
+            val status = activity.findViewById<TextView>(R.id.link_import_status)
+            field.setText(pairUrl)
+            activity.findViewById<android.view.View>(R.id.link_import_review).performClick()
+            assertTrue(proceed.isEnabled && status.text.isNotBlank())
+            var decoded = false
+            activity.qrDecoderForTests = { decoded = true; pairUrl }
+            assertTrue(activity.findViewById<android.view.View>(R.id.link_import_qr).performClick())
+            val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+            assertEquals(Intent.ACTION_OPEN_DOCUMENT, shadowOf(activity).nextStartedActivity.action)
+            assertTrue(activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_CANCELED, null))
+            shadowOf(activity.mainLooper).idle()
+            assertFalse(decoded)
+            assertFalse(proceed.isEnabled)
+            assertEquals("", field.text.toString())
+            assertEquals("", status.text.toString())
+            assertNull(shadowOf(activity).nextStartedActivity)
+            field.setText(pairUrl)
+            activity.findViewById<android.view.View>(R.id.link_import_review).performClick()
+            assertTrue("A fresh review remains available after cancelling", proceed.isEnabled)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun replacingThenCancellingQrPickerRejectsAnEarlierDelayedDecode() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val controller = Robolectric.buildActivity(LinkImportActivity::class.java).create().start().resume()
+        val held = CompletableDeferred<String>()
+        try {
+            val activity = controller.get()
+            var entered = false
+            activity.qrDecoderForTests = { entered = true; withContext(NonCancellable) { held.await() } }
+            fun pick(): Int {
+                assertTrue(activity.findViewById<android.view.View>(R.id.link_import_qr).performClick())
+                val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+                assertEquals(Intent.ACTION_OPEN_DOCUMENT, shadowOf(activity).nextStartedActivity.action)
+                return request.requestCode
+            }
+            assertTrue(activity.activityResultRegistry.dispatchResult(pick(), Activity.RESULT_OK,
+                Intent().setData(Uri.parse("content://owned-qr/fixture.png"))))
+            runCurrent()
+            assertTrue(entered)
+            assertTrue(activity.activityResultRegistry.dispatchResult(pick(), Activity.RESULT_CANCELED, null))
+            held.complete(pairUrl)
+            runCurrent()
+            assertFalse(activity.findViewById<android.view.View>(R.id.link_import_continue).isEnabled)
+            assertEquals("", activity.findViewById<TextView>(R.id.link_import_status).text.toString())
+            assertNull(shadowOf(activity).nextStartedActivity)
+        } finally {
+            held.complete(pairUrl)
+            controller.pause().stop().destroy()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
     }
 
     @Test fun editingOrStoppingActualPreviewClearsItsAdmissionAndNeverSavesThePairingUri() {
@@ -277,8 +358,7 @@ class LinkImportTest {
                 held.complete(pairUrl); runCurrent()
                 if (!stop) {
                     assertTrue("The decoded QR reaches a reviewed exact owner", activity.findViewById<android.view.View>(R.id.link_import_continue).isEnabled)
-                    assertTrue("The fixture removes the exact reviewed owner", requireNotNull(qrFixture).remove()
-                        is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
+                    removeAndAwaitCleanup(requireNotNull(qrFixture)) { runCurrent() }
                     runCurrent()
                     shadowOf(activity.mainLooper).idle()
                     awaitPreviewRetired(activity)
@@ -311,6 +391,23 @@ class LinkImportTest {
             if (continueButton.isEnabled) Thread.sleep(5)
         }
         assertFalse("The exact saved-owner retirement callback clears the held QR preview", continueButton.isEnabled)
+    }
+
+    private fun removeAndAwaitCleanup(owner: SavedFixtureOwner, pump: () -> Unit = {}) {
+        var result = owner.remove()
+        assertNull("Removal must immediately retire the reviewed owner", app.container.serverRegistry.find(owner.serverId))
+        // Cleanup can still be awaiting acknowledgments. Only retry the original receipt.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (result is SavedServerRemovalResult.Pending && System.nanoTime() < deadline) {
+            assertEquals(owner.serverId, result.status.serverId)
+            pump()
+            shadowOf(app.mainLooper).idle()
+            Thread.sleep(5)
+            result = app.container.serverRemovalCoordinator.retry(result.status.operationId)
+        }
+        val step = (result as? SavedServerRemovalResult.Pending)?.status?.pendingStep
+        assertTrue("Original cleanup must complete (${result.javaClass.simpleName}, $step)",
+            result is SavedServerRemovalResult.Completed)
     }
 
     private fun insertFixture(connection: Connection): SavedFixtureOwner =

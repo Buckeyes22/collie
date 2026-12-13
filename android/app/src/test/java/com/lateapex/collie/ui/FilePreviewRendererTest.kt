@@ -119,6 +119,45 @@ class FilePreviewRendererTest {
         assertNull(pathBomb.svg)
     }
 
+    @Test fun svgPinchScalesRenderedPixelsAndDraggingRepositionsThePreviewUntilRetirement() {
+        val drawing = requireNotNull(FilePreviewRenderer.svg(
+            """<svg width="100" height="100"><rect x="45" y="45" width="10" height="10" fill="red"/></svg>""",
+        ).svg)
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val view = FilePreviewRenderer.createSvgView(context, drawing)
+        val spec = View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY)
+        view.measure(spec, spec)
+        view.layout(0, 0, 800, 800)
+        val bitmap = Bitmap.createBitmap(800, 800, Bitmap.Config.ARGB_8888)
+        fun painted(): List<Int> {
+            bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+            view.draw(Canvas(bitmap))
+            return (0 until bitmap.width).filter { x -> android.graphics.Color.red(bitmap.getPixel(x, 400)) > 200 }
+        }
+        fun touch(action: Int, x: Float): Boolean {
+            val event = android.view.MotionEvent.obtain(0, 10, action, x, 400f, 0)
+            try { return view.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+        val original = painted()
+        assertTrue(original.size in 78..82)
+        view.pinchForTest()
+        val larger = painted()
+        assertTrue(larger.size > original.size)
+        assertTrue(400 in larger)
+        view.pinchForTest(expand = false)
+        val smaller = painted()
+        assertTrue(smaller.size < larger.size)
+        assertTrue(400 in smaller)
+        assertTrue(touch(android.view.MotionEvent.ACTION_DOWN, 400f))
+        assertTrue(touch(android.view.MotionEvent.ACTION_MOVE, 520f))
+        assertTrue(touch(android.view.MotionEvent.ACTION_UP, 520f))
+        assertEquals(smaller.map { it + 120 }, painted())
+        (view as RetirableFilePreview).disposePreview()
+        assertTrue(painted().isEmpty())
+        assertFalse(touch(android.view.MotionEvent.ACTION_DOWN, 400f))
+        bitmap.recycle()
+    }
+
     @Test fun svgUsesThePinnedRendererForViewBoxTransformAndInheritedFill() {
         val drawing = FilePreviewRenderer.svg(
             """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 10 10"><g transform="translate(5 0)" fill="#ff0000"><rect x="0" y="0" width="2" height="2"/></g></svg>""",

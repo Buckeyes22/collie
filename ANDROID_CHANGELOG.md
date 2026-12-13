@@ -5,6 +5,25 @@ Android app releases use `android-vX.Y.Z` tags. The inherited server/PWA history
 
 ## Unreleased
 
+- Restore Pane actions when cancelling Rename and keep new output from interrupting a vertical drag over selectable terminal text.
+- Retry layout reads after validation errors and show the target pane once during confirmation. Show split paths as the entered digits or the root label.
+- Send new tab and workspace destinations in the format the transfer planner expects. Explain invalid workspace names before planning.
+- Recheck the original server’s write permission before offering forced worktree removal after a dirty-worktree refusal.
+
+- Clear the previous link preview when opening the QR image picker so cancellation leaves no stale pairing instructions.
+- Keep image and SVG previews steady when lifting either finger after a pinch. Fit images once the viewer has a measured size.
+- Let authorized users prepare missing plugin configuration directories and manage integrations when optional manifest data is unavailable. Show recovery guidance when an integration plan times out.
+- Keep navigation and actions reachable on narrow screens and at larger font sizes across Dashboard, Settings, workspaces, Pane, Chat, History and server tools.
+- Clear stale launcher and folder choices during refresh. Keep Files retry available beside long errors and wrap Changes details.
+- Distinguish notification controls for servers with the same name, show disabled button states in both themes and remove misleading actions from cleared plugin views.
+
+- Keep first-run setup and recovery usable after rotation. Keep pairing and layout controls clear of the keyboard and system bars at large text sizes.
+- Show folder favourite failures in the active sheet and reject actions from a closed workspace form.
+- Load the correct saved pane in Chat, preserve draft edits during sends and disable writes in read-only mode. Keep Stop visible while recording and prevent conflicting composer actions.
+- Highlight the selected History turn and file match. Restore the current folder, retry linked reads and return to the folder after a failed read. Show local commit times in Changes.
+- Reject malformed layout imports and refresh available actions when returning to the screen.
+- Keep notification actions reachable on narrow screens, retain the permission request’s server across rotation, report failed enable requests and open app settings when channel settings are unavailable.
+
 - Keep saved-server Repair actions styled and spaced consistently, and exclude one-time pairing fields from autofill.
 
 - Restore uploaded attachment details across recreation only for the original saved server, credentials and pane.

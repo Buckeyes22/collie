@@ -7,9 +7,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Spannable
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.method.LinkMovementMethod
+import android.text.style.BackgroundColorSpan
 import android.text.style.ClickableSpan
 import android.view.Gravity
 import android.view.View
@@ -26,6 +28,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
 import androidx.core.view.doOnPreDraw
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -72,6 +75,7 @@ class FilesActivity : AppCompatActivity() {
     // Navigation mode only: a direct reference returns to its caller, not a guessed folder.
     private var returnToOriginOnBack = false
     private var lastFindOffset = 0
+    private val findHighlight by lazy { BackgroundColorSpan(getColor(R.color.collie_find_current)) }
     private var currentSource: FilesAnswer.Source? = null
     @Volatile private var acceptedPageContext: com.lateapex.collie.data.ScopedReadContext? = null
     private var acceptedListing: FilesAnswer.Listing? = null
@@ -119,13 +123,19 @@ class FilesActivity : AppCompatActivity() {
             intent.getBooleanExtra(EXTRA_HANDOFF_REQUIRED, false)
         savedHandoffRequired = handoffRequired
         val directory = if (savedInstanceState != null) savedInstanceState.getString(STATE_DIRECTORY).orEmpty() else intent.getStringExtra(EXTRA_DIRECTORY).orEmpty()
-        val legacyPath = if (savedInstanceState != null) savedInstanceState.getString(STATE_PATH) else intent.getStringExtra(EXTRA_PATH)
+        val legacyPath = intent.getStringExtra(EXTRA_PATH)
         if (addressed?.resourceId != null && legacyPath != null && legacyPath != addressed.resourceId) {
             destination.showUnavailable(this)
             return
         }
-        val path = addressed?.resourceId ?: legacyPath
-        val openReference = if (savedInstanceState == null) intent.getStringExtra(EXTRA_REFERENCE) else null
+        // The envelope identifies the launch path. A later breadcrumb or file selection
+        // belongs to the same pane/workspace and must survive recreation, including a null path.
+        val path = if (savedInstanceState != null) savedInstanceState.getString(STATE_PATH) else addressed?.resourceId ?: legacyPath
+        val openReference = when {
+            savedInstanceState == null -> intent.getStringExtra(EXTRA_REFERENCE)
+            savedInstanceState.getBoolean(STATE_RESOLVING_REFERENCE) -> path
+            else -> null
+        }
         returnToOriginOnBack = savedInstanceState?.getBoolean(STATE_REFERENCE_RETURN)
             ?: (intent.getStringExtra(EXTRA_REFERENCE)?.let { RelativeFilePath.parse(it) != null } == true)
         val initialLine = savedInstanceState?.getInt(STATE_LINE) ?: intent.getIntExtra(EXTRA_LINE, 0)
@@ -198,6 +208,10 @@ class FilesActivity : AppCompatActivity() {
         sourceButton.setOnClickListener { showPreview = false; render(viewModel.state.value) }
         previewButton.setOnClickListener { showPreview = true; render(viewModel.state.value) }
         findViewById<Button>(R.id.files_go_line).setOnClickListener { scrollToLine(findViewById<EditText>(R.id.files_line).text.toString().toIntOrNull() ?: 1) }
+        findViewById<EditText>(R.id.files_find).doAfterTextChanged {
+            lastFindOffset = 0
+            if (::sourceText.isInitialized) (sourceText.text as? Spannable)?.removeSpan(findHighlight)
+        }
         findViewById<Button>(R.id.files_find_next).setOnClickListener { findInSource() }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) { viewModel.state.collect(::render) }
@@ -215,12 +229,8 @@ class FilesActivity : AppCompatActivity() {
             finish()
             return true
         }
-        if (currentSource != null) {
-            showPreview = false
-            viewModel.backToDirectory()
-            return true
-        }
-        if (viewModel.state.value.directory.isNotEmpty()) {
+        val page = viewModel.state.value
+        if (page.path != null || page.directory.isNotEmpty()) {
             viewModel.backToDirectory()
             return true
         }
@@ -236,6 +246,7 @@ class FilesActivity : AppCompatActivity() {
             val state = viewModel.state.value
             outState.putString(STATE_DIRECTORY, state.directory.take(4096))
             outState.putString(STATE_PATH, state.path?.take(4096))
+            outState.putBoolean(STATE_RESOLVING_REFERENCE, state.resolvingReference)
             outState.putBoolean(STATE_IGNORED, state.ignored)
             outState.putBoolean(STATE_PREVIEW, showPreview)
             outState.putInt(STATE_LINE, currentLine.coerceIn(0, 999_999_999))
@@ -294,8 +305,21 @@ class FilesActivity : AppCompatActivity() {
         list.isVisible = listing != null
         sourceScroll.isVisible = source != null && context != null
         findViewById<Button>(R.id.files_retry).isVisible = state.error != null && !state.loading
+        if (listing != null) {
+            showPreview = false
+            pendingAnchor = null
+            currentLine = 0
+            lastFindOffset = 0
+            findViewById<EditText>(R.id.files_line).setText("")
+            findViewById<EditText>(R.id.files_find).error = null
+            sourceScroll.scrollTo(0, 0)
+        }
         sourceButton.isVisible = source != null && !source.binary
-        previewButton.isVisible = false
+        previewButton.isVisible = source != null && !source.binary && source.path.substringAfterLast('.', "").lowercase() in PREVIEW_EXTENSIONS
+        if (source != null && !previewButton.isVisible) {
+            showPreview = false
+            pendingAnchor = null
+        }
         listingControls.isVisible = listing != null
         sourceControls.isVisible = source != null && context != null && !source.binary && !showPreview
         val fileLabel = source?.path?.substringAfterLast('/') ?: target.id
@@ -315,20 +339,14 @@ class FilesActivity : AppCompatActivity() {
             }
         } else adapter.clear()
         if (source != null && context != null) {
-            val raster = source.binary
-            previewButton.isVisible = !source.binary && source.path.substringAfterLast('.', "").lowercase() in PREVIEW_EXTENSIONS
             sourceText = sourceTextView(source)
             sourceContent.removeAllViews()
             if (source.binary) {
-                if (raster && !showPreview && context != null) {
-                    sourceContent.addView(AuthenticatedImageView(
-                        this, imageLoader, context, null,
-                        getString(R.string.files_image_alt, source.path.substringAfterLast('/').ifBlank { getString(R.string.files_image_default_alt) }),
-                        null, target, RelativeFilePath.parse(source.path), source.size, source.mtimeMs,
-                    ), layoutParams())
-                } else {
-                    addNotice(getString(if (raster) R.string.files_not_image else R.string.files_binary))
-                }
+                sourceContent.addView(AuthenticatedImageView(
+                    this, imageLoader, context, null,
+                    getString(R.string.files_image_alt, source.path.substringAfterLast('/').ifBlank { getString(R.string.files_image_default_alt) }),
+                    null, target, RelativeFilePath.parse(source.path), source.size, source.mtimeMs,
+                ), layoutParams())
             } else if (showPreview) {
                 renderPreview(source)
             } else {
@@ -624,17 +642,26 @@ class FilesActivity : AppCompatActivity() {
     private fun findInSource() {
         val source = currentSource ?: return
         val actor = acceptedPageContext?.takeIf(repository::isCurrent) ?: return
-        if (!::sourceText.isInitialized) return
-        val query = findViewById<EditText>(R.id.files_find).text.toString()
+        if (!::sourceText.isInitialized || showPreview) return
+        val field = findViewById<EditText>(R.id.files_find)
+        val query = field.text.toString()
         if (query.isBlank()) return
-        val text = sourceText.text.toString()
-        val match = text.indexOf(query, lastFindOffset.coerceAtMost(text.length), ignoreCase = true).takeIf { it >= 0 }
-            ?: text.indexOf(query, 0, ignoreCase = true)
-        if (match >= 0) sourceScroll.post {
-            if (currentSource !== source || acceptedPageContext !== actor || !repository.isCurrent(actor)) return@post
-            val layout = sourceText.layout ?: return@post
-            sourceScroll.scrollTo(0, layout.getLineTop(layout.getLineForOffset(match)))
-            lastFindOffset = match + query.length
+        // Search only document bytes, never the local truncation notice.
+        val match = source.text.indexOf(query, lastFindOffset.coerceAtMost(source.text.length), ignoreCase = true).takeIf { it >= 0 }
+            ?: source.text.indexOf(query, 0, ignoreCase = true)
+        if (match < 0) {
+            field.error = getString(R.string.files_no_match)
+            return
+        }
+        field.error = null
+        lastFindOffset = match + query.length
+        val view = sourceText
+        (view.text as? Spannable)?.setSpan(findHighlight, match, lastFindOffset, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sourceScroll.post {
+            if (currentSource !== source || sourceText !== view || acceptedPageContext !== actor ||
+                !repository.isCurrent(actor) || field.text.toString() != query) return@post
+            val layout = view.layout ?: return@post
+            sourceScroll.scrollTo(0, view.top + layout.getLineTop(layout.getLineForOffset(match)))
         }
     }
 
@@ -643,17 +670,18 @@ class FilesActivity : AppCompatActivity() {
         val actor = acceptedPageContext?.takeIf(repository::isCurrent) ?: return
         if (!::sourceText.isInitialized) return
         currentLine = line.coerceIn(0, 999_999_999)
-        val layout = sourceText.layout ?: return
-        if (sourceText.lineCount <= 0) return
+        val view = sourceText
+        val layout = view.layout ?: return
+        if (view.lineCount <= 0) return
         var offset = 0
-        repeat((line - 1).coerceIn(0, sourceText.lineCount - 1)) {
-            val next = sourceText.text.indexOf('\n', offset)
-            if (next < 0) return@repeat
+        for (number in 1 until currentLine) {
+            val next = source.text.indexOf('\n', offset)
+            if (next < 0) break
             offset = next + 1
         }
         sourceScroll.post {
-            if (currentSource === source && acceptedPageContext === actor && repository.isCurrent(actor)) {
-                sourceScroll.scrollTo(0, layout.getLineTop(layout.getLineForOffset(offset)))
+            if (sourceText === view && currentSource === source && acceptedPageContext === actor && repository.isCurrent(actor)) {
+                sourceScroll.scrollTo(0, view.top + layout.getLineTop(layout.getLineForOffset(offset)))
             }
         }
     }
@@ -746,6 +774,7 @@ class FilesActivity : AppCompatActivity() {
         private const val STATE_REFERENCE_RETURN = "files.state.reference-return"
         private const val STATE_DIRECTORY = "files.state.directory"
         private const val STATE_PATH = "files.state.path"
+        private const val STATE_RESOLVING_REFERENCE = "files.state.resolving-reference"
         private const val STATE_IGNORED = "files.state.ignored"
         private const val STATE_PREVIEW = "files.state.preview"
         private const val STATE_LINE = "files.state.line"

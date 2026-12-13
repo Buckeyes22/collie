@@ -225,7 +225,7 @@ class ChangesActivity : AppCompatActivity() {
         page.commits.forEach { commit ->
             val label = buildString {
                 append(commit.shortHash).append("  ").append(safeDisplay(commit.subject))
-                append("\n").append(safeDisplay(commit.author)).append(" · ").append(commit.timeSeconds)
+                append("\n").append(safeDisplay(commit.author)).append(" · ").append(commit.displayTime())
             }
             addButton(label) { viewModel.openHistoryCommit(history.repo, commit) }
         }

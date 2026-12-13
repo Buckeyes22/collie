@@ -23,8 +23,11 @@ import androidx.test.espresso.action.Press
 import androidx.test.espresso.action.GeneralLocation
 import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.lateapex.collie.data.SavedServerRemovalResult
+import androidx.test.platform.app.InstrumentationRegistry
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
 import com.lateapex.collie.domain.*
@@ -175,8 +178,8 @@ class NativeInteractionTest {
             onView(withHint(R.string.recipes_run_cwd)).perform(scrollTo(), typeText("/fixture space"), closeSoftKeyboard())
             awaitRecipeButton(scenario, R.string.recipes_run, true)
             onView(allOf(withText(R.string.recipes_run), isAssignableFrom(com.google.android.material.button.MaterialButton::class.java))).perform(scrollTo(), click())
-            onView(withText(R.string.recipes_no_prompt_ack)).check(matches(isDisplayed()))
-            onView(withId(android.R.id.message)).check(matches(withText(org.hamcrest.Matchers.containsString(exact))))
+            onView(withText(R.string.recipes_no_prompt_ack)).inRoot(isDialog()).check(matches(isDisplayed()))
+            onView(withId(android.R.id.message)).inRoot(isDialog()).check(matches(withText(org.hamcrest.Matchers.containsString(exact))))
             assertTrue(api.recipeRunBodies.isEmpty())
             onView(withText(R.string.recipes_no_prompt_ack)).perform(click())
             awaitRecipeButton(scenario, R.string.recipes_retry_run, false)
@@ -192,7 +195,7 @@ class NativeInteractionTest {
             awaitRecipeButton(scenario, R.string.recipes_retry_run, true)
             assertEquals("Read-only reload must not replay", 1, api.recipeRunBodies.size)
             onView(withText(R.string.recipes_retry_run)).perform(scrollTo(), click())
-            onView(withId(android.R.id.message)).check(matches(withText(org.hamcrest.Matchers.containsString(exact))))
+            onView(withId(android.R.id.message)).inRoot(isDialog()).check(matches(withText(org.hamcrest.Matchers.containsString(exact))))
             onView(allOf(withText(R.string.recipes_retry_run), withId(android.R.id.button1))).perform(click())
             awaitRecipeButton(scenario, R.string.recipes_retry_run, false)
             assertEquals(listOf(first, first), api.recipeRunBodies.toList())
@@ -206,7 +209,7 @@ class NativeInteractionTest {
             onView(withHint(R.string.recipes_run_input)).perform(scrollTo(), typeText("printf retired-fixture"), closeSoftKeyboard())
             awaitRecipeButton(scenario, R.string.recipes_run, true)
             onView(allOf(withText(R.string.recipes_run), isAssignableFrom(com.google.android.material.button.MaterialButton::class.java))).perform(scrollTo(), click())
-            onView(withText(R.string.recipes_no_prompt_ack)).check(matches(isDisplayed()))
+            onView(withText(R.string.recipes_no_prompt_ack)).inRoot(isDialog()).check(matches(isDisplayed()))
             var retainedOriginalAck: View? = null
             var retainedOriginalMessage: TextView? = null
             onView(withId(android.R.id.message)).perform(object : ViewAction {
@@ -222,10 +225,18 @@ class NativeInteractionTest {
                 override fun perform(ui: UiController, view: View) { retainedOriginalAck = view }
             })
             val originalAck = requireNotNull(retainedOriginalAck)
-            scenario.onActivity {
-                val removed = owner.removeOriginalForTest()
-                assertTrue("The exact captured original owner removal must complete", removed is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
+            app.container.serverRuntimeManager.awaitQueuedReconciliationForTesting()
+            lateinit var removed: SavedServerRemovalResult
+            scenario.onActivity { removed = owner.removeOriginalForTest() }
+            // Acknowledge any outstanding cleanup after the original UI callbacks have drained.
+            val pending = removed as? SavedServerRemovalResult.Pending
+            if (pending != null) {
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                removed = app.container.serverRemovalCoordinator.retry(pending.status.operationId)
             }
+            val step = (removed as? SavedServerRemovalResult.Pending)?.status?.pendingStep
+            assertTrue("Original owner removal must complete (${removed.javaClass.simpleName}, $step)",
+                removed is SavedServerRemovalResult.Completed)
             onView(withText(R.string.recipes_no_prompt_ack)).check(doesNotExist())
             scenario.onActivity {
                 assertEquals("Retirement must scrub the retained private command copy", "", originalMessage.text.toString())
@@ -426,11 +437,12 @@ class NativeInteractionTest {
 
     @Test fun settingsPairFormUsesTheEnteredCodeAndLabel() {
         api.pairedDevice = null
-        val added = addServerThroughActualPairingForm("Fixture paired phone")
+        val label = fixtureDeviceLabel("Fixture paired phone")
+        val added = addServerThroughActualPairingForm(label)
         val record = requireNotNull(app.container.serverRegistry.find(added.serverId))
         try {
             assertEquals(added.incarnation, record.credentialIncarnationId)
-            assertEquals("Fixture paired phone", record.activeConnection?.label)
+            assertEquals(label, record.activeConnection?.label)
         } finally {
             app.container.serverRemovalCoordinator.remove(record)
         }
@@ -516,6 +528,7 @@ class NativeInteractionTest {
     @Test fun packNodeOpensDetailsAndCloseReturnsToFormation() {
         ActivityScenario.launch<PackActivity>(owner.envelope(NavigationTarget(NavigationTargetKind.CREW))
             .putOn(Intent(app, PackActivity::class.java))).use {
+            awaitDisplayed(R.id.pack_formation)
             onView(withId(R.id.pack_formation)).perform(androidx.test.espresso.action.GeneralClickAction(
                 androidx.test.espresso.action.Tap.SINGLE,
                 { view ->
@@ -714,7 +727,7 @@ class NativeInteractionTest {
             onView(withHint(R.string.pane_rename_hint)).perform(replaceText("Renamed fixture"), closeSoftKeyboard())
             onView(withText(R.string.pane_rename_save)).perform(click())
             assertEquals("Renamed fixture", api.summary.paneLabel)
-            onView(withId(R.id.pane_title)).check(matches(withText("Renamed fixture")))
+            onView(withId(R.id.pane_title)).check(matches(withText("Interaction fixture · https://interaction.invalid/native-ui/ · Renamed fixture")))
         }
     }
 
@@ -837,7 +850,7 @@ class NativeInteractionTest {
     }
 
     @Test fun pairingFormConnectsAndEnablesTheDashboard() {
-        val added = addServerThroughActualPairingForm("Fixture phone")
+        val added = addServerThroughActualPairingForm(fixtureDeviceLabel("Fixture phone"))
         val record = requireNotNull(app.container.serverRegistry.find(added.serverId))
         try {
             assertEquals(added.incarnation, record.credentialIncarnationId)
@@ -867,9 +880,13 @@ class NativeInteractionTest {
         try {
             ActivityScenario.launch<SettingsActivity>(settingsIntent()).use {
                 onView(withId(R.id.disconnect_button)).perform(scrollTo(), click())
+                awaitDisplayed(R.id.collie_sheet_title)
                 pressBack()
+                // Wait for the dismiss animation to return focus to Settings before tapping again.
+                awaitDisplayed(R.id.disconnect_button)
                 assertSame(original.activeConnection, owner.record().activeConnection)
                 onView(withId(R.id.disconnect_button)).perform(scrollTo(), click())
+                awaitDisplayed(R.id.collie_sheet_title)
                 onView(allOf(withText(R.string.settings_disconnect), org.hamcrest.Matchers.not(withId(R.id.disconnect_button))))
                     .perform(click())
                 val deadline = android.os.SystemClock.uptimeMillis() + 8000L
@@ -1028,6 +1045,7 @@ class NativeInteractionTest {
         launchPane().use {
             onView(withId(R.id.reply_input)).perform(typeText("photo fixture"), closeSoftKeyboard())
             onView(withId(R.id.attach_image_button)).perform(click())
+            onView(withText(R.string.pane_attachment_choose_photo)).perform(click())
             val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
             val pickerIntent = androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()
                 .createIntent(app, androidx.activity.result.PickVisualMediaRequest(
@@ -1168,7 +1186,44 @@ class NativeInteractionTest {
         api.paneText = "transcript\n\n› \n\n  gpt-5 · /repo · Context 50% left"
         launchPane().use { scenario ->
             awaitComposerAdmission(scenario)
-            onView(withId(R.id.reply_input)).perform(typeText("Fixture codex reply"), closeSoftKeyboard())
+            val reply = onView(withId(R.id.reply_input))
+            // Espresso injects hardware key events. Finish the soft keyboard transition
+            // first to keep virtual key presses separate from IME composition.
+            // The next test exercises composition through the real input connection.
+            reply.perform(click())
+            awaitKeyboard(scenario)
+            reply.perform(closeSoftKeyboard()).check(matches(allOf(hasFocus(), withText(""))))
+            reply.perform(typeTextIntoFocusedView("Fixture codex reply"), closeSoftKeyboard())
+                .check(matches(withText("Fixture codex reply")))
+            onView(withId(R.id.send_button)).perform(click())
+            awaitReplyCompletion(scenario)
+            assertEquals(listOf("Fixture codex reply"), api.replies.toList())
+            assertFalse(api.replyBindings.single().isNullOrBlank())
+        }
+    }
+
+    @Test fun codexComposingTextReplacesThePrefixBeforeSendingOnce() {
+        api.summary = api.summary.copy(agent = "codex", kind = null)
+        api.paneText = "transcript\n\n› \n\n  gpt-5 · /repo · Context 50% left"
+        launchPane().use { scenario ->
+            awaitComposerAdmission(scenario)
+            onView(withId(R.id.reply_input)).perform(click()).check(matches(hasFocus()))
+            // Exercise the editor connection directly, independently of Espresso's key injection.
+            scenario.onActivity { activity ->
+                val editor = activity.findViewById<android.widget.EditText>(R.id.reply_input)
+                val input = requireNotNull(editor.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+                try {
+                    assertTrue(input.setComposingText("F", 1))
+                    assertTrue(input.setComposingText("Fix", 1))
+                    assertEquals("Fix", editor.text.toString())
+                    assertTrue(input.commitText("Fixture", 1))
+                    assertTrue(input.commitText(" codex reply", 1))
+                    assertEquals("Fixture codex reply", editor.text.toString())
+                } finally {
+                    input.closeConnection()
+                }
+            }
+            onView(withId(R.id.reply_input)).perform(closeSoftKeyboard()).check(matches(withText("Fixture codex reply")))
             onView(withId(R.id.send_button)).perform(click())
             awaitReplyCompletion(scenario)
             assertEquals(listOf("Fixture codex reply"), api.replies.toList())
@@ -1338,7 +1393,7 @@ class NativeInteractionTest {
         assertTrue("Composer must focus and open the soft keyboard", visible)
     }
 
-    private class InteractionApi : CollieApi {
+    internal class InteractionApi : CollieApi {
         var recipeRunsEnabled = false
         val recipeRunBodies = CopyOnWriteArrayList<String>()
         var folderRecent: List<String> = emptyList()

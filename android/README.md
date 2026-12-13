@@ -16,9 +16,11 @@ history.
 Pane details expose the model, Git head and cache state supplied by the owning bridge. Cache expiry
 uses the bridge snapshot clock and preserves confidence and rule provenance; a peer carries its
 sourced cache-rule label while the lead's catalog stays unavailable as peer provenance. Cache timing
-is not a billing estimate. Cache watches and machine/cache
-alert preferences are stored on the lead and affect subscribed bridge notification clients. Native
-background delivery is not available in this app, so these controls do not promise a phone alert.
+is not a billing estimate. Cache watches and machine/cache alert preferences are stored on the lead
+and affect subscribed bridge notification clients. Native background notifications are available
+through UnifiedPush when the operator configures a self-hosted HTTPS ntfy provider and the phone has
+an ntfy UnifiedPush distributor installed. Enrollment is managed independently for each saved
+server. These alerts still depend on the server's notification preferences and snooze settings.
 
 The read-only Changes screen lists bridge-discovered repositories and their working-tree diffs.
 After opening a listed current diff, **Open current source in Files** opens its current root-relative
@@ -35,7 +37,7 @@ a real end stays distinct. Display subjects are capped at 500 characters and aut
 1,024 characters. Each bridge history page is bounded below 1 MiB; native transport keeps its
 5 MiB streaming ceiling and refuses malformed page offsets or truncation metadata.
 
-The dashboard's **Organize** action lists the selected connection's workspaces and tabs. It offers
+The dashboard's **Organize** action lists the selected server's workspaces and tabs. It offers
 only operations positively declared by the owner: rename, explicit focus, pre-removal ordering and
 close. Reordering a block preserves its selected order and requires an anchor outside the block.
 `tab.move` only reorders within its current workspace. The separate **Transfer entire tab** flow
@@ -53,8 +55,9 @@ screen keeps an outcome check and disables further changes until the operator re
 
 - Native screens render immutable ViewModel state with View Binding. The bridge's rendered pane
   grid is displayed as inert styled text; the app is not a terminal emulator.
-- One repository owns HTTP calls, pairing scope, lifecycle-aware polling, the in-memory pane cache,
-  and retained device-write authorization. OkHttp never follows API redirects.
+- Each saved server has its own repository, pairing scope, lifecycle-aware polling, pane cache,
+  and device-write checks based on fresh server state. The server picker selects the interactive server without
+  replacing another server's credentials. OkHttp never follows API redirects.
 - Mutations send an `Origin` header that matches the configured HTTPS origin. Paired calls send the
   bearer credential through `Authorization`; no Android-specific CORS exception is needed.
 - The pairing bearer is encrypted with an AES/GCM key held by Android Keystore. It must never enter
@@ -93,10 +96,14 @@ requires the host to declare each action, labels syntax checks as non-PATH check
 no-prompts commands, and stores run/add requests in the encrypted owner-bound intent journal before
 dispatch. Recent commands fill the editor for review and never run automatically.
 
-Browser Web Push belongs to the PWA and is not available to native code. The native client provides
-foreground polling and server notification preference/snooze controls, but not native background
-delivery. Background notifications remain pending an independently reviewed provider, delivery,
-registration, deduplication, and deep-link contract.
+Browser Web Push belongs to the PWA and is not available to native code. Native background
+notifications use UnifiedPush with an operator-configured self-hosted HTTPS ntfy provider. Set
+`COLLIE_NATIVE_PUSH_ORIGIN` on the server to that provider's exact origin. The optional
+`COLLIE_NATIVE_PUSH_TOKEN` is used only by the server for publishing. On the phone, install and
+configure an ntfy UnifiedPush distributor, then enable **Background notifications** in Settings for
+each paired server. Android notification permission and channel settings must also allow delivery.
+Pausing foreground monitoring does not disable push. Server notification preferences and snooze
+settings still apply.
 
 Update notices offer separate actions to dismiss that version or request a reminder in the next
 digest. Dismissals persist on the server and apply independently to an update offer and a settled
@@ -184,6 +191,9 @@ bridge build do not require an Android SDK.
 
 ## Validate and build
 
+See the [journey inventory](acceptance/2026-12-13-journeys.md) for the 38 manifest activities
+and the [control audit](acceptance/controls.md) for individual actions, test results and remaining checks.
+
 Point Gradle at an installed Android SDK without creating a tracked `local.properties` file:
 
 ```bash
@@ -216,12 +226,15 @@ allowing CI to resolve an unreviewed graph:
 
 ## Connect and pair
 
-On first launch, enter the HTTPS URL of a reachable Collie deployment, such as
+On first launch, open **Servers** → **Add server** and enter the HTTPS URL of a reachable deployment, such as
 `https://collie.example.com/`. The app rejects HTTP, credentials embedded in a URL, query strings,
 fragments, and ambiguous paths. Safe mount paths such as `/tools/collie/` are supported; it never disables platform certificate or hostname validation.
 
 Generate a short-lived pairing code on the Collie host using the normal `collie pair` flow. Enter
-that code and a device label in the app. Collie 1.19.0 requires a valid paired bearer for reads and writes. A tokenless connection can inspect only older deployments that permit reads. An expired device must pair again; unrelated server failures keep the credential. An expired or rejected pairing code does not weaken the connection policy.
+that code, a server name and a device label, then tap **Pair server**. The add-server form does not offer a
+tokenless read-only connection. Collie 1.19.0 and newer require a valid paired bearer for reads and
+writes. An expired device must pair again; unrelated server failures keep the credential. An
+expired or rejected pairing code does not weaken the connection policy.
 
 Terminal writes are deliberately conservative. Tokenless connections disable and hard-block all
 write controls. A token alone is insufficient: a successful snapshot must also establish that device

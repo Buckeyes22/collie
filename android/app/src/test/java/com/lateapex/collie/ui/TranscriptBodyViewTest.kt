@@ -21,6 +21,26 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class TranscriptBodyViewTest {
+    @Test fun loadOlderButtonDispatchesOnlyWhileOlderTurnsExist() {
+        val context = android.view.ContextThemeWrapper(ApplicationProvider.getApplicationContext<Context>(), R.style.Theme_Collie)
+        val view = TranscriptBodyView(context)
+        var requests = 0
+        view.onLoadOlder = { requests++ }
+
+        view.bind("claude", listOf(entry(0)), hasMore = false)
+        val button = view.findViewById<android.widget.Button>(R.id.transcript_load_older)
+        assertEquals(View.GONE, button.visibility)
+
+        view.bind("claude", listOf(entry(0)), hasMore = true)
+        assertEquals(View.VISIBLE, button.visibility)
+        button.performClick()
+        assertEquals("visible Load older action dispatches one page request", 1, requests)
+
+        view.bind("claude", listOf(entry(0)), hasMore = false)
+        assertEquals(View.GONE, button.visibility)
+        assertEquals("exhausting the window hides and disables the action", 1, requests)
+    }
+
     @Test
     fun anEmptyTranscriptShowsTheDeclaredQueueActionAndKeepsAttemptDisclosureVisible() {
         val context = android.view.ContextThemeWrapper(
@@ -78,6 +98,34 @@ class TranscriptBodyViewTest {
         button.performClick()
         assertEquals(1, taps.size)
         assertSame("A delayed retained button cannot dispatch its old recipe", current, taps.single())
+    }
+
+    @Test
+    fun userTouchDispatchSuppressesAProgrammaticScrollJumpReport() {
+        val view = laidOutBody()
+        view.bind("claude", (0 until 100).map(::entry), hasMore = true)
+        layout(view)
+        val scroll = view.getChildAt(0) as android.widget.ScrollView
+        val reports = mutableListOf<Map<String, Any?>>()
+        view.onUnrequestedJump = { reports += it }
+        assertTrue("fixture content spans multiple viewports", scroll.getChildAt(0).height > scroll.height * 3)
+
+        scroll.scrollTo(0, 0)
+        reports.clear()
+        scroll.scrollTo(0, scroll.height * 2)
+        assertEquals("a large jump outside a gesture is reported", 1, reports.size)
+        scroll.scrollTo(0, 0)
+        reports.clear()
+
+        val downTime = android.os.SystemClock.uptimeMillis()
+        val down = android.view.MotionEvent.obtain(downTime, downTime, android.view.MotionEvent.ACTION_DOWN, 40f, 40f, 0)
+        try { scroll.dispatchTouchEvent(down) } finally { down.recycle() }
+        scroll.scrollTo(0, scroll.height * 3)
+        assertTrue("a multi-viewport movement during the user's touch is not reported as an unsolicited jump", reports.isEmpty())
+        val upTime = android.os.SystemClock.uptimeMillis()
+        val up = android.view.MotionEvent.obtain(downTime, upTime, android.view.MotionEvent.ACTION_UP, 40f, 40f, 0)
+        try { scroll.dispatchTouchEvent(up) } finally { up.recycle() }
+        assertTrue("the reader remains at the user-selected position", scroll.scrollY >= scroll.height * 3)
     }
 
     @Test

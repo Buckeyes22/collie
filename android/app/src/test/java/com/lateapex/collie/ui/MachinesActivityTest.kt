@@ -54,6 +54,8 @@ class MachinesActivityTest {
     private lateinit var snapshotReads: AtomicInteger
     private lateinit var crewReads: AtomicInteger
     private lateinit var machineReads: AtomicInteger
+    private var rows = listOf(MachineRow("machine-a", "Machine A", true, "reachable"))
+    private val writes = mutableListOf<Pair<String, com.lateapex.collie.network.MachineAlerts>>()
     private val activityCleanup = mutableListOf<() -> Unit>()
 
     @Before fun installLegacyActivityDestinationFixture() {
@@ -86,7 +88,7 @@ class MachinesActivityTest {
                 "equals" -> proxy === args?.firstOrNull()
                 "snapshot" -> {
                     snapshotReads.incrementAndGet()
-                    ApiResult.Success(SnapshotResponse("connected", agents = emptyList(), shellPanes = emptyList(),
+                    ApiResult.Success(SnapshotResponse("connected", device = com.lateapex.collie.network.DeviceAuthorization(true, "phone", true), agents = emptyList(), shellPanes = emptyList(),
                         workspaces = emptyList(), tabs = emptyList(), ts = now), 200)
                 }
                 "config" -> ApiResult.Success(com.lateapex.collie.network.BridgeConfigResponse(), 200)
@@ -101,14 +103,19 @@ class MachinesActivityTest {
                     kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
                 }
                 "standbyHealth" -> ApiResult.Success(StandbyHealthResponse("idle"), 200)
+                "machineHistory" -> ApiResult.Success(com.lateapex.collie.network.MachineHistoryResponse(now, 60_000, emptyList()), 200)
+                "replaceMachineAlerts" -> {
+                    writes += (args!![1] as String) to (args[2] as com.lateapex.collie.network.MachineAlerts)
+                    ApiResult.Failure(ApiFailure.Timeout)
+                }
                 "machines" -> {
                     machineReads.incrementAndGet()
-                    ApiResult.Success(MachinesResponse(now, listOf(MachineRow("machine-a", "Machine A", true, "reachable"))), 200)
+                    ApiResult.Success(MachinesResponse(now, rows), 200)
                 }
                 else -> ApiResult.Failure(ApiFailure.Network("Machines render fixture does not issue requests"))
             }
         })
-        renderRepository = CollieRepository(api, store, OriginValidator())
+        renderRepository = CollieRepository(requireNotNull(api), store, OriginValidator())
         legacyActivityFixture.installRepository(renderRepository)
     }
 
@@ -211,7 +218,7 @@ class MachinesActivityTest {
         assertEquals(owner.credentialIncarnation, dashboardMachinesDestination.credentialIncarnation)
         awaitReadiness { machineReads.get() > 0 }
         assertTrue(findText(dashboardMachines.window.decorView,
-            "Render fixture · https://machines-render.fixture.invalid/ · ${app.getString(R.string.machines_title)}"))
+            "${app.getString(R.string.machines_title)} · Render fixture · https://machines-render.fixture.invalid/"))
         dashboardMachinesController.pause().stop().destroy()
 
         val packIntent = owner.envelope(NavigationTarget(NavigationTargetKind.CREW, scope))
@@ -250,7 +257,145 @@ class MachinesActivityTest {
         assertEquals(owner.credentialIncarnation, machinesDestination.credentialIncarnation)
         awaitReadiness { machineReads.get() > 1 }
         assertTrue(findText(machines.window.decorView,
-            "Render fixture · https://machines-render.fixture.invalid/ · ${app.getString(R.string.machines_title)}"))
+            "${app.getString(R.string.machines_title)} · Render fixture · https://machines-render.fixture.invalid/"))
+    }
+
+    @Test fun pagedMachineRulesValidateThenRecoverAnUncertainSaveWithoutResending() {
+        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val owner = legacyActivityFixture.owner
+        val scope = com.lateapex.collie.domain.Scope()
+        val launch = owner.envelope(NavigationTarget(NavigationTargetKind.MACHINES, scope))
+            .putOn(Intent(app, MachinesActivity::class.java))
+        rows = (0..MACHINE_PAGE_SIZE).map {
+            MachineRow("machine-" + it, "Machine " + it, it == 0, "reachable",
+                rulesRevision = "4", machineIncarnation = "a".repeat(64))
+        }
+        val activity = start(Robolectric.buildActivity(MachinesActivity::class.java, launch)).get()
+        val root = activity.window.decorView
+        fun idle() = shadowOf(android.os.Looper.getMainLooper()).idle()
+        fun button(id: Int) = findClickableText(root, app.getString(id))
+        fun tap(id: Int) {
+            awaitReadiness({ "Missing " + app.getString(id) }) { button(id)?.isEnabled == true }
+            assertTrue(button(id)!!.performClick())
+            idle()
+        }
+        fun latest() = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+        tap(R.string.machines_next_page)
+        assertEquals(null, button(R.string.machines_next_page))
+        tap(R.string.machines_previous_page)
+        assertEquals(null, button(R.string.machines_previous_page))
+        tap(R.string.machines_next_page)
+        val last = rows.last()
+        assertTrue(descendants(root).filterIsInstance<MaterialButton>().single {
+            it.text.toString().startsWith(last.name + "\n")
+        }.performClick())
+        idle()
+        assertTrue(findText(root, app.getString(R.string.machines_detail_title, last.name, last.id)))
+        tap(R.string.machines_edit_alert_rules)
+        assertTrue(latest().getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick())
+        idle()
+        assertTrue(writes.isEmpty())
+        tap(R.string.machines_edit_alert_rules)
+        val editor = latest()
+        val views = descendants(editor.window!!.decorView)
+        val toggles = views.filterIsInstance<android.widget.CheckBox>()
+        val fields = views.filterIsInstance<android.widget.EditText>()
+        assertEquals(3, toggles.size)
+        assertEquals(6, fields.size)
+        toggles.forEachIndexed { index, toggle ->
+            toggle.performClick()
+            assertTrue(toggle.isChecked)
+            assertTrue(fields[index * 2].isEnabled && fields[index * 2 + 1].isEnabled)
+            if (index != 0) {
+                toggle.performClick()
+                assertTrue(!toggle.isChecked)
+                assertTrue(!fields[index * 2].isEnabled && !fields[index * 2 + 1].isEnabled)
+            }
+        }
+        fields[0].setText("49")
+        fields[1].setText("121")
+        val save = editor.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+        assertTrue(save.performClick())
+        assertTrue(editor.isShowing)
+        assertNotNull(fields[0].error)
+        assertNotNull(fields[1].error)
+        assertTrue(writes.isEmpty())
+        fields[0].setText("85")
+        fields[1].setText("15")
+        assertTrue(save.performClick())
+        awaitReadiness { writes.size == 1 && findText(root, app.getString(R.string.machines_rules_unknown)) }
+        assertEquals(last.id, writes.single().first)
+        assertEquals(com.lateapex.collie.network.MachineAlerts(cpu = com.lateapex.collie.network.MachineAlertRule(.85, 15)),
+            writes.single().second)
+        assertTrue(button(R.string.machines_edit_alert_rules)?.isEnabled == false)
+        val before = machineReads.get()
+        tap(R.string.machines_refresh)
+        awaitReadiness { machineReads.get() > before }
+        tap(R.string.machines_rules_acknowledge)
+        assertTrue(latest().getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick())
+        idle()
+        assertTrue(button(R.string.machines_edit_alert_rules)?.isEnabled == false)
+        tap(R.string.machines_rules_acknowledge)
+        assertTrue(latest().getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick())
+        idle()
+        awaitReadiness { button(R.string.machines_edit_alert_rules)?.isEnabled == true }
+        assertEquals(null, button(R.string.machines_rules_acknowledge))
+        assertEquals(1, writes.size)
+        tap(R.string.machines_back_to_list)
+        assertEquals(null, button(R.string.machines_edit_alert_rules))
+        assertTrue(descendants(root).single { it.contentDescription == app.getString(R.string.machines_back) }.performClick())
+        val back = (ServerNavigationEnvelope.fromIntent(shadowOf(activity).nextStartedActivity) as NavigationDecodeResult.Valid).envelope
+        assertEquals(owner.serverId, back.serverId)
+        assertEquals(NavigationTargetKind.SERVER_HOME, back.target.kind)
+        assertTrue(activity.isFinishing)
+    }
+
+    @Test fun packFormationTouchAndVirtualActionsChooseTheSameMemberAndIgnoreEmptySpace() {
+        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val formation = PackFormationView(app)
+        val selected = mutableListOf<String>()
+        val lead = CrewMember("lead", "Lead", true, health = "reachable", lastSeenAt = 1,
+            secretBehind = false, provisional = false)
+        val peer = lead.copy(id = "peer", name = "Peer", isLead = false)
+        formation.submit(listOf(lead, peer), null, emptyMap()) { selected.add(it.id) }
+        formation.measure(View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        formation.layout(0, 0, formation.measuredWidth, formation.measuredHeight)
+        val provider = requireNotNull(formation.accessibilityNodeProvider)
+        val bounds = android.graphics.Rect()
+        requireNotNull(provider.createAccessibilityNodeInfo(1)).getBoundsInParent(bounds)
+        fun tap(x: Float, y: Float) {
+            for (action in listOf(android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP)) {
+                val event = android.view.MotionEvent.obtain(0, 10, action, x, y, 0)
+                try { assertTrue(formation.dispatchTouchEvent(event)) } finally { event.recycle() }
+            }
+        }
+        tap(0f, 0f)
+        assertTrue(selected.isEmpty())
+        tap(bounds.exactCenterX(), bounds.exactCenterY())
+        assertEquals(listOf("peer"), selected)
+        assertTrue(provider.performAction(1, android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertEquals(listOf("peer", "peer"), selected)
+        assertTrue(!provider.performAction(2, android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+    }
+
+    @Test fun packMemberAccessibleActionOpensTheSelectedDashboard() {
+        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val owner = legacyActivityFixture.owner
+        val launch = owner.envelope(NavigationTarget(NavigationTargetKind.CREW))
+            .putOn(Intent(app, PackActivity::class.java))
+        val activity = start(Robolectric.buildActivity(PackActivity::class.java, launch)).get()
+        val root = activity.window.decorView
+        awaitReadiness { crewReads.get() > 0 && descendants(root).filterIsInstance<TextView>().any { "Fixture crew" in it.text } }
+        val formation = descendants(root).filterIsInstance<PackFormationView>().single()
+        assertTrue(formation.accessibilityNodeProvider!!.performAction(0, android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+        val sheet = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+        assertTrue(findClickableText(sheet.window!!.decorView, app.getString(R.string.pack_go_to_machine))!!.performClick())
+        val target = (ServerNavigationEnvelope.fromIntent(shadowOf(activity).nextStartedActivity) as NavigationDecodeResult.Valid).envelope
+        assertEquals(owner.serverId, target.serverId)
+        assertEquals(NavigationTargetKind.SERVER_HOME, target.target.kind)
+        assertEquals(null, target.target.scope.host)
+        assertTrue(activity.isFinishing)
     }
 
     private fun awaitReadiness(diagnostic: () -> String = { "" }, predicate: () -> Boolean) {

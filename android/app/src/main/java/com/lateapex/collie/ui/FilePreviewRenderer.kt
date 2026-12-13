@@ -714,6 +714,12 @@ internal object FilePreviewRenderer {
             detector.onTouchEvent(event)
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> { lastX = event.x; lastY = event.y }
+                android.view.MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount == 2) {
+                    // The remaining finger starts the drag where the pinch ended.
+                    val remaining = 1 - event.actionIndex
+                    lastX = event.getX(remaining)
+                    lastY = event.getY(remaining)
+                }
                 android.view.MotionEvent.ACTION_MOVE -> if (!detector.isInProgress && event.pointerCount == 1) {
                     offsetX = (offsetX + event.x - lastX).coerceIn(-width.toFloat(), width.toFloat())
                     offsetY = (offsetY + event.y - lastY).coerceIn(-height.toFloat(), height.toFloat())

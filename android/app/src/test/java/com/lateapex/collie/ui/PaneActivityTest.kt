@@ -13,6 +13,7 @@ import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import com.google.android.material.button.MaterialButton
 import java.io.File
@@ -20,6 +21,7 @@ import java.time.Duration
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.CollieApplication
 import com.lateapex.collie.R
+import com.lateapex.collie.data.SavedServerRemovalResult
 import com.lateapex.collie.diagnostics.DiagnosticsRecorder
 import com.lateapex.collie.diagnostics.RecordingDiagnosticsRecorder
 import com.lateapex.collie.network.PaneReadResponse
@@ -37,6 +39,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -51,6 +54,56 @@ import org.robolectric.shadows.ShadowSystemClock
 @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 @RunWith(RobolectricTestRunner::class)
 class PaneActivityTest {
+    @Test
+    fun previewEditorRestoresTheAttachedNoteOnCancelAndRejectsSaveAfterReadRetirement() {
+        val id = "preview:note"
+        val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent(id, "claude")).create()
+        val activity = controller.get()
+        try {
+            val screen = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
+                .map { File(it, "web/src/fixtures/panes/claude--wizard-preview-note-attached.txt") }
+                .first(File::isFile).readText()
+            render(activity, PaneUiState(
+                pane = PaneReadResponse(id, screen, false, 19), loading = false, canWrite = true,
+                topologyKnown = true, panes = listOf(paneSummary(id).copy(agent = "claude")),
+            ))
+            val group = activity.findViewById<ViewGroup>(R.id.semantic_actions)
+            fun button(label: Int) = descendants(group).filterIsInstance<MaterialButton>()
+                .single { it.text.toString() == activity.getString(label) }
+            val edit = button(R.string.semantic_edit_note)
+            assertTrue(edit.performClick())
+            val draft = descendants(group).filterIsInstance<EditText>().single()
+            assertEquals("keep cards compact", draft.text.toString())
+            draft.setText("changed")
+            assertTrue(button(R.string.semantic_cancel).performClick())
+            assertTrue(descendants(group).none { it is EditText })
+            assertEquals(View.VISIBLE, edit.visibility)
+            assertTrue(edit.performClick())
+            val field = descendants(group).filterIsInstance<EditText>().single()
+            assertEquals("keep cards compact", field.text.toString())
+            field.setText("x".repeat(320))
+            assertEquals(300, field.text.length)
+            // The rendered prompt is a copy. The live view model has no admitted read.
+            val model = PaneActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }
+                .get(activity) as PaneViewModel
+            field.setText("  ")
+            assertTrue(button(R.string.semantic_save).performClick())
+            assertNull(model.state.value.mutationError)
+            field.setText("updated note")
+            assertTrue(button(R.string.semantic_save).performClick())
+            assertEquals(activity.getString(R.string.pane_error_wait_content), model.state.value.mutationError)
+            assertTrue(button(R.string.semantic_cancel).performClick())
+            assertTrue(button(R.string.semantic_remove_note).performClick())
+            for (label in listOf(R.string.semantic_previous, R.string.semantic_next)) {
+                val step = descendants(group).filterIsInstance<MaterialButton>()
+                    .single { it.text.contains(activity.getString(label)) }
+                assertTrue(step.performClick())
+            }
+            assertFalse(model.state.value.sending)
+            assertNull(shadowOf(activity).nextStartedActivity)
+        } finally { controller.destroy() }
+    }
+
     private lateinit var legacyActivityFixture: LegacyActivityFixture
     @org.junit.Before fun installLegacyActivityDestinationFixture() {
         legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
@@ -111,6 +164,299 @@ class PaneActivityTest {
         assertTrue(approve.text.toString().contains("Path: /tmp/omp-sandbox-approval/long.txt"))
         assertTrue(approve.text.toString().contains("sample line 1 for the approval dialog"))
         assertTrue(approve.text.toString().contains("sample line 14 for the approval dialog"))
+    }
+
+    private fun awaitPaneControl(description: String, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        do {
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            if (condition()) return
+            Thread.sleep(5)
+        } while (System.nanoTime() < deadline)
+        fail(description)
+    }
+
+    @Test
+    fun museCheckboxReviewSubmitAndInterruptTapsRemainReadOnlyWithoutAnAdmittedActor() {
+        val id = "muse-review-read-only:pane"
+        val text = fixturePaneText("muse--ask-toppings-review.txt")
+        val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent(id, "muse")).create().get()
+        renderSemanticReadOnlyFixture(activity, id, "muse", text)
+        val buttons = descendants(activity.findViewById<ViewGroup>(R.id.semantic_actions)).filterIsInstance<MaterialButton>().toList()
+        val submit = buttons.firstOrNull { it.text.toString() == activity.getString(R.string.semantic_submit_answers) }
+        val interrupt = buttons.firstOrNull { it.text.toString() == activity.getString(R.string.semantic_interrupt_turn) }
+        assertNotNull("Muse review renders Submit answers", submit)
+        assertNotNull("Muse review renders Interrupt turn", interrupt)
+        assertTrue(requireNotNull(submit).performClick())
+        shadowOf(activity.mainLooper).idle()
+        assertEquals("tap reaches the no-content safety refusal", activity.getString(R.string.pane_error_wait_content), paneViewModel(activity).state.value.mutationError)
+        assertTrue("review remains visible when no admitted actor can authorize the action", activity.findViewById<View>(R.id.semantic_panel).visibility == View.VISIBLE)
+        assertFalse("a read-only review tap cannot begin a terminal write", paneViewModel(activity).state.value.sending)
+        assertTrue(requireNotNull(interrupt).isEnabled)
+        assertTrue(requireNotNull(interrupt).performClick())
+        shadowOf(activity.mainLooper).idle()
+        assertEquals("interrupt tap reaches the no-content safety refusal", activity.getString(R.string.pane_error_wait_content), paneViewModel(activity).state.value.mutationError)
+        assertTrue("Interrupt remains a visible guarded action", activity.findViewById<View>(R.id.semantic_panel).visibility == View.VISIBLE)
+        assertFalse("a read-only interrupt tap cannot begin a terminal write", paneViewModel(activity).state.value.sending)
+    }
+
+    @Test
+    fun menuPrimaryActionTapCannotWriteWithoutAnAdmittedActor() {
+        val id = "menu-read-only:pane"
+        val text = fixturePaneText("claude--menu-model-picker-moved.txt")
+        val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent(id, "claude")).create().get()
+        renderSemanticReadOnlyFixture(activity, id, "claude", text)
+        val menuSurface = requireNotNull(com.lateapex.collie.ui.terminal.AgentSemanticParser.detect("claude", text, 7))
+        val mainAction = menuSurface.actions.firstOrNull { it.id !in setOf("up", "down", "left", "right") }
+        assertNotNull("model menu has a primary action fixture", mainAction)
+        val primary = descendants(activity.findViewById<ViewGroup>(R.id.semantic_actions))
+            .filterIsInstance<MaterialButton>().firstOrNull { it.text.toString() == requireNotNull(mainAction).label }
+        assertNotNull("model menu renders its selected primary option", primary)
+        assertTrue(requireNotNull(primary).performClick())
+        shadowOf(activity.mainLooper).idle()
+        assertEquals("menu action reaches the no-content safety refusal", activity.getString(R.string.pane_error_wait_content), paneViewModel(activity).state.value.mutationError)
+        assertTrue("menu stays on the captured prompt after a refused write", activity.findViewById<View>(R.id.semantic_panel).visibility == View.VISIBLE)
+        assertFalse("menu action cannot start without an admitted actor", paneViewModel(activity).state.value.sending)
+        assertTrue("menu action remains available for a later admitted read", requireNotNull(primary).isEnabled)
+    }
+
+    @Test
+    fun ompMultiAdvanceTapReachesTheNoContentWriteRefusal() {
+        val id = "omp-advance-read-only:pane"
+        val text = fixturePaneText("omp--v18-4-ask-multi-checked.txt")
+        val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent(id, "omp")).create().get()
+        renderSemanticReadOnlyFixture(activity, id, "omp", text)
+        val advanceLabel = (requireNotNull(com.lateapex.collie.ui.terminal.AgentSemanticParser.detect("omp", text, 7)).nativeModel
+            as com.lateapex.collie.ui.terminal.NativeSemanticModel.Multi).advanceLabel
+        val advance = descendants(activity.findViewById<ViewGroup>(R.id.semantic_actions))
+            .filterIsInstance<MaterialButton>().firstOrNull { it.text.toString() == advanceLabel }
+        assertNotNull("OMP multi prompt renders its Advance action", advance)
+        assertTrue(requireNotNull(advance).performClick())
+        shadowOf(activity.mainLooper).idle()
+        assertEquals("multi advance callback reaches the no-content safety refusal", activity.getString(R.string.pane_error_wait_content), paneViewModel(activity).state.value.mutationError)
+        assertFalse("a refused multi advance never starts sending", paneViewModel(activity).state.value.sending)
+    }
+
+    @Test
+    fun menuArrowTapReachesTheNoContentWriteRefusal() {
+        val id = "menu-arrow-read-only:pane"
+        val text = fixturePaneText("claude--menu-model-picker-moved.txt")
+        val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent(id, "claude")).create().get()
+        renderSemanticReadOnlyFixture(activity, id, "claude", text)
+        val menuSurface = requireNotNull(com.lateapex.collie.ui.terminal.AgentSemanticParser.detect("claude", text, 7))
+        assertTrue("fixture exposes a move-up recipe", menuSurface.actions.any { it.id == "up" })
+        val moveUp = descendants(activity.findViewById<ViewGroup>(R.id.semantic_actions))
+            .filterIsInstance<MaterialButton>().firstOrNull { it.text.toString() == activity.getString(R.string.semantic_move_up) }
+        assertNotNull("movable Claude menu renders its static Move up action", moveUp)
+        assertTrue(requireNotNull(moveUp).performClick())
+        shadowOf(activity.mainLooper).idle()
+        assertEquals("static menu action reaches the no-content safety refusal", activity.getString(R.string.pane_error_wait_content), paneViewModel(activity).state.value.mutationError)
+        assertFalse("a refused menu arrow never starts sending", paneViewModel(activity).state.value.sending)
+    }
+
+    @Test
+    fun multiselectEscapeOptionTapCannotWriteWithoutAnAdmittedActor() {
+        val id = "multi-escape-read-only:pane"
+        val text = fixturePaneText("claude--select-multiselect-checked.txt")
+        val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent(id, "claude")).create().get()
+        renderSemanticReadOnlyFixture(activity, id, "claude", text)
+        val escape = descendants(activity.findViewById<ViewGroup>(R.id.semantic_actions))
+            .filterIsInstance<MaterialButton>().firstOrNull { it.text.toString().contains("Chat about this") }
+        assertNotNull("multiselect prompt exposes the escape option", escape)
+        assertTrue(requireNotNull(escape).performClick())
+        shadowOf(activity.mainLooper).idle()
+        assertEquals("escape tap reaches the no-content safety refusal", activity.getString(R.string.pane_error_wait_content), paneViewModel(activity).state.value.mutationError)
+        assertTrue("the prompt remains visible after the guarded escape tap", activity.findViewById<View>(R.id.semantic_panel).visibility == View.VISIBLE)
+        assertFalse("escape cannot start a terminal write without an admitted actor", paneViewModel(activity).state.value.sending)
+    }
+
+    private fun fixturePaneText(name: String): String = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
+        .map { File(it, "web/src/fixtures/panes/$name") }
+        .firstOrNull(File::isFile)?.readText() ?: error("Pane fixture not found: $name")
+
+    private fun renderSemanticReadOnlyFixture(activity: PaneActivity, id: String, agent: String, text: String) {
+        render(activity, PaneUiState(
+            pane = PaneReadResponse(id, text, truncated = false, revision = 7),
+            loading = false,
+            canWrite = true,
+            topologyKnown = true,
+            panes = listOf(paneSummary(id).copy(agent = agent, status = AgentStatus.WORKING)),
+        ))
+        assertEquals("fixture produces a visible native prompt", View.VISIBLE, activity.findViewById<View>(R.id.semantic_panel).visibility)
+    }
+
+    private fun paneViewModel(activity: PaneActivity): PaneViewModel = PaneActivity::class.java.getDeclaredField("viewModel")
+        .apply { isAccessible = true }.get(activity) as PaneViewModel
+
+    @Test
+    fun admittedSemanticPromptButtonSendsItsBoundAnswerThroughTheRepository() {
+        val prompt = "Which color?\n❯ 1. Red\n  2. Blue\nEnter to select · Esc to cancel"
+        withAdmittedPane(prompt) { activity, model, sentKeys ->
+            val group = activity.findViewById<ViewGroup>(R.id.semantic_actions)
+            val red = descendants(group).filterIsInstance<MaterialButton>().single { it.text.contains("Red") }
+            assertTrue(red.isEnabled)
+            assertTrue(red.performClick())
+            awaitPaneControl("The selected answer was not sent") { !model.state.value.sending }
+            assertNull(model.state.value.mutationError)
+            assertEquals(listOf(listOf("1", "Enter")), sentKeys.toList())
+        }
+    }
+
+    @Test
+    fun cancellingPhotoAndDocumentPickersReturnsToTheSamePaneWithoutSendingKeys() {
+        withAdmittedPane("ready") { activity, _, sentKeys ->
+            fun chooseAttachment(index: Int): Pair<android.content.Intent, Int> {
+                assertTrue(activity.findViewById<View>(R.id.attach_image_button).performClick())
+                val popup = org.robolectric.shadows.ShadowPopupMenu.getLatestPopupMenu()
+                val item = popup.menu.getItem(index)
+                assertTrue("popup menu item has its callback", item.javaClass.getDeclaredMethod("invoke")
+                    .apply { isAccessible = true }.invoke(item) as Boolean)
+                val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+                assertTrue("picker is registered through Activity Result", request.requestCode >= 0)
+                return request.intent to request.requestCode
+            }
+
+            val (photoIntent, photoRequestCode) = chooseAttachment(0)
+            assertTrue("photo picker uses Android's visual-media contract",
+                photoIntent.action == Intent.ACTION_GET_CONTENT || photoIntent.action == android.provider.MediaStore.ACTION_PICK_IMAGES)
+            assertEquals("image/*", photoIntent.type)
+            assertTrue(activity.activityResultRegistry.dispatchResult(photoRequestCode, android.app.Activity.RESULT_CANCELED, null))
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+
+            val (documentIntent, documentRequestCode) = chooseAttachment(1)
+            assertEquals("document picker grants a user-selected document", Intent.ACTION_OPEN_DOCUMENT, documentIntent.action)
+            assertEquals("*/*", documentIntent.type)
+            assertTrue(activity.activityResultRegistry.dispatchResult(documentRequestCode, android.app.Activity.RESULT_CANCELED, null))
+            assertTrue(sentKeys.isEmpty())
+            assertFalse(activity.isFinishing)
+        }
+    }
+
+    @Test fun cancelledLayoutReturnsWithoutMovingOrWritingToTheAdmittedPane() {
+        withAdmittedPane("ready") { activity, model, sentKeys ->
+            render(activity, model.state.value.copy(
+                mux = MuxConfigResponse(capabilities = mapOf("paneLayout" to true)),
+            ))
+            val sheet = openActionsSheet(activity)
+            val controls = descendants(requireNotNull(sheet.findViewById<View>(R.id.collie_sheet_content)))
+                .filterIsInstance<TextView>().single { it.text == activity.getString(R.string.pane_layout_controls) }
+            assertTrue(controls.performClick())
+            val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+            assertEquals(LayoutActivity::class.java.name, request.intent.component?.className)
+            assertEquals("semantic-ui:pane", request.intent.getStringExtra(LayoutActivity.EXTRA_PANE_ID))
+            // Robolectric tracks the same launch in both the result and plain intent queues.
+            assertEquals(request.intent.component, shadowOf(activity).nextStartedActivity?.component)
+            val staleMove = Intent().putExtra(LayoutActivity.EXTRA_MOVED_PANE_ID, "other:pane")
+            assertTrue(activity.activityResultRegistry.dispatchResult(
+                request.requestCode, android.app.Activity.RESULT_CANCELED, staleMove,
+            ))
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            assertFalse(activity.isFinishing)
+            assertNull(shadowOf(activity).nextStartedActivity)
+            assertTrue(sentKeys.isEmpty())
+            assertEquals("ready", model.state.value.pane?.text)
+        }
+    }
+
+    private fun withAdmittedPane(
+        displayedText: String,
+        exercise: (PaneActivity, PaneViewModel, List<List<String>>) -> Unit,
+    ) {
+        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val address = com.lateapex.collie.domain.PaneAddress(com.lateapex.collie.domain.Scope(), "semantic-ui:pane")
+        val sentKeys = java.util.concurrent.CopyOnWriteArrayList<List<String>>()
+        val api = object : com.lateapex.collie.network.CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
+            override suspend fun config(connection: com.lateapex.collie.domain.Connection, scope: com.lateapex.collie.domain.Scope) =
+                com.lateapex.collie.network.ApiResult.Success(com.lateapex.collie.network.BridgeConfigResponse(), 200)
+            override suspend fun config(connection: com.lateapex.collie.domain.Connection) =
+                config(connection, com.lateapex.collie.domain.Scope())
+
+            override suspend fun snapshot(
+                connection: com.lateapex.collie.domain.Connection,
+                scope: com.lateapex.collie.domain.Scope,
+            ) = com.lateapex.collie.network.ApiResult.Success(
+                com.lateapex.collie.network.SnapshotResponse(
+                    bridge = "fixture",
+                    device = com.lateapex.collie.network.DeviceAuthorization(enforced = true, authorized = true),
+                    agents = listOf(paneSummary(address.paneId).copy(agent = "claude", status = AgentStatus.WORKING)),
+                    shellPanes = emptyList(), workspaces = emptyList(), tabs = emptyList(), ts = 1,
+                ), 200,
+            )
+
+            override suspend fun pane(
+                connection: com.lateapex.collie.domain.Connection,
+                address: com.lateapex.collie.domain.PaneAddress,
+                lines: Int,
+                etag: String?,
+                markSeen: Boolean,
+            ) = com.lateapex.collie.network.ApiResult.Success(
+                PaneReadResponse(address.paneId, displayedText, truncated = false, revision = 7), 200,
+            )
+
+            override suspend fun keys(
+                connection: com.lateapex.collie.domain.Connection,
+                address: com.lateapex.collie.domain.PaneAddress,
+                keys: List<String>,
+                expectedPrompt: String?,
+                expectedColumns: com.lateapex.collie.network.PromptColumns?,
+            ): com.lateapex.collie.network.ApiResult<com.lateapex.collie.network.ActionResponse> {
+                sentKeys += keys
+                val expected = requireNotNull(com.lateapex.collie.ui.terminal.AgentSemanticParser.detect("claude", displayedText, 7)).regionSignature
+                assertEquals(expected, expectedPrompt)
+                return com.lateapex.collie.network.ApiResult.Success(com.lateapex.collie.network.ActionResponse(ok = true), 200)
+            }
+        }
+        val connection = com.lateapex.collie.domain.Connection(
+            com.lateapex.collie.domain.CollieOrigin("https://semantic-ui.fixture.invalid/"), "semantic fixture", "fixture-token",
+        )
+        val store = object : com.lateapex.collie.data.ConnectionStore {
+            private val mutableConnection = kotlinx.coroutines.flow.MutableStateFlow<com.lateapex.collie.domain.Connection?>(connection)
+            override val connection: kotlinx.coroutines.flow.StateFlow<com.lateapex.collie.domain.Connection?> = mutableConnection
+            override fun save(connection: com.lateapex.collie.domain.Connection) { mutableConnection.value = connection }
+            override fun clear() { mutableConnection.value = null }
+        }
+        val repository = com.lateapex.collie.data.CollieRepository(api, store, app.container.originValidator)
+        val owner = legacyActivityFixture.installRepository(repository)
+        val target = NavigationTarget(NavigationTargetKind.PANE, address.scope, subjectId = address.paneId)
+        val controller = Robolectric.buildActivity(PaneActivity::class.java, owner.envelope(target).putOn(paneIntent(address.paneId, "claude")))
+            .create().start().resume()
+        val activity = controller.get()
+        val viewModel = PaneActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }
+            .get(activity) as PaneViewModel
+        try {
+            awaitPaneControl("The fixture should have a live, writable pane") {
+                val state = viewModel.state.value
+                state.canWrite && state.paneReadContext != null && state.pane?.text == displayedText
+            }
+            exercise(activity, viewModel, sentKeys)
+        } finally {
+            controller.pause().stop().destroy()
+            repository.dispose()
+        }
+    }
+
+    @Test fun acceptedCodexReplyDismissButtonClearsTheRenderedNotice() {
+        val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("codex-dismiss:pane", "codex"))
+            .create().start().resume()
+        val activity = controller.get()
+        try {
+            setViewModelState(activity, PaneUiState(
+                loading = false,
+                pane = PaneReadResponse("codex-dismiss:pane", "prompt", false, 1),
+                codexAcceptedReplies = listOf("accepted reply"),
+            ))
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            val dismiss = activity.findViewById<View>(R.id.pending_codex_dismiss)
+            assertEquals(View.VISIBLE, dismiss.visibility)
+            assertTrue(dismiss.performClick())
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            val viewModel = PaneActivity::class.java.getDeclaredField("viewModel").apply { isAccessible = true }
+                .get(activity) as PaneViewModel
+            assertTrue("dismiss clears the accepted reply state", viewModel.state.value.codexAcceptedReplies.isEmpty())
+            assertEquals(View.GONE, dismiss.visibility)
+        } finally {
+            controller.pause().stop().destroy()
+        }
     }
 
 
@@ -624,6 +970,14 @@ class PaneActivityTest {
                 fun spans(view: TextView) = (view.text as? Spanned)
                     ?.getSpans(0, view.text.length, android.text.style.ClickableSpan::class.java).orEmpty()
                 waitForPrintedPane { transcriptText()?.let { spans(it).isNotEmpty() } == true }
+                val files = activity.findViewById<View>(R.id.files_button)
+                assertTrue(files.isEnabled)
+                assertTrue(files.performClick())
+                val launch = requireNotNull(shadowOf(activity).nextStartedActivity)
+                assertEquals(FilesActivity::class.java.name, launch.component?.className)
+                val route = (ServerNavigationEnvelope.fromIntent(launch) as NavigationDecodeResult.Valid).envelope
+                assertEquals(NavigationTargetKind.FILES, route.target.kind)
+                assertEquals("printed:pane", route.target.subjectId)
                 val oldTranscript = requireNotNull(transcriptText())
                 val oldTranscriptSpan = spans(oldTranscript).single()
                 activity.findViewById<View>(R.id.body_mode_switch).performClick()
@@ -1021,8 +1375,8 @@ class PaneActivityTest {
             val generation = field("terminalRenderGeneration").getLong(activity)
             field("paneActionInFlight").setBoolean(activity, true)
             field("tabCreateInFlight").setBoolean(activity, true)
-            val removed = originalOwner.remove()
-            assertTrue("Exact original removal must complete: $removed", removed is com.lateapex.collie.data.SavedServerRemovalResult.Completed)
+            var removed = originalOwner.remove()
+            assertNull(app.container.serverRegistry.find(originalOwner.serverId))
             // No Looper drain: copied custody must retire before a delayed collector/render can run.
             for (name in listOf("lastRawText", "latestRawText", "renderedTerminalText")) assertEquals("", field(name).get(activity))
             for (name in listOf("pendingAttachment", "pendingAttachmentThumb", "pendingTerminalText", "lastRenderedState")) assertNull(field(name).get(activity))
@@ -1039,6 +1393,16 @@ class PaneActivityTest {
             assertEquals(emptyList<String>(), field("renderedStatusRows").get(activity))
             assertEquals("", field("renderedTerminalText").get(activity))
             assertEquals("draft", activity.outgoingReplyForTest("draft"))
+
+            // Only after checking synchronous retirement may we pump runtime acknowledgments.
+            val deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos()
+            while (removed is SavedServerRemovalResult.Pending && System.nanoTime() < deadline) {
+                assertEquals(originalOwner.serverId, removed.status.serverId)
+                shadowOf(app.mainLooper).idle()
+                Thread.sleep(5)
+                removed = app.container.serverRemovalCoordinator.retry(removed.status.operationId)
+            }
+            assertTrue("Original cleanup must complete: $removed", removed is SavedServerRemovalResult.Completed)
         } finally {
             controller.destroy()
         }
@@ -1122,6 +1486,37 @@ class PaneActivityTest {
     }
 
     @Test
+    fun recordingKeepsStopReachableWhenTypingAndBlocksCompetingSubmissions() {
+        val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("speech:recording")).create()
+        val activity = controller.get()
+        val recorder = PaneActivity::class.java.getDeclaredField("speechRecorder").apply { isAccessible = true }
+            .get(activity) as ComposerSpeechRecorder
+        // Robolectric supplies a local MediaRecorder shadow. Do not request microphone access.
+        recorder.start().getOrThrow()
+        try {
+            render(activity, PaneUiState(loading = false, canWrite = true,
+                pane = PaneReadResponse("speech:recording", "~\n❯ ", false, 0), composerReady = true))
+            val input = activity.findViewById<DirectTypingEditText>(R.id.reply_input)
+            input.setText("editing while recording")
+            val mic = activity.findViewById<View>(R.id.speech_button)
+            assertEquals(View.VISIBLE, mic.visibility)
+            assertTrue(mic.isEnabled)
+            assertEquals(activity.getString(R.string.pane_stop_recording), mic.contentDescription)
+            assertFalse(activity.findViewById<View>(R.id.attach_image_button).isEnabled)
+            assertFalse(activity.findViewById<View>(R.id.type_mode_button).isEnabled)
+            assertFalse(activity.findViewById<View>(R.id.send_button).isEnabled)
+            input.onKeyDown(KeyEvent.KEYCODE_ENTER, KeyEvent(
+                0L, 0L, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0, KeyEvent.META_CTRL_ON,
+            ))
+            assertNull(PaneActivity::class.java.getDeclaredField("pendingReplyAttempt")
+                .apply { isAccessible = true }.get(activity))
+        } finally {
+            recorder.cancel()
+            controller.destroy()
+        }
+    }
+
+    @Test
     fun delayedMicrophoneGrantRechecksSendingAndDirectTyping() {
         val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("speech:permission")).create().get()
         PaneActivity::class.java.getDeclaredField("speechAvailability").apply { isAccessible = true }
@@ -1199,6 +1594,25 @@ class PaneActivityTest {
         ).forEach { action ->
             assertTrue(action.minimumHeight >= floor || action.layoutParams.height >= floor)
         }
+    }
+
+    @Test
+    fun narrowLargeTextStacksPaneHeaderActionsAndKeepsAddTabReachable() {
+        val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("responsive:header"))
+            .create().get()
+        activity.configureResponsivePaneHeader(widthDp = 320, fontScale = 2f)
+
+        val header = activity.findViewById<LinearLayout>(R.id.pane_header)
+        val titleRow = activity.findViewById<LinearLayout>(R.id.pane_header_title_row)
+        val actionsRow = activity.findViewById<LinearLayout>(R.id.pane_header_actions_row)
+        val addTab = activity.findViewById<TextView>(R.id.new_tab_button)
+        assertEquals(LinearLayout.VERTICAL, header.orientation)
+        assertSame(header, titleRow.parent)
+        assertSame(header, actionsRow.parent)
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, actionsRow.layoutParams.width)
+        assertTrue(addTab.layoutParams.width >= activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target))
+        assertTrue("The plus glyph stays small enough for its fixed touch target", addTab.textSize <= 24f * activity.resources.displayMetrics.density)
+        assertEquals(activity.getString(R.string.pane_new_tab), addTab.contentDescription)
     }
 
     @Test
@@ -1308,10 +1722,12 @@ class PaneActivityTest {
                 .toString(),
         )
 
-        rename.findViewById<View>(R.id.collie_sheet_close)!!.performClick()
+        assertTrue(sheetButton(rename, activity.getString(R.string.pane_action_cancel)).performClick())
+        assertFalse(rename.isShowing)
         assertFalse(activity.isFinishing)
 
-        val actions = openActionsSheet(activity)
+        val actions = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        assertTrue(actions.isShowing)
         sheetButton(actions, activity.getString(R.string.pane_action_close)).performClick()
         val confirm = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
         assertFalse(actions == confirm)
@@ -1456,6 +1872,40 @@ class PaneActivityTest {
 
         activity.findViewById<View>(R.id.agent_mode_button).performClick()
         assertTrue(ShadowDialog.getLatestDialog() is CollieBottomSheetDialog)
+        val dialog = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        val content = requireNotNull(dialog.findViewById<View>(R.id.collie_sheet_content))
+        val search = descendants(content).filterIsInstance<EditText>().single()
+        fun reviewRows() = descendants(content).filterIsInstance<MaterialButton>()
+            .count { it.text.toString().contains("/review") }
+        assertEquals(1, reviewRows())
+        search.setText("missing")
+        assertEquals(0, reviewRows())
+        search.setText("REVIEW")
+        assertEquals(1, reviewRows())
+        dialog.dismiss()
+    }
+
+    @Test
+    fun choosingAnotherPaneFromSwitcherNavigatesToThatPaneAndFinishesTheOldScreen() {
+        val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("switcher:p1")).create().start().resume().get()
+        render(activity, PaneUiState(
+            loading = false,
+            panes = listOf(
+                paneSummary("switcher:p1").copy(paneLabel = "First"),
+                paneSummary("switcher:p2").copy(paneLabel = "Second", focused = false),
+            ),
+        ))
+
+        activity.findViewById<View>(R.id.switcher_handle).performClick()
+        val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        val second = descendants(sheet.findViewById<View>(R.id.collie_sheet_content)!!)
+            .filterIsInstance<MaterialButton>().single { it.text.toString().contains("Second") }
+        second.performClick()
+
+        val intent = shadowOf(activity).nextStartedActivity
+        assertEquals("switcher row routes to the selected pane", "switcher:p2", intent.getStringExtra(PaneActivity.EXTRA_PANE_ID))
+        assertTrue("opening another pane finishes the old pane screen", activity.isFinishing)
+        assertFalse(sheet.isShowing)
     }
 
     @Test
@@ -1556,6 +2006,27 @@ class PaneActivityTest {
     }
 
     @Test
+    fun dangerousPresetRequiresAnExplicitSecondTapBeforeItCanSend() {
+        val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("keys-preset:pane")).create().get()
+        render(activity, PaneUiState(
+            pane = PaneReadResponse("keys-preset:pane", "prompt", false, 1),
+            loading = false,
+            canWrite = true,
+            panes = listOf(paneSummary("keys-preset:pane")),
+        ))
+        activity.findViewById<View>(R.id.keys_mode_button).performClick()
+        activity.showMoreKeysSheetForTest()
+        val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        val preset = descendants(sheet.findViewById<GridLayout>(R.id.pane_keys_presets)!!)
+            .filterIsInstance<MaterialButton>().single { it.text.toString() == "Ctrl D" }
+
+        preset.performClick()
+
+        assertEquals("dangerous preset's first click arms an explicit confirmation", activity.getString(R.string.pane_key_confirm), preset.text.toString())
+        assertTrue("confirmation stays on the visible preset sheet", sheet.isShowing)
+    }
+
+    @Test
     fun everyKeyInBothSegmentsKeepsTheTerminalWriteGate() {
         val activity = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("keys-gate:pane")).create().get()
         activity.findViewById<View>(R.id.keys_mode_button).performClick()
@@ -1624,6 +2095,13 @@ class PaneActivityTest {
         removeChip.performClick()
 
         assertTrue(keyQueue(activity).staged.isEmpty())
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.pane_keys_queue).visibility)
+
+        ctrl.performClick()
+        activity.findViewById<EditText>(R.id.pane_keys_base_input).setText("G")
+        assertEquals(listOf("ctrl+g"), keyQueue(activity).staged)
+        activity.findViewById<View>(R.id.pane_keys_queue_clear).performClick()
+        assertTrue("Clear removes every staged key without sending", keyQueue(activity).staged.isEmpty())
         assertEquals(View.GONE, activity.findViewById<View>(R.id.pane_keys_queue).visibility)
     }
 
@@ -1864,7 +2342,14 @@ class PaneActivityTest {
         val output = activity.findViewById<TextView>(R.id.terminal_text).text as Spanned
         assertEquals(3, output.getSpans(0, output.length, BackgroundColorSpan::class.java).size)
         assertEquals("1/2", activity.findViewById<TextView>(R.id.find_count).text.toString())
+        activity.findViewById<View>(R.id.find_next).performClick()
+        assertEquals("Next selects the second literal occurrence", "2/2", activity.findViewById<TextView>(R.id.find_count).text.toString())
+        activity.findViewById<View>(R.id.find_previous).performClick()
+        assertEquals("Previous returns to the first occurrence", "1/2", activity.findViewById<TextView>(R.id.find_count).text.toString())
 
+        activity.findViewById<EditText>(R.id.find_query)
+            .onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)
+        assertEquals("2/2", activity.findViewById<TextView>(R.id.find_count).text.toString())
         activity.onBackPressedDispatcher.onBackPressed()
         assertEquals(View.GONE, activity.findViewById<View>(R.id.find_bar).visibility)
         assertFalse(activity.isFinishing)
@@ -1885,6 +2370,64 @@ class PaneActivityTest {
         }
         assertEquals(View.GONE, header.visibility)
         assertEquals(View.VISIBLE, find.visibility)
+        assertTrue(activity.findViewById<View>(R.id.find_close).performClick())
+        assertEquals(View.GONE, find.visibility)
+        assertEquals(View.VISIBLE, header.visibility)
+    }
+
+    @Test
+    fun contextChipOpensCacheWatchForTheDisplayedPane() {
+        val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("context:pane")).create()
+        val activity = controller.get()
+        try {
+            render(activity, PaneUiState(loading = false,
+                panes = listOf(paneSummary("context:pane").copy(model = "fixture-model"))))
+            val chip = activity.findViewById<TextView>(R.id.pane_context_chip)
+            assertEquals(View.VISIBLE, chip.visibility)
+            assertTrue(chip.text.contains("fixture-model"))
+            assertTrue(chip.performClick())
+            val intent = requireNotNull(shadowOf(activity).nextStartedActivity)
+            assertEquals(CacheWatchActivity::class.java.name, intent.component?.className)
+            val route = (ServerNavigationEnvelope.fromIntent(intent) as NavigationDecodeResult.Valid).envelope
+            assertEquals("context:pane", route.target.subjectId)
+        } finally { controller.destroy() }
+    }
+
+    @Test
+    fun scrollingAwayFreezesOutputAndReturningToTheBottomShowsTheNewestRevision() {
+        val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent("scroll:pane")).create().visible()
+        val activity = controller.get()
+        try {
+            val old = (1..50).joinToString("\n") { "line $it" }
+            fun output(text: String, revision: Long) = render(activity, PaneUiState(
+                pane = PaneReadResponse("scroll:pane", text, false, revision), loading = false))
+            output(old, 1)
+            val scroll = activity.findViewById<android.widget.ScrollView>(R.id.terminal_scroll)
+            shadowOf(activity.mainLooper).idle()
+            val child = scroll.getChildAt(0)
+            assertTrue(child.height > scroll.height + 120)
+            scroll.scrollTo(0, child.height)
+            val now = android.os.SystemClock.uptimeMillis()
+            fun touch(action: Int, elapsed: Long, y: Float) {
+                val event = MotionEvent.obtain(now, now + elapsed, action, 32f, y, 0)
+                try { scroll.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            val bottom = scroll.scrollY
+            touch(MotionEvent.ACTION_DOWN, 0, 10f)
+            touch(MotionEvent.ACTION_MOVE, 20, 60f)
+            touch(MotionEvent.ACTION_MOVE, 40, 140f)
+            touch(MotionEvent.ACTION_MOVE, 60, 220f)
+            touch(MotionEvent.ACTION_CANCEL, 80, 220f)
+            assertTrue("Dragging the terminal moves away from the bottom", scroll.scrollY < bottom)
+            output("newest revision", 2)
+            val text = activity.findViewById<TextView>(R.id.terminal_text)
+            assertTrue(text.text.startsWith("line 1"))
+            assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.new_output_button).visibility)
+            scroll.scrollTo(0, child.height)
+            shadowOf(activity.mainLooper).idle()
+            assertEquals("newest revision", text.text.toString())
+            assertEquals(View.GONE, activity.findViewById<View>(R.id.new_output_button).visibility)
+        } finally { controller.destroy() }
     }
 
     @Test
@@ -1943,7 +2486,7 @@ class PaneActivityTest {
     }
 
     private fun openActionsSheet(activity: PaneActivity): CollieBottomSheetDialog {
-        activity.showPaneActionsForTest()
+        activity.findViewById<View>(R.id.refresh_button).performClick()
         return ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
     }
 
@@ -2568,6 +3111,9 @@ class PaneActivityTest {
         val again = confirm.findViewById<MaterialButton>(R.id.pane_close_again)!!
         assertEquals(activity.getString(R.string.pane_action_close), again.text.toString())
         assertEquals(ContextCompat.getColor(activity, R.color.collie_destructive), again.backgroundTintList!!.defaultColor)
+        assertTrue(again.performClick())
+        assertFalse(confirm.isShowing)
+        assertFalse("A refused close cannot finish the current pane", activity.isFinishing)
     }
 
     @Test
@@ -2717,6 +3263,12 @@ class PaneActivityTest {
         poll(1); poll(2); poll(3)
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.transcript_body).visibility)
         assertEquals(activity.getString(R.string.pane_body_showing_transcript), activity.findViewById<TextView>(R.id.body_mode_label).text.toString())
+        assertTrue(activity.findViewById<View>(R.id.body_mode_label).performClick())
+        val history = requireNotNull(shadowOf(activity).nextStartedActivity)
+        assertEquals(HistoryActivity::class.java.name, history.component?.className)
+        val target = (ServerNavigationEnvelope.fromIntent(history) as NavigationDecodeResult.Valid).envelope.target
+        assertEquals(NavigationTargetKind.HISTORY, target.kind)
+        assertEquals("body:working", target.subjectId)
     }
 
     @Test

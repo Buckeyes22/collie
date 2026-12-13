@@ -1,0 +1,268 @@
+Suite	Cases	Failures	Errors	Skipped	Previous full run (failed/total)	Earlier focused runs (failed/total)
+com.lateapex.collie.CollieApplicationTest	2	0	0	0	0/2	—
+com.lateapex.collie.DefaultStartupActivationTest	4	0	0	0	0/4	—
+com.lateapex.collie.SavedPairingCompositionTest	4	0	0	0	0/4	—
+com.lateapex.collie.SavedServerM1AcceptanceTest	1	0	0	0	0/1	—
+com.lateapex.collie.SavedServerM1ContentIsolationTest	1	0	0	0	0/1	—
+com.lateapex.collie.ServerRuntimeCompositionTest	17	0	0	0	0/17	—
+com.lateapex.collie.StartupApplicationIntegrationTest	5	0	0	0	0/5	—
+com.lateapex.collie.auth.OwnedProxyRetirementJoinTest	7	0	0	0	0/7	—
+com.lateapex.collie.auth.OwnerIndexedProxyIdentityStoreTest	9	0	0	0	0/9	—
+com.lateapex.collie.auth.ProxyCryptoTest	6	0	0	0	0/6	—
+com.lateapex.collie.auth.ProxyCustodyPublicationTest	5	0	0	0	0/5	—
+com.lateapex.collie.auth.ProxyIdentityStoreTest	2	0	0	0	0/2	—
+com.lateapex.collie.auth.ProxyIssuerCompatibilityTest	3	0	0	0	0/3	—
+com.lateapex.collie.auth.ProxyLanePublicationTest	8	0	0	0	0/8	—
+com.lateapex.collie.auth.ProxyProfileScopesTest	2	0	0	0	0/2	—
+com.lateapex.collie.auth.ProxySignInCoordinatorTest	8	0	0	0	0/8	—
+com.lateapex.collie.data.AgentAutomationCustodyTest	14	0	0	0	0/14	—
+com.lateapex.collie.data.AndroidReleaseMetadataTest	13	0	0	0	0/13	—
+com.lateapex.collie.data.AndroidReleaseRepositoryTest	35	0	0	0	0/35	—
+com.lateapex.collie.data.CanonicalExpectedReadActorTest	3	0	0	0	0/3	—
+com.lateapex.collie.data.CollieRepositoryTest	66	0	0	0	0/66	—
+com.lateapex.collie.data.CommittedAdmissionBoundaryTest	5	0	0	0	0/5	—
+com.lateapex.collie.data.CommittedConnectionStoreTest	10	0	0	0	0/10	—
+com.lateapex.collie.data.DashboardNavigationStoreTest	10	0	0	0	0/10	—
+com.lateapex.collie.data.DurableIntentJournalTest	13	0	0	0	0/13	—
+com.lateapex.collie.data.EncryptedConnectionStoreTest	4	0	0	0	0/4	—
+com.lateapex.collie.data.EncryptedServerRegistryBoundaryTest	27	0	0	0	0/27	—
+com.lateapex.collie.data.EncryptedServerRegistryStoreTest	12	0	0	0	0/12	—
+com.lateapex.collie.data.HardeningLifecycleRepositoryTest	4	0	0	0	0/4	—
+com.lateapex.collie.data.IsolatedServerPairingServiceTest	17	0	0	0	0/17	—
+com.lateapex.collie.data.LaunchIntentStoreTest	21	0	0	0	0/21	—
+com.lateapex.collie.data.MachineRuleAttemptStoreTest	13	0	0	0	0/13	—
+com.lateapex.collie.data.OfflineContentStoreTest	24	0	0	0	0/24	—
+com.lateapex.collie.data.OwnedRetirementBoundaryTest	4	0	0	0	0/4	—
+com.lateapex.collie.data.OwnerAdmissionCoordinatorTest	8	0	0	0	0/8	—
+com.lateapex.collie.data.PaneLayoutIntentStoreTest	15	0	0	0	0/15	—
+com.lateapex.collie.data.QueuedSendAttemptStoreTest	6	0	0	0	0/6	—
+com.lateapex.collie.data.RegistryServerConnectionStoreTest	10	0	0	0	0/10	—
+com.lateapex.collie.data.RepositoryDisposalTest	7	0	0	0	0/7	—
+com.lateapex.collie.data.RetainedReadDatabaseBoundaryTest	5	0	0	0	0/5	—
+com.lateapex.collie.data.SavedServerRemovalCompositionTest	5	0	0	0	0/5	—
+com.lateapex.collie.data.SavedServerRemovalJournalTest	9	0	0	0	0/9	—
+com.lateapex.collie.data.SavedServerRemovalRecoveryTest	7	0	0	0	0/7	—
+com.lateapex.collie.data.SavedServerRemovalStartupRecoveryTest	1	0	0	0	0/1	—
+com.lateapex.collie.data.ScopedControlReceiptStoreTest	14	0	0	0	0/14	—
+com.lateapex.collie.data.ScopedFeatureAdmissionTest	13	0	0	0	0/13	—
+com.lateapex.collie.data.ScopedImageBudgetTest	2	0	0	0	0/2	—
+com.lateapex.collie.data.ScopedImageLoaderTest	23	0	0	0	0/23	—
+com.lateapex.collie.data.ServerRegistryContractTest	16	0	0	0	0/16	—
+com.lateapex.collie.data.StartupContentMigrationTest	20	0	0	0	0/20	—
+com.lateapex.collie.data.StartupMigrationCoordinatorTest	7	0	0	0	0/7	—
+com.lateapex.collie.data.StartupMutationMigrationTest	24	0	0	0	0/24	—
+com.lateapex.collie.diagnostics.AnrWatchdogTest	3	0	0	0	0/3	—
+com.lateapex.collie.diagnostics.DiagnosticsExportTest	4	0	0	0	0/4	—
+com.lateapex.collie.diagnostics.DiagnosticsInterceptorTest	18	0	0	0	0/18	—
+com.lateapex.collie.diagnostics.DiagnosticsRecorderTest	5	0	0	0	0/5	—
+com.lateapex.collie.diagnostics.DiagnosticsWriterTest	5	0	0	0	0/5	—
+com.lateapex.collie.diagnostics.ResponseDeltaTest	7	0	0	0	0/7	—
+com.lateapex.collie.domain.DeviceLabelTest	1	0	0	0	0/1	—
+com.lateapex.collie.domain.HardeningLifecyclePollingBackoffTest	2	0	0	0	0/2	—
+com.lateapex.collie.domain.MuxKeyGrammarTest	2	0	0	0	0/2	—
+com.lateapex.collie.domain.OverviewContractsTest	13	0	0	0	0/13	—
+com.lateapex.collie.domain.SavedServerTest	8	0	0	0	0/8	—
+com.lateapex.collie.multiserver.LaneIdentityContractTest	7	0	0	0	0/7	—
+com.lateapex.collie.multiserver.MultiServerFixtureSupportTest	8	0	0	0	0/8	—
+com.lateapex.collie.multiserver.OwnerAdmissionRepositoryRaceTest	13	0	0	0	0/13	—
+com.lateapex.collie.network.AgentAutomationApiTest	2	0	0	0	0/2	—
+com.lateapex.collie.network.CollieApiClientTest	93	0	0	0	0/93	—
+com.lateapex.collie.network.ControlModelsTest	13	0	0	0	0/13	—
+com.lateapex.collie.network.FilesModelsTest	4	0	0	0	0/4	—
+com.lateapex.collie.network.HardeningLifecycleApiClientTest	8	0	0	0	0/8	—
+com.lateapex.collie.network.HardeningLifecycleOneShotRequestBodyTest	1	0	0	0	0/1	—
+com.lateapex.collie.network.HostControlModelsTest	5	0	0	0	0/5	—
+com.lateapex.collie.network.LauncherDuplicateErrorMetadataTest	1	0	0	0	0/1	—
+com.lateapex.collie.network.NativeGatewayErrorTest	2	0	0	0	0/2	—
+com.lateapex.collie.network.OperatorFontApiTest	5	0	0	0	0/5	—
+com.lateapex.collie.network.OrganizationActionTest	2	0	0	0	0/2	—
+com.lateapex.collie.network.OriginValidatorTest	3	0	0	0	0/3	—
+com.lateapex.collie.network.OwnerBoundTransportTest	3	0	0	0	1/3	—
+com.lateapex.collie.network.PluginConfirmationWireTest	2	0	0	0	0/2	—
+com.lateapex.collie.network.PluginOperationTargetTest	2	0	0	0	0/2	—
+com.lateapex.collie.network.ProxyActorAdmissionTest	2	0	0	0	0/2	—
+com.lateapex.collie.network.ProxyIdentityInterceptorTest	6	0	0	0	0/6	—
+com.lateapex.collie.network.SnapshotCacheMeasuredAtTest	2	0	0	0	0/2	—
+com.lateapex.collie.network.WireModelsTest	14	0	0	0	0/14	—
+com.lateapex.collie.notifications.NativePushPayloadTest	3	0	0	0	0/3	—
+com.lateapex.collie.notifications.NativePushReceiverCustodyTest	3	0	0	0	0/3	—
+com.lateapex.collie.notifications.NativePushRegistryTest	18	0	0	0	0/18	—
+com.lateapex.collie.notifications.NativePushRemovalCleanupTest	2	0	0	0	0/2	—
+com.lateapex.collie.notifications.NativePushRuntimeRoutingTest	12	0	0	0	0/12	Trace build 0/10, Focused 1/11
+com.lateapex.collie.notifications.NativePushStartupMigrationTest	4	0	0	0	0/4	—
+com.lateapex.collie.notifications.NativePushTapActivityRoutingTest	5	0	0	0	0/5	—
+com.lateapex.collie.notifications.NativePushVerifierTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.AccessibilityContrastTest	3	0	0	0	0/3	Trace build 0/1
+com.lateapex.collie.ui.AgentAutomationActivityTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.AgentCatalogActivityTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.AgentCatalogControlCoverageTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.AgentControlReceiptRoutingTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.AgentIconsTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.AgentIdentityActivityTest	13	0	0	0	0/13	—
+com.lateapex.collie.ui.AgentMetadataSavedLaneTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.AndroidAppUpdatesActivityTest	14	0	0	0	0/14	—
+com.lateapex.collie.ui.AndroidLocalizationTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.AuthenticatedImageViewTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.CacheContextPresentationTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.CacheWatchViewModelTest	11	0	0	0	0/11	Focused 1/11
+com.lateapex.collie.ui.ChangesActivityTest	9	0	0	0	0/9	Trace build 0/7
+com.lateapex.collie.ui.ChangesSourceNavigationTest	10	0	0	0	1/10	—
+com.lateapex.collie.ui.ChangesViewModelTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.ChatPromptContextViewTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.CodexAcceptedRepliesTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.CollieDeepLinkTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.CollieKeyRowTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.CommittedAcknowledgementCustodyTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.ComposerActionsTest	8	0	0	0	0/8	—
+com.lateapex.collie.ui.ComposerMediaTest	10	0	0	0	0/10	—
+com.lateapex.collie.ui.ControlCopyRetirementTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.ControlsRetirementLifecycleTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.CredentialStorageRetirementTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.DashboardHostHealthTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.DashboardModelTest	34	0	0	0	0/34	Trace build 0/34, Dashboard rerun 0/34
+com.lateapex.collie.ui.DashboardNavigationTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.DashboardShellActivityTest	17	0	0	0	0/17	Trace build 0/12, Focused 0/13, Display review 1/13, Display rerun 0/13, Dashboard rerun 0/13
+com.lateapex.collie.ui.DashboardShellPresentationTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.DeputyTakeoverGuardTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.DestructiveInputTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.DirectTypingEditTextTest	13	0	0	0	0/13	—
+com.lateapex.collie.ui.DisplayTextTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.DocumentUploadTest	17	0	0	0	2/17	—
+com.lateapex.collie.ui.DurableChatActivityTest	1	0	0	0	0/1	Trace build 0/1
+com.lateapex.collie.ui.DurableChatPolicyTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.DurableChatResponsiveLayoutTest	1	0	0	0	0/1	Focused 1/1
+com.lateapex.collie.ui.EncryptedConnectionPublicationTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.ExportedLauncherBoundaryTest	9	0	0	0	0/9	—
+com.lateapex.collie.ui.FilePreviewRendererTest	12	0	0	0	0/12	—
+com.lateapex.collie.ui.FilesActivityTest	13	0	0	0	0/13	Trace build 0/11
+com.lateapex.collie.ui.FilesCommittedIncarnationTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.FilesCustodyCopiesTest	8	0	0	0	0/8	—
+com.lateapex.collie.ui.FilesEncryptedRetirementTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.FilesViewModelTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.FreshPaneLaunchTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.HardeningLifecyclePollingTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.HistoryActivityTest	19	0	0	0	0/19	Trace build 0/16
+com.lateapex.collie.ui.HistoryHighlightTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.HistoryPresentationTest	12	0	0	0	0/12	—
+com.lateapex.collie.ui.HistoryTurnRendererTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.IntegrationsPresentationTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.LaunchRecipeActivityTest	11	0	0	0	0/11	—
+com.lateapex.collie.ui.LaunchRecipeViewModelTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.LaunchRecoveryRetirementTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.LauncherConfirmationTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.LayoutActivityHttpsTest	10	0	0	0	0/10	—
+com.lateapex.collie.ui.LayoutActivityTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.LayoutRecipesPresentationTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.LegacyDestinationRestorationTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.LegacyPairingReentryTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.LicensesActivityTest	8	0	0	0	0/8	—
+com.lateapex.collie.ui.LinkImportEntryTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.LinkImportPairingIntegrationTest	9	0	0	0	0/9	—
+com.lateapex.collie.ui.LinkImportSavedOwnerRoutingTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.LinkImportTest	15	0	0	0	0/15	—
+com.lateapex.collie.ui.LiveChatWindowTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.LookNowViewModelTest	22	0	0	0	0/22	—
+com.lateapex.collie.ui.MachinesActivityTest	8	0	0	0	0/8	Trace build 0/5, Focused 1/5
+com.lateapex.collie.ui.MachinesViewModelTest	16	0	0	0	0/16	—
+com.lateapex.collie.ui.MainChildOwnerHandoffTest	15	0	0	0	0/15	—
+com.lateapex.collie.ui.MainDashboardScopeConcurrencyTest	14	0	0	0	0/14	—
+com.lateapex.collie.ui.MainPairingReturnRoutingTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.NativePanePinsTest	16	0	0	0	0/16	—
+com.lateapex.collie.ui.NativePreferencesRemovalTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.NativePreferencesTest	10	0	0	0	0/10	—
+com.lateapex.collie.ui.NewActivityFlowTest	15	0	0	0	0/15	Trace build 1/12
+com.lateapex.collie.ui.NewActivityTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.NewLaunchActivityRoutingTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.NewSpaceHostModelTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.NewViewModelTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.OfflineRetentionConsumerTest	14	0	0	0	0/14	—
+com.lateapex.collie.ui.OfflineSelectedServerRestorationTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.OperatorTypefaceLoaderFenceTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.OperatorTypefaceOwnerRoutingTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.OperatorWoff2BoundsTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.OrganizationControlCoverageTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.OrganizationPresentationTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.OrganizeSpacesActivityTest	7	0	0	0	0/7	Trace build 0/4, Focused 0/4, Display review 1/4
+com.lateapex.collie.ui.OutputFindTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.OwnedRetirementConsumersTest	9	0	0	0	0/9	—
+com.lateapex.collie.ui.PackActivityParityTest	1	0	0	0	0/1	Trace build 0/1
+com.lateapex.collie.ui.PackFormationLayoutTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.PackFormationTextLayoutTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.PackTakeoverActivityTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.PaneActivityTest	110	0	0	0	3/110	Trace build 4/95, Focused 1/96
+com.lateapex.collie.ui.PaneAdapterControlTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.PaneAttachmentSavedCustodyTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.PaneBodyModeTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.PaneHeaderPresentationTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.PaneKeyQueueTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.PaneLayoutTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.PaneNavigationModelsTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.PaneProcessesActivityTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.PaneReadDepthPresentationTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.PaneScrollbackTest	8	0	0	0	0/8	—
+com.lateapex.collie.ui.PaneSwitcherModelTest	10	0	0	0	0/10	—
+com.lateapex.collie.ui.PaneSwitcherPullDecisionTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.PaneTabStripActivityTest	12	0	0	0	0/12	—
+com.lateapex.collie.ui.PaneViewModelTest	61	0	0	0	0/61	Trace build 4/61
+com.lateapex.collie.ui.PluginActivitySessionTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.PluginCopyRetirementTest	15	0	0	0	0/15	Trace build 0/4
+com.lateapex.collie.ui.PluginReceiptStoreTest	9	0	0	0	0/9	—
+com.lateapex.collie.ui.PreferredTypefaceTest	10	0	0	0	0/10	—
+com.lateapex.collie.ui.PrintedPathLinksTest	10	0	0	0	0/10	—
+com.lateapex.collie.ui.ProxyCallbackActivityTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.ProxyCallbackHandoffTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.ProxySignInActivityTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.QueuedSendNowTest	9	0	0	0	0/9	—
+com.lateapex.collie.ui.ReadCopyRetirementTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.RepositoryResultPublicationTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.SavedReadActivityRoutingTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.SavedServerRemovalConfirmationTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.SavedWritableControlsRoutingTest	9	0	0	0	0/9	—
+com.lateapex.collie.ui.ServerDestinationResolverTest	8	0	0	0	0/8	—
+com.lateapex.collie.ui.ServerManagementCompositionTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.ServerNavigationEnvelopeTest	11	0	0	0	0/11	—
+com.lateapex.collie.ui.ServerPairingControllerIntegrationTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.ServerPairingFormTest	23	0	0	0	0/23	Trace build 0/23
+com.lateapex.collie.ui.ServerPairingSavedCustodyTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.ServerRemovalManagementCompositionTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.ServerRepairRemovalPendingTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.SettingsActivityTest	66	0	0	0	0/66	Trace build 2/52, Focused 2/54, Focused rerun 0/54
+com.lateapex.collie.ui.SettingsControlCopyRetirementTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.SettingsRoutesTest	8	0	0	0	0/8	—
+com.lateapex.collie.ui.SettingsServerControlsTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.ShippedAgentCommandsTest	1	0	0	0	0/1	Trace build 1/1
+com.lateapex.collie.ui.SpaceActivityTest	14	0	0	0	0/14	Trace build 0/14, Focused 0/14
+com.lateapex.collie.ui.SpaceControlCoverageTest	4	0	0	0	0/4	—
+com.lateapex.collie.ui.SpaceModelTest	10	0	0	0	0/10	—
+com.lateapex.collie.ui.StructuredToolPresentationTest	6	0	0	0	0/6	—
+com.lateapex.collie.ui.SystemBarInsetsTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.TabTransferActivityTest	6	0	0	0	0/6	Trace build 0/3
+com.lateapex.collie.ui.TerminalHorizontalScrollViewTest	3	0	0	0	0/3	—
+com.lateapex.collie.ui.TimedConfirmationTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.TopologyStatusTest	2	0	0	0	0/2	—
+com.lateapex.collie.ui.TranscriptBodyViewTest	14	0	0	0	1/14	—
+com.lateapex.collie.ui.UnavailableOwnerActivityTest	1	0	0	0	0/1	—
+com.lateapex.collie.ui.UpdateNativePresentationTest	7	0	0	0	0/7	—
+com.lateapex.collie.ui.UpdatesActivityParityTest	14	0	0	0	0/14	Trace build 0/11, Focused 0/11
+com.lateapex.collie.ui.VisualFoundationsTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.WorkspaceControlLayoutTest	4	0	0	0	0/4	Focused 0/4
+com.lateapex.collie.ui.WorktreePlanPresentationTest	5	0	0	0	0/5	—
+com.lateapex.collie.ui.WorktreeUiAuthorityTest	25	0	0	0	0/25	—
+com.lateapex.collie.ui.terminal.AgentSemanticParserTest	16	0	0	0	0/16	Trace build 6/16
+com.lateapex.collie.ui.terminal.AnsiParserTest	8	0	0	0	0/8	Trace build 0/8
+com.lateapex.collie.ui.terminal.ClaudeChromeFilterTest	12	0	0	0	0/12	Trace build 0/12
+com.lateapex.collie.ui.terminal.CodexCompatibilityTest	4	0	0	0	0/4	Trace build 0/4
+com.lateapex.collie.ui.terminal.CodexReplyGuardTest	5	0	0	0	0/5	Trace build 0/5
+com.lateapex.collie.ui.terminal.CodexStatusRowTest	2	0	0	0	0/2	Trace build 0/2
+com.lateapex.collie.ui.terminal.NativeSemanticDeriverTest	2	0	0	0	0/2	Trace build 2/2
+com.lateapex.collie.ui.terminal.PiQuestionTest	4	0	0	0	0/4	Trace build 0/4
+com.lateapex.collie.ui.terminal.PiReplyGuardTest	6	0	0	0	0/6	Trace build 0/6
+com.lateapex.collie.ui.terminal.PromptBindingTest	10	0	0	0	0/10	Trace build 0/10
+com.lateapex.collie.ui.terminal.SemanticInteractionEngineTest	28	0	0	0	0/28	Trace build 0/28
+com.lateapex.collie.ui.terminal.SemanticTerminalProjectionTest	2	0	0	0	0/2	Trace build 0/2
+com.lateapex.collie.ui.terminal.SoftWrapReflowTest	9	0	0	0	0/9	Trace build 0/9
+com.lateapex.collie.ui.terminal.TerminalComposerSemanticsTest	6	0	0	0	0/6	Trace build 0/6
+com.lateapex.collie.ui.terminal.TerminalPlainTextTest	2	0	0	0	0/2	Trace build 0/2
+com.lateapex.collie.ui.terminal.TerminalPresentationTest	3	0	0	0	0/3	Trace build 0/3
+com.lateapex.collie.ui.terminal.TerminalRenderWindowTest	3	0	0	0	0/3	Trace build 0/3
+com.lateapex.collie.ui.terminal.TerminalTableRunsTest	3	0	0	0	0/3	Trace build 0/3

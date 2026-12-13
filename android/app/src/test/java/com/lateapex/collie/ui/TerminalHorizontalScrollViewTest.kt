@@ -1,6 +1,7 @@
 package com.lateapex.collie.ui
 
 import android.view.View
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
@@ -34,6 +35,26 @@ class TerminalHorizontalScrollViewTest {
         )
         scroll.layout(0, 0, 600, scroll.measuredHeight)
         return scroll to text
+    }
+
+    @Test
+    fun onlyTheUnwrappedMirrorAcceptsAndMovesWithAHorizontalDrag() {
+        for (pan in listOf(false, true)) {
+            val (scroll, _) = host(pan)
+            val now = android.os.SystemClock.uptimeMillis()
+            fun event(action: Int, delta: Long, x: Float) {
+                val motion = MotionEvent.obtain(now, now + delta, action, x, 10f, 0)
+                try {
+                    if (action == MotionEvent.ACTION_DOWN) scroll.onInterceptTouchEvent(motion)
+                    assertEquals(pan, scroll.onTouchEvent(motion))
+                } finally { motion.recycle() }
+            }
+            event(MotionEvent.ACTION_DOWN, 0, 500f)
+            event(MotionEvent.ACTION_MOVE, 50, 380f)
+            event(MotionEvent.ACTION_MOVE, 100, 100f)
+            event(MotionEvent.ACTION_CANCEL, 150, 100f)
+            assertEquals(pan, scroll.scrollX > 0)
+        }
     }
 
     @Test

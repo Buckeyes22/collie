@@ -360,13 +360,11 @@ class NewActivity : AppCompatActivity() {
             text = getString(R.string.new_machine_select, scope.host ?: getString(R.string.new_this_machine))
             isAllCaps = false
             minHeight = dp(48)
-            setOnClickListener { chooseMachine() }
         }
         sessionButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             text = getString(R.string.new_session_select, scope.session ?: getString(R.string.new_default_session))
             isAllCaps = false
             minHeight = dp(48)
-            setOnClickListener { chooseSession() }
         }
         root.addView(machineButton, rowParams(8))
         root.addView(sessionButton, rowParams(4))
@@ -445,25 +443,21 @@ class NewActivity : AppCompatActivity() {
             text = getString(R.string.new_run_one_off)
             isAllCaps = false
             minHeight = dp(48)
-            setOnClickListener { startActivity(destination.putOn(LaunchRecipeActivity.intent(this@NewActivity, scope, LaunchRecipeActivity.MODE_RUN), NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope))) }
         }
         recipesButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             text = getString(R.string.new_manage_recipes)
             isAllCaps = false
             minHeight = dp(48)
-            setOnClickListener { startActivity(destination.putOn(LaunchRecipeActivity.intent(this@NewActivity, scope, LaunchRecipeActivity.MODE_RECIPES), NavigationTarget(NavigationTargetKind.NEW_LAUNCH, scope))) }
         }
         root.addView(runButton, rowParams(6))
         root.addView(recipesButton, rowParams(4))
         root.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             id = R.id.agent_new_existing_pane; text = getString(R.string.agent_control_existing_pane); isAllCaps = false; minHeight = dp(48)
-            setOnClickListener { chooseNamedAgentPane() }
         }, rowParams(4))
         launchButton = MaterialButton(this).apply {
             text = getString(R.string.new_start)
             isAllCaps = false
             minHeight = dp(48)
-            setOnClickListener { startSelected() }
         }
         root.addView(launchButton, rowParams(12))
         recoverySlot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -475,6 +469,12 @@ class NewActivity : AppCompatActivity() {
         progress.isVisible = true
         launchButton.isEnabled = false
         status.setText(R.string.new_loading)
+        // A failed read can invalidate this operation before the result branches below.
+        // Retire old rows first, keeping only the selection key for a successful refresh.
+        catalog = emptyList()
+        folders = null
+        renderChoices()
+        renderFolders(null, cwd.text.toString().ifBlank { null }, allowStar = false)
         val captured = repository.readContext(scope)
         if (captured == null) {
             scopedSnapshotReady = false
@@ -524,14 +524,18 @@ class NewActivity : AppCompatActivity() {
                     status.text = if (catalog.isEmpty()) getString(R.string.new_empty) else getString(R.string.new_choose_target)
                     renderChoices()
                 }
-                is ApiResult.Failure -> status.text = getString(R.string.new_catalog_error, MainViewModel.describe(resources, launchResult.error))
-                is ApiResult.NotModified -> status.setText(R.string.new_catalog_error_unknown)
+                is ApiResult.Failure -> {
+                    clearLauncherChoices()
+                    status.text = getString(R.string.new_catalog_error, MainViewModel.describe(resources, launchResult.error))
+                }
+                is ApiResult.NotModified -> {
+                    clearLauncherChoices()
+                    status.setText(R.string.new_catalog_error_unknown)
+                }
             }
-            when (folderResult) {
-                is ApiResult.Success -> folders = folderResult.value
-                is ApiResult.Failure -> status.append("\n${getString(R.string.folder_list_unavailable)}")
-                is ApiResult.NotModified -> status.append("\n${getString(R.string.folder_list_unavailable)}")
-            }
+            // A failed refresh cannot republish previously loaded paths or star actions.
+            folders = (folderResult as? ApiResult.Success)?.value
+            if (folders == null) status.append("\n${getString(R.string.folder_list_unavailable)}")
             renderFolders(folders, cwd.text.toString().ifBlank { null }, repository.writesAllowed(scope))
             worktreeToggle.isEnabled = isLeadLocalTarget()
             worktreeToggle.contentDescription = getString(if (isLeadLocalTarget()) R.string.new_worktree_toggle else R.string.new_worktree_local_only)
@@ -755,6 +759,7 @@ class NewActivity : AppCompatActivity() {
         val originalScope = scope
         catalog.forEach { option ->
             val radio = RadioButton(this).apply {
+                minHeight = dp(48)
                 id = View.generateViewId()
                 text = option.label
                 isEnabled = option.available && (!worktreeToggle.isChecked || option.branchSupported && option.ownerIntentSupported)
@@ -779,6 +784,13 @@ class NewActivity : AppCompatActivity() {
             }, rowParams())
         }
         catalog.firstOrNull { it.key == selectedKey }?.let(::applySelectedFolderPolicy)
+    }
+
+    private fun clearLauncherChoices() {
+        catalog = emptyList()
+        selectedKey = null
+        requiresTargetChoice = true
+        renderChoices()
     }
 
     private fun setFolderText(value: String) {

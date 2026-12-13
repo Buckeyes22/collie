@@ -54,7 +54,14 @@ class PackTakeoverActivityTest {
         var healthGate: CompletableDeferred<Unit>? = null
         var result: ApiResult<TakeoverResponse> = ApiResult.Failure(ApiFailure.Timeout)
         override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Failure(ApiFailure.Network("lead unavailable"))
-        override suspend fun crew(connection: Connection): ApiResult<CrewStatusResponse> = ApiResult.Failure(ApiFailure.Network("lead unavailable"))
+        override suspend fun crew(connection: Connection): ApiResult<CrewStatusResponse> {
+            if (state != "leading") return ApiResult.Failure(ApiFailure.Network("lead unavailable"))
+            val now = System.currentTimeMillis()
+            return ApiResult.Success(CrewStatusResponse(CrewIdentity("crew-a", "Fixture crew", 1, now),
+                CrewSelf("machine-a", "Machine A", "fixture"), null, listOf(
+                    CrewMember("machine-a", "Machine A", true, health = "reachable", lastSeenAt = now,
+                        secretBehind = false, provisional = false)), now), 200)
+        }
         override suspend fun standbyHealth(connection: Connection): ApiResult<StandbyHealthResponse> {
             healthCalls++
             if (unavailable) return ApiResult.Failure(ApiFailure.Network("standby unavailable"))
@@ -113,6 +120,23 @@ class PackTakeoverActivityTest {
         controller.pause().stop().destroy()
         val restarted = screen(repository); runCurrent()
         assertFalse(restarted.get().findViewById<Button>(R.id.pack_takeover_button).isEnabled)
+        assertEquals(1, api.posts)
+        api.state = "leading"
+        val activity = restarted.get()
+        val refresh = arrayListOf<android.view.View>()
+        activity.window.decorView.findViewsWithText(refresh, context.getString(R.string.pack_takeover_refresh), android.view.View.FIND_VIEWS_WITH_TEXT)
+        assertTrue(refresh.single().performClick())
+        runCurrent()
+        val review = activity.findViewById<Button>(R.id.pack_takeover_review_button)
+        assertTrue(review.isEnabled)
+        assertTrue(review.performClick())
+        assertTrue(DeputyTakeoverGuard(context).pending(original))
+        val before = api.healthCalls
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle(); runCurrent()
+        assertTrue(api.healthCalls > before)
+        assertFalse(DeputyTakeoverGuard(context).pending(original))
+        assertFalse(review.isEnabled)
         assertEquals(1, api.posts)
         restarted.pause().stop().destroy()
     }

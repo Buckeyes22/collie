@@ -53,7 +53,7 @@ internal class ActivityServerDestination private constructor(
     }
 
     fun showUnavailable(activity: AppCompatActivity) {
-        activity.setContentView(TextView(activity).apply {
+        activity.setSafeContentView(TextView(activity).apply {
             setText(com.lateapex.collie.R.string.server_destination_unavailable)
             setPadding(24, 24, 24, 24)
             accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE

@@ -218,6 +218,27 @@ class ProxySignInActivityTest {
         while (!check() && System.nanoTime() < deadline) { shadowOf(android.os.Looper.getMainLooper()).idle(); Thread.yield() }
         assertTrue("Actual main-thread continuation must settle within the fixture deadline", check())
     }
+    @Test fun copyKeyPlacesOnlyTheCurrentDeviceThumbprintOnTheClipboard() {
+        Fixture().use { f ->
+            val controller = f.screen()
+            try {
+                val activity = controller.get()
+                val clipboard = activity.getSystemService(android.content.ClipboardManager::class.java)
+                val root = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
+                val matches = arrayListOf<android.view.View>()
+                root.findViewsWithText(matches, activity.getString(com.lateapex.collie.R.string.proxy_identity_copy_key),
+                    android.view.View.FIND_VIEWS_WITH_TEXT)
+                val actor = requireNotNull(f.repository.readContext())
+                val expected = f.coordinator.deviceKeyThumbprint(actor)
+                assertTrue(matches.single().performClick())
+                val clip = requireNotNull(clipboard.primaryClip)
+                assertEquals(1, clip.itemCount)
+                assertEquals(expected, clip.getItemAt(0).text.toString())
+                assertNull(shadowOf(activity).nextStartedActivity)
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
+
     @Test fun stoppedActualReviewWipesCopiedJsonAndOldPositiveCannotImportThenCurrentReviewWorks() {
         Fixture().use { f ->
             val controller = f.screen()

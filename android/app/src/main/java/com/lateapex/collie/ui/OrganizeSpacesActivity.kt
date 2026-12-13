@@ -152,9 +152,10 @@ class OrganizeSpacesActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(8))
         }
         root.addView(notice, fullWidth())
-        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        controls.addView(button(R.string.organization_refresh) { refresh() }, weightWidth())
-        controls.addView(button(R.string.organization_reorder) { showReorderDialog() }, weightWidth())
+        val controls = WorkspaceControlLayout.rows(this, listOf(
+            button(R.string.organization_refresh) { refresh() },
+            button(R.string.organization_reorder) { showReorderDialog() },
+        ))
         root.addView(controls, fullWidth())
         rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(rows, fullWidth())
@@ -301,18 +302,17 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                 setTextColor(getColor(R.color.collie_on_background))
                 contentDescription = text
             }, fullWidth())
-            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            actions.addView(button(R.string.organization_open_tabs) {
+            val actions = WorkspaceControlLayout.rows(this, listOf(button(R.string.organization_open_tabs) {
                 expandedWorkspaceId = if (expandedWorkspaceId == workspace.workspaceId) null else workspace.workspaceId
                 render()
-            }, weightWidth())
-            actions.addView(button(R.string.organization_rename, "workspaceRename") { promptRename(workspace.label) { label -> runAction(OrganizationAction.RenameWorkspace(workspace.workspaceId, label)) } }, weightWidth())
-            actions.addView(button(R.string.organization_focus, "workspaceFocus") { runAction(OrganizationAction.FocusWorkspace(workspace.workspaceId)) }, weightWidth())
-            actions.addView(button(R.string.organization_close, "workspaceClose") { planCloseWorkspace(workspace) }, weightWidth())
+            }, button(R.string.organization_rename, "workspaceRename") { promptRename(workspace.label) { label -> runAction(OrganizationAction.RenameWorkspace(workspace.workspaceId, label)) } },
+                button(R.string.organization_focus, "workspaceFocus") { runAction(OrganizationAction.FocusWorkspace(workspace.workspaceId)) },
+                button(R.string.organization_close, "workspaceClose") { planCloseWorkspace(workspace) }))
             card.addView(actions, fullWidth())
-            val order = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            order.addView(button(R.string.organization_move_up, "workspaceMove", disabled = index == 0) { runAction(OrganizationAction.MoveWorkspace(workspace.workspaceId, (index - 1).coerceAtLeast(0))) }, weightWidth())
-            order.addView(button(R.string.organization_move_down, "workspaceMove", disabled = index == workspaces.lastIndex) { runAction(OrganizationAction.MoveWorkspace(workspace.workspaceId, index + 2)) }, weightWidth())
+            val order = WorkspaceControlLayout.rows(this, listOf(
+                button(R.string.organization_move_up, "workspaceMove", disabled = index == 0) { runAction(OrganizationAction.MoveWorkspace(workspace.workspaceId, (index - 1).coerceAtLeast(0))) },
+                button(R.string.organization_move_down, "workspaceMove", disabled = index == workspaces.lastIndex) { runAction(OrganizationAction.MoveWorkspace(workspace.workspaceId, index + 2)) },
+            ))
             card.addView(order, fullWidth())
             if (expandedWorkspaceId == workspace.workspaceId) renderTabs(card, workspace, current)
             rows.addView(card, fullWidth().apply { topMargin = dp(8) })
@@ -329,10 +329,11 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                 textSize = 14f
                 setTextColor(getColor(R.color.collie_on_background))
             }, fullWidth())
-            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            actions.addView(button(R.string.organization_rename, "renameTab") { promptRename(tab.label) { label -> runAction(OrganizationAction.RenameTab(tab.tabId, label)) } }, weightWidth())
-            actions.addView(button(R.string.organization_focus, "tabFocus") { runAction(OrganizationAction.FocusTab(tab.tabId)) }, weightWidth())
-            actions.addView(button(R.string.organization_close, "closeTab") { planCloseTab(tab.tabId, tab.label, tab.paneCount) }, weightWidth())
+            val actions = WorkspaceControlLayout.rows(this, listOf(
+                button(R.string.organization_rename, "renameTab") { promptRename(tab.label) { label -> runAction(OrganizationAction.RenameTab(tab.tabId, label)) } },
+                button(R.string.organization_focus, "tabFocus") { runAction(OrganizationAction.FocusTab(tab.tabId)) },
+                button(R.string.organization_close, "closeTab") { planCloseTab(tab.tabId, tab.label, tab.paneCount) },
+            ))
             line.addView(actions, fullWidth())
             if (capabilities["tabTransfer"] == true) {
                 line.addView(button(R.string.tab_transfer_open, disabled = context?.let(repository::isCurrent) != true) openTransfer@{
@@ -342,9 +343,10 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                     transferLauncher.launch(destination.putOn(child, NavigationTarget(NavigationTargetKind.TAB, scope, workspaceId = workspace.workspaceId, tabId = tab.tabId)))
                 }, fullWidth())
             }
-            val move = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            move.addView(button(R.string.organization_move_up, "tabMove", disabled = index == 0) { runAction(OrganizationAction.MoveTab(tab.tabId, (index - 1).coerceAtLeast(0))) }, weightWidth())
-            move.addView(button(R.string.organization_move_down, "tabMove", disabled = index == tabs.lastIndex) { runAction(OrganizationAction.MoveTab(tab.tabId, index + 2)) }, weightWidth())
+            val move = WorkspaceControlLayout.rows(this, listOf(
+                button(R.string.organization_move_up, "tabMove", disabled = index == 0) { runAction(OrganizationAction.MoveTab(tab.tabId, (index - 1).coerceAtLeast(0)) ) },
+                button(R.string.organization_move_down, "tabMove", disabled = index == tabs.lastIndex) { runAction(OrganizationAction.MoveTab(tab.tabId, index + 2)) },
+            ))
             line.addView(move, fullWidth())
             val paneRows = (state.agents + state.shellPanes).filter {
                 it.tabId == tab.tabId && it.workspaceId == workspace.workspaceId &&
@@ -358,13 +360,15 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                     contentDescription = text
                 }, fullWidth())
                 paneRows.forEach { pane ->
-                    val paneLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                    paneLine.addView(TextView(this).apply {
+                    val paneLine = LinearLayout(this).apply {
+                        orientation = if (WorkspaceControlLayout.isCompact(this@OrganizeSpacesActivity)) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+                    }
+                    val paneLabel = TextView(this).apply {
                         text = getString(R.string.organization_pane_summary, pane.paneLabel ?: pane.paneId, pane.paneId, pane.status.name.lowercase())
                         textSize = 13f
                         contentDescription = text
-                    }, LinearLayout.LayoutParams(0, dp(48), 1f))
-                    paneLine.addView(button(R.string.organization_move_pane, disabled = capabilities["paneMove"] != true || context?.let(repository::isCurrent) != true) openLayout@{
+                    }
+                    val paneAction = button(R.string.organization_move_pane, disabled = capabilities["paneMove"] != true || context?.let(repository::isCurrent) != true) openLayout@{
                         val actor = context ?: return@openLayout
                         if (context !== actor || !repository.isCurrent(actor)) return@openLayout
                         val child = android.content.Intent(this, LayoutActivity::class.java).apply {
@@ -373,7 +377,14 @@ class OrganizeSpacesActivity : AppCompatActivity() {
                             putExtra(LayoutActivity.EXTRA_SESSION, scope.session)
                         }
                         layoutLauncher.launch(destination.putOn(child, NavigationTarget(NavigationTargetKind.LAYOUT, scope, subjectId = pane.paneId)))
-                    }, weightWidth())
+                    }
+                    if (paneLine.orientation == LinearLayout.VERTICAL) {
+                        paneLine.addView(paneLabel, fullWidth())
+                        paneLine.addView(paneAction, fullWidth())
+                    } else {
+                        paneLine.addView(paneLabel, LinearLayout.LayoutParams(0, dp(48), 1f))
+                        paneLine.addView(paneAction, weightWidth())
+                    }
                     line.addView(paneLine, fullWidth())
                 }
             }

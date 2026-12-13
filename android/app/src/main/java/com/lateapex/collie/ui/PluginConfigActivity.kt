@@ -77,13 +77,15 @@ class PluginConfigActivity : AppCompatActivity() {
         busy = true; wipePluginViews(content); message(getString(R.string.plugin_config_reading))
         launchPresentation { generation ->
             val actor = session.actor ?: return@launchPresentation stale()
+            val result = repository.hostPluginConfigFiles(pluginId, scope, actor)
+            if (!presentation.current(generation)) return@launchPresentation
+            if (!isCurrent()) return@launchPresentation stale()
+            // A missing config directory is an expected read failure. It invalidates any
+            // earlier write grant, so verify this same actor after reading the listing.
             val authority = repository.snapshot(scope, actor)
             if (!presentation.current(generation)) return@launchPresentation
             if (!isCurrent()) { busy = false; stale(); return@launchPresentation }
             writeAuthorityAvailable = authority is ApiResult.Success && repository.writesAllowed(scope, null)
-            val result = repository.hostPluginConfigFiles(pluginId, scope, actor)
-            if (!presentation.current(generation)) return@launchPresentation
-            if (!isCurrent()) return@launchPresentation stale()
             wipePluginViews(content)
             when (result) {
                 is ApiResult.Success -> {

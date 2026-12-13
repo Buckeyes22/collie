@@ -1,5 +1,6 @@
 package com.lateapex.collie.ui
 
+import android.app.Activity
 import android.content.res.Configuration
 import android.view.View
 import android.view.Window
@@ -16,6 +17,13 @@ import kotlin.math.max
  */
 internal fun Window.prepareEdgeToEdgeContent() {
     WindowCompat.setDecorFitsSystemWindows(this, false)
+}
+
+/** Reinstall the inset listener whenever a standalone screen replaces its root view. */
+internal fun Activity.setSafeContentView(content: View) {
+    window.prepareEdgeToEdgeContent()
+    setContentView(content)
+    window.applySafeContentInsets(content)
 }
 
 internal fun Window.applySafeContentInsets(root: View) {

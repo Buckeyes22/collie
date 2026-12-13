@@ -42,6 +42,78 @@ import java.io.ByteArrayOutputStream
 @Config(sdk = [37])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AuthenticatedImageViewTest {
+    @Test fun fullscreenViewerZoomControlsChangeTheMatrixAndCloseReleasesItsLease() {
+        val bytes = ByteArrayOutputStream().also {
+            Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.RED) }
+                .compress(Bitmap.CompressFormat.PNG, 100, it)
+        }.toByteArray()
+        val reference = "data:image/png;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val connection = Connection(CollieOrigin("https://collie.example/mount/"), "phone", "private")
+        val repository = CollieRepository(EmptyApi(), Store(connection), OriginValidator())
+        val scope = Scope("peer", "work")
+        repository.selectSubject(scope, "pane")
+        val loader = ScopedImageLoader(repository)
+        val context = repository.readContext(scope, "pane")!!
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val card = AuthenticatedImageView(activity, loader, context, reference, "journal image", "image/png")
+        activity.addContentView(card, ViewGroup.LayoutParams(480, 300))
+        awaitVisibleImage(card)
+
+        card.performClick()
+        val dialog = ShadowDialog.getLatestDialog()!!
+        val content = dialog.findViewById<ViewGroup>(android.R.id.content)
+        val zoomOut = descendants(content).filterIsInstance<android.widget.Button>().single { it.text == activity.getString(com.lateapex.collie.R.string.history_image_zoom_out) }
+        val zoomIn = descendants(content).filterIsInstance<android.widget.Button>().single { it.text == activity.getString(com.lateapex.collie.R.string.history_image_zoom_in) }
+        val close = descendants(content).filterIsInstance<android.widget.Button>().single { it.text == activity.getString(com.lateapex.collie.R.string.history_image_close) }
+        val image = descendants(content).filterIsInstance<ImageView>().single()
+        image.measure(
+            View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+        )
+        image.layout(0, 0, 800, 800)
+        fun scale(): Float {
+            val values = FloatArray(9)
+            image.imageMatrix.getValues(values)
+            return values[android.graphics.Matrix.MSCALE_X]
+        }
+        fun center() {
+            val point = floatArrayOf(4f, 4f)
+            image.imageMatrix.mapPoints(point)
+            assertEquals("Center X", 400f, point[0], .1f)
+            assertEquals("Center Y", 400f, point[1], .1f)
+        }
+        fun verifyButtons() {
+            val before = scale()
+            assertTrue(zoomIn.performClick())
+            assertEquals(before * 1.25f, scale(), .01f)
+            center()
+            assertTrue(zoomOut.performClick())
+            assertEquals(before, scale(), .01f)
+            center()
+        }
+        assertEquals("Fit the 8-pixel bitmap to 800 pixels on first layout", 100f, scale(), .01f)
+        verifyButtons()
+        val initialScale = scale()
+        image.pinchForTest()
+        val expandedScale = scale()
+        assertTrue("Two-finger expansion scales the displayed bitmap", expandedScale > initialScale)
+        center()
+        verifyButtons()
+        image.pinchForTest(expand = false)
+        assertTrue("Two-finger contraction reduces the visible matrix", scale() < expandedScale)
+        center()
+
+        assertTrue(close.performClick())
+        Shadows.shadowOf(activity.mainLooper).idle()
+        assertFalse("Close image dismisses the viewer", dialog.isShowing)
+        assertNull("closing clears the viewer's bitmap drawable", image.drawable)
+        assertTrue("closing returns the viewer lease to the active card", loader.residentBytesForTest() > 0)
+        loader.retire()
+        loader.close()
+        controller.close()
+    }
+
     @Test fun unchangedLiveTurnRecreatesItsImageCardAfterNavigationOnlyRetirement() {
         val png = ByteArrayOutputStream().also {
             Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, it)

@@ -94,7 +94,7 @@ class LayoutActivity : AppCompatActivity() {
         val scroll = ScrollView(this)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(16), dp(20), dp(24)) }
         scroll.addView(content)
-        setContentView(scroll)
+        setSafeContentView(scroll)
         title = destination.ownerDisplayName?.let { "${getString(R.string.pane_layout_title)} · $it" } ?: getString(R.string.pane_layout_title)
         if (pendingId != null) {
             showUnknown(getString(R.string.pane_layout_recovered_unknown))
@@ -520,7 +520,6 @@ class LayoutActivity : AppCompatActivity() {
                     }
                     val planEffects = listOfNotNull(
                         plan.effects["verb"]?.toString()?.trim('"'),
-                        plan.effects["targetPaneId"]?.toString()?.trim('"'),
                         plan.effects["sourcePaneId"]?.toString()?.trim('"'),
                         plan.effects["targetPaneId"]?.toString()?.trim('"'),
                         plan.effects["direction"]?.toString()?.trim('"'),
@@ -945,7 +944,12 @@ class LayoutActivity : AppCompatActivity() {
         is ApiFailure.Protocol -> error.message
         is ApiFailure.Redirect -> getString(R.string.pane_layout_unavailable)
     }
-    private fun showMessage(message: String) { content.tag = null; content.removeAllViews(); content.addView(text(message).apply { sendAccessibilityEvent(AccessibilityEvent.TYPE_ANNOUNCEMENT) }) }
+    private fun showMessage(message: String) {
+        content.tag = null
+        content.removeAllViews()
+        content.addView(text(message).apply { sendAccessibilityEvent(AccessibilityEvent.TYPE_ANNOUNCEMENT) })
+        if (actor?.let(::actorIsCurrent) == true) content.addView(refreshButton())
+    }
     private fun text(value: String) = TextView(this).apply { text = value; textSize = 16f; setPadding(0, dp(10), 0, dp(10)) }
     private fun button(label: String, action: () -> Unit) = MaterialButton(this).apply { text = label; minHeight = dp(48); contentDescription = label; setOnClickListener { action() } }
     private fun withOwner(message: String): String = destination.ownerDisplayName?.let { "$message\n\nServer: $it" } ?: message

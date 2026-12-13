@@ -118,11 +118,9 @@ class TabTransferActivity : AppCompatActivity() {
         content.addView(TextView(this).apply { text = destination.ownerDisplayName?.let { "${getString(R.string.tab_transfer_title)} · $it" } ?: getString(R.string.tab_transfer_title); textSize = 22f; contentDescription = text }, fullWidth())
         notice = TextView(this).apply { textSize = 14f; setTextColor(getColor(R.color.collie_muted)); accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE; setPadding(0, dp(8), 0, dp(8)) }
         content.addView(notice, fullWidth())
-        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         newTabButton = button(R.string.tab_transfer_new_tab) { chooseWorkspace() }
         newWorkspaceButton = button(R.string.tab_transfer_new_workspace) { promptNewWorkspace() }
-        controls.addView(newTabButton, weightWidth())
-        controls.addView(newWorkspaceButton, weightWidth())
+        val controls = WorkspaceControlLayout.rows(this, listOf(newTabButton, newWorkspaceButton)).apply { gravity = Gravity.CENTER_VERTICAL }
         content.addView(controls, fullWidth())
         rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(rows, fullWidth())
@@ -255,7 +253,7 @@ class TabTransferActivity : AppCompatActivity() {
             if (choices.isEmpty()) { notice.text = getString(R.string.tab_transfer_no_other_workspace); render(); return@launch }
             val dialog = AlertDialog.Builder(this@TabTransferActivity).setTitle(R.string.tab_transfer_choose_workspace)
                 .setItems(choices.map { it.label }.toTypedArray()) { _, index -> startPlan(captured, buildJsonObject {
-                    put("destination", buildJsonObject { put("type", JsonPrimitive("new_tab")); put("workspaceId", JsonPrimitive(choices[index].workspaceId)); put("label", JsonPrimitive(getString(R.string.tab_transfer_default_label))) })
+                    put("type", JsonPrimitive("new_tab")); put("workspaceId", JsonPrimitive(choices[index].workspaceId)); put("label", JsonPrimitive(getString(R.string.tab_transfer_default_label)))
                 }, generation) }.setNegativeButton(android.R.string.cancel, null).create()
             presentDialog(captured, dialog)
         }
@@ -269,8 +267,8 @@ class TabTransferActivity : AppCompatActivity() {
         val input = EditText(this).apply { isSaveEnabled = false; importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO; hint = getString(R.string.tab_transfer_workspace_name); contentDescription = hint }
         val dialog = AlertDialog.Builder(this).setTitle(R.string.tab_transfer_new_workspace_title).setView(input)
             .setPositiveButton(android.R.string.ok) { _, _ ->
-                val name = input.text?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) } ?: return@setPositiveButton
-                startPlan(captured, buildJsonObject { put("destination", buildJsonObject { put("type", JsonPrimitive("new_workspace")); put("label", JsonPrimitive(name)); put("tabLabel", JsonPrimitive(getString(R.string.tab_transfer_default_label))) }) }, generation)
+                val name = checkedWorkspaceName(input, captured, generation) ?: return@setPositiveButton
+                startPlan(captured, buildJsonObject { put("type", JsonPrimitive("new_workspace")); put("label", JsonPrimitive(name)); put("tabLabel", JsonPrimitive(getString(R.string.tab_transfer_default_label))) }, generation)
             }.setNegativeButton(android.R.string.cancel, null).create()
         presentDialog(captured, dialog, input)
     }
@@ -631,6 +629,14 @@ class TabTransferActivity : AppCompatActivity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
     private fun fullWidth() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
     private fun weightWidth() = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+    private fun checkedWorkspaceName(input: EditText, captured: ScopedReadContext, generation: Long): String? {
+        if (!presentationCurrent(generation, captured)) return null
+        val name = input.text.toString().trim()
+        if (name.length in 1..128 && name.none(Char::isISOControl)) return name
+        notice.setText(R.string.tab_transfer_workspace_name_invalid)
+        return null
+    }
 
     companion object {
         private const val EXTRA_HOST = "tab-transfer-host"

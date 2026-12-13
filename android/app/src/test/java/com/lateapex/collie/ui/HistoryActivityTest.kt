@@ -8,7 +8,9 @@ import android.util.Base64
 import android.view.WindowManager
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.text.Spanned
 import android.text.style.BackgroundColorSpan
@@ -24,9 +26,11 @@ import android.os.Looper
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -41,6 +45,45 @@ class HistoryActivityTest {
         legacyActivityFixture = LegacyActivityFixture(ApplicationProvider.getApplicationContext<com.lateapex.collie.CollieApplication>())
     }
     @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
+
+    @Test fun bothHistoryExitButtonsFinishTheReader() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        for (id in listOf(R.id.history_back_button, R.id.history_close)) {
+            val activity = Robolectric.buildActivity(
+                HistoryActivity::class.java,
+                HistoryActivity.intent(context, PaneAddress(Scope(), "w1:p1"), "Pane", "codex"),
+            ).create().get()
+            val exit = activity.findViewById<View>(id)
+            assertTrue("history exit affordance is wired", exit.hasOnClickListeners())
+            exit.performClick()
+            assertTrue("history exit affordance finishes its Activity", activity.isFinishing)
+        }
+    }
+
+    @Test fun nextAndPreviousUserButtonsMoveBetweenActualUserTurns() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val activity = Robolectric.buildActivity(
+            HistoryActivity::class.java,
+            HistoryActivity.intent(context, PaneAddress(Scope(), "w1:p1"), "Pane", "codex"),
+        ).create().get()
+        val turns = listOf(
+            TranscriptEntry("u1", "2026-01-01T00:00:00Z", "user", listOf(TranscriptPart("text", text = "first"))),
+            TranscriptEntry("a1", "2026-01-01T00:00:01Z", "assistant", listOf(TranscriptPart("text", text = "reply"))),
+            TranscriptEntry("u2", "2026-01-01T00:00:02Z", "user", listOf(TranscriptPart("text", text = "second"))),
+        )
+        HistoryActivity::class.java.getDeclaredField("entries").apply { isAccessible = true; set(activity, turns) }
+        HistoryActivity::class.java.getDeclaredField("total").apply { isAccessible = true; setInt(activity, turns.size) }
+        HistoryActivity::class.java.getDeclaredMethod("renderEntries").apply { isAccessible = true; invoke(activity) }
+        fun focusedUuid(): String? = HistoryActivity::class.java.getDeclaredField("focusedUuid")
+            .apply { isAccessible = true }.get(activity) as? String
+
+        activity.findViewById<View>(R.id.history_next_user).performClick()
+        assertEquals("Next starts at the first user turn", "u1", focusedUuid())
+        activity.findViewById<View>(R.id.history_next_user).performClick()
+        assertEquals("Next skips assistant turns", "u2", focusedUuid())
+        activity.findViewById<View>(R.id.history_previous_user).performClick()
+        assertEquals("Previous returns to the preceding user turn", "u1", focusedUuid())
+    }
 
     @Test
     fun retainedHistoryImagesWaitForAnAdmittedReadAndRecoverForTheSameTurn() {
@@ -486,6 +529,33 @@ class HistoryActivityTest {
     }
 
     @Test
+    fun narrowLargeTextStacksHistoryActionsAndAllowsOwnerSubtitleToWrap() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val activity = Robolectric.buildActivity(
+            HistoryActivity::class.java,
+            HistoryActivity.intent(context, PaneAddress(Scope(), "w1:p1"), "Long fixture pane title", "codex"),
+        ).create().get()
+        activity.configureResponsiveHistoryHeader(widthDp = 320, fontScale = 2f)
+
+        val header = activity.findViewById<LinearLayout>(R.id.history_header_normal)
+        val findHeader = activity.findViewById<LinearLayout>(R.id.history_header_find)
+        val titleRow = activity.findViewById<LinearLayout>(R.id.history_header_title_row)
+        val actionsRow = activity.findViewById<LinearLayout>(R.id.history_header_actions_row)
+        val findQueryRow = activity.findViewById<LinearLayout>(R.id.history_header_find_query_row)
+        val findActionsRow = activity.findViewById<LinearLayout>(R.id.history_header_find_actions_row)
+        val subtitle = activity.findViewById<TextView>(R.id.history_subtitle)
+        assertEquals(LinearLayout.VERTICAL, header.orientation)
+        assertSame(header, titleRow.parent)
+        assertSame(header, actionsRow.parent)
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, actionsRow.layoutParams.width)
+        assertEquals(2, subtitle.maxLines)
+        assertTrue(subtitle.contentDescription.toString().contains("Long fixture pane title"))
+        assertEquals(LinearLayout.VERTICAL, findHeader.orientation)
+        assertSame(findHeader, findQueryRow.parent)
+        assertSame(findHeader, findActionsRow.parent)
+    }
+
+    @Test
     fun findUsesAHeaderTakeoverAndRestoresTheRouteHeaderWhenClosed() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val activity = Robolectric.buildActivity(
@@ -564,15 +634,11 @@ class HistoryActivityTest {
             }
 
             assertEquals("60/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
-            HistoryActivity::class.java.getDeclaredMethod("growUpward").apply {
-                isAccessible = true
-                invoke(activity)
-            }
+            val loadOlder = activity.findViewById<View>(R.id.history_load_older)
+            assertTrue("reader exposes the actual Load older control", loadOlder.visibility == View.VISIBLE)
+            loadOlder.performClick()
             assertEquals("180/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
-            HistoryActivity::class.java.getDeclaredMethod("growUpward").apply {
-                isAccessible = true
-                invoke(activity)
-            }
+            loadOlder.performClick()
             assertEquals("200/200", activity.findViewById<TextView>(R.id.history_count).text.toString())
         } finally {
             controller.pause().stop().destroy()
@@ -663,7 +729,29 @@ class HistoryActivityTest {
         )
         // Nothing is current until the reader steps, so the counter must not claim match 1.
         assertEquals("0/1", activity.findViewById<TextView>(R.id.history_find_count).text.toString())
+        activity.findViewById<EditText>(R.id.history_find_query)
+            .onEditorAction(EditorInfo.IME_ACTION_SEARCH)
+        assertEquals("1/1", activity.findViewById<TextView>(R.id.history_find_count).text.toString())
         activity.findViewById<View>(R.id.history_find_next).performClick()
+        assertEquals("1/1", activity.findViewById<TextView>(R.id.history_find_count).text.toString())
+        val selected = prose.text as Spanned
+        val current = selected.getSpans(0, selected.length, BackgroundColorSpan::class.java)
+            .single { it.backgroundColor == activity.getColor(R.color.collie_find_current) }
+        assertEquals(0, selected.getSpanStart(current))
+        assertEquals(6, selected.getSpanEnd(current))
+
+        // The jump is queued on the unattached scroll view. Rebuild its children before
+        // delivering it to model an older page arriving between the tap and layout.
+        HistoryActivity::class.java.getDeclaredMethod("renderEntries").apply {
+            isAccessible = true
+            invoke(activity)
+        }
+        assertNull(prose.parent)
+        val scroll = activity.findViewById<View>(R.id.history_scroll)
+        val queue = View::class.java.getDeclaredMethod("getRunQueue").apply { isAccessible = true }.invoke(scroll)
+        queue.javaClass.getMethod("executeActions", android.os.Handler::class.java)
+            .invoke(queue, android.os.Handler(Looper.getMainLooper()))
+        shadowOf(Looper.getMainLooper()).idle()
         assertEquals("1/1", activity.findViewById<TextView>(R.id.history_find_count).text.toString())
     }
 

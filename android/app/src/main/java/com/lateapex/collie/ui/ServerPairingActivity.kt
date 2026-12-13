@@ -3,8 +3,11 @@ package com.lateapex.collie.ui
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -30,7 +33,7 @@ class ServerPairingActivity : AppCompatActivity() {
     private var reopenAfterStop = false
     private var activityStarted = false
     private var reviewEpoch = 0L
-    private var reviewRoot: LinearLayout? = null
+    private var reviewRoot: FrameLayout? = null
     private var reviewMarkers: List<com.lateapex.collie.data.PairingAttemptMarker> = emptyList()
     private var reviewSensitiveViews: List<TextView> = emptyList()
     private var reviewButtons: List<MaterialButton> = emptyList()
@@ -55,7 +58,6 @@ class ServerPairingActivity : AppCompatActivity() {
         } else null
         intent.removeExtra(EXTRA_IMPORT_TICKET)
         super.onCreate(savedInstanceState)
-        window.prepareEdgeToEdgeContent()
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         if (requested == null || requested.importTicketId != null && imported == null) {
             showUnavailable()
@@ -212,7 +214,12 @@ class ServerPairingActivity : AppCompatActivity() {
         val host = ServerPairingFormHost(this, lifecycle, formView)
         formHost = host
         host.attach()
-        setContentView(formView)
+        // ScrollView uses its full height when revealing a focused descendant. Keep
+        // the keyboard and system bars outside that viewport, including at large font sizes.
+        setSafeContentView(FrameLayout(this).apply {
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            addView(formView)
+        })
     }
 
     private fun showUncertaintyReview(
@@ -223,17 +230,19 @@ class ServerPairingActivity : AppCompatActivity() {
     ) {
         disarmReview()
         val epoch = reviewEpoch
-        val root = LinearLayout(this).apply {
+        val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val padding = (20 * resources.displayMetrics.density).toInt()
             setPadding(padding, padding, padding, padding)
         }
-        root.addView(TextView(this).apply {
+        val scroll = ScrollView(this).apply { addView(body) }
+        val root = FrameLayout(this).apply { addView(scroll) }
+        body.addView(TextView(this).apply {
             setText(R.string.server_pairing_prior_attempt_title)
             textSize = 22f
             androidx.core.view.ViewCompat.setAccessibilityHeading(this, true)
         }, row())
-        root.addView(TextView(this).apply {
+        body.addView(TextView(this).apply {
             setText(R.string.server_pairing_prior_attempt_explanation)
             accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
         }, row())
@@ -251,12 +260,12 @@ class ServerPairingActivity : AppCompatActivity() {
                 contentDescription = getString(R.string.server_pairing_uncertain_origin, marker.origin) + ". " + status
                 sensitive += this
             }
-            root.addView(markerLabel, row())
-            if (failedAttemptId == marker.attemptId) root.addView(TextView(this).apply {
+            body.addView(markerLabel, row())
+            if (failedAttemptId == marker.attemptId) body.addView(TextView(this).apply {
                 setText(R.string.server_pairing_uncertain_ack_failed)
                 accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
             }, row())
-            root.addView(MaterialButton(this).apply {
+            body.addView(MaterialButton(this).apply {
                 setText(R.string.server_pairing_review_acknowledge)
                 buttons += this
                 setOnClickListener {
@@ -280,7 +289,7 @@ class ServerPairingActivity : AppCompatActivity() {
                 }
             }, row())
         }
-        root.addView(MaterialButton(this).apply {
+        body.addView(MaterialButton(this).apply {
             setText(R.string.server_pairing_cancel)
             buttons += this
             setOnClickListener { if (isCurrentReview(root, epoch)) finish() }
@@ -289,11 +298,11 @@ class ServerPairingActivity : AppCompatActivity() {
         reviewMarkers = markers.toList()
         reviewSensitiveViews = sensitive
         reviewButtons = buttons
-        setContentView(root)
+        setSafeContentView(root)
     }
 
     private fun isCurrentReview(
-        root: LinearLayout,
+        root: FrameLayout,
         epoch: Long,
         marker: com.lateapex.collie.data.PairingAttemptMarker? = null,
     ): Boolean = activityStarted && !isFinishing && !isDestroyed && reviewRoot === root &&
@@ -325,7 +334,7 @@ class ServerPairingActivity : AppCompatActivity() {
             setText(R.string.server_pairing_cancel)
             setOnClickListener { finish() }
         }, row())
-        setContentView(root)
+        setSafeContentView(root)
     }
 
     private fun closeCustodyObservers() {

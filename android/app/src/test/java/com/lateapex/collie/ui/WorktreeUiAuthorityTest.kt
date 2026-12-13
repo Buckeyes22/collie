@@ -88,6 +88,80 @@ class WorktreeUiAuthorityTest {
     }
 
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun folderStarFailureStaysVisibleInTheOpenSheetAndClearsOnRetry(): Unit = runBlocking {
+        withMain { f ->
+            showPlainSpace(f)
+            val dialog = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val body = dialog.window!!.decorView
+            val star = texts(body).single { it.text.toString() == f.activity.getString(R.string.folder_star) }
+            val failure = ApiFailure.Network("offline")
+            f.plain.starFailure = failure
+            star.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(dialog.isShowing)
+            val message = f.activity.getString(R.string.folder_star_failed, MainViewModel.describe(f.activity.resources, failure))
+            val feedback = texts(body).single { it.text.toString() == message }
+            assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, feedback.accessibilityLiveRegion)
+            assertEquals(View.VISIBLE, feedback.visibility)
+            // A transport failure invalidates write access until the next successful snapshot.
+            // Run one regular idle-dashboard poll, then retry from the same visible form.
+            assertFalse(f.repository.writesAllowed())
+            f.plain.starFailure = null
+            awaitCurrentRoot(f, advanceOnePollMs = 12_000L)
+            assertTrue(dialog.isShowing)
+            assertEquals(message, feedback.text.toString())
+            star.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(2, f.plain.stars)
+            assertFalse(texts(body).any { it.text.toString() == message })
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun spaceWorkspaceFormStopsWithItsOriginalSpaceAndCannotDispatchSavedClicks(): Unit = runBlocking {
+        withMain { f ->
+            val intent = f.owner.envelope(NavigationTarget(NavigationTargetKind.WORKSPACE, Scope(), workspaceId = "root"))
+                .putOn(Intent(f.app, SpaceActivity::class.java))
+            val controller = Robolectric.buildActivity(SpaceActivity::class.java, intent).create().start().resume()
+            try {
+                val activity = controller.get()
+                val main = shadowOf(Looper.getMainLooper())
+                main.idle()
+                val show = SpaceActivity::class.java.getDeclaredMethod("showNewWorkspace").apply { isAccessible = true }
+                show.invoke(activity)
+                main.idle()
+                val dialog = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+                val body = dialog.window!!.decorView
+                val create = texts(body).single { it.text.toString() == activity.getString(R.string.action_create) }
+                val queuedCreate = capturedClick(create)
+                val star = texts(body).single { it.text.toString() == activity.getString(R.string.folder_star) }
+                val queuedStar = capturedClick(star)
+                val input = texts(body).filterIsInstance<EditText>().last()
+                texts(body).single { it.text.toString() == "/original-recent" }.performClick()
+                assertEquals("/original-recent", input.text.toString())
+                controller.pause().stop()
+                assertFalse(dialog.isShowing)
+                assertEquals("", input.text.toString())
+                controller.start().resume()
+                main.idle()
+                queuedCreate.onClick(create)
+                queuedStar.onClick(star)
+                main.idle()
+                assertEquals(0, f.plain.creates)
+                assertEquals(0, f.plain.stars)
+                show.invoke(activity)
+                main.idle()
+                val fresh = (ShadowDialog.getLatestDialog() as CollieBottomSheetDialog).window!!.decorView
+                texts(fresh).single { it.text.toString() == "/original-recent" }.performClick()
+                texts(fresh).single { it.text.toString() == activity.getString(R.string.action_create) }.performClick()
+                main.idle()
+                assertEquals(1, f.plain.creates)
+                assertEquals("/original-recent", f.plain.createdCwd)
+            } finally { controller.pause().stop().destroy() }
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Test fun plainSpaceQueuedCreateStarAndSelectionExpireAtStopWhileFreshFormStillWorks(): Unit = runBlocking {
         withMain { f ->
             showPlainSpace(f)
@@ -125,7 +199,9 @@ class WorktreeUiAuthorityTest {
     @Test fun unknownQueuedRetryAndAbandonCannotReadDispatchOrAcknowledgeAfterStopResume(): Unit = runBlocking {
         withMain { f ->
             val record = seedUnknownLaunch(f)
-            showUnknownLaunch(f, record)
+            val notice = f.activity.findViewById<TextView>(R.id.dashboard_error_text)
+            assertEquals(View.VISIBLE, notice.visibility)
+            assertTrue(notice.performClick())
             val original = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
             val retry = texts(original.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.launch_retry_same_request) }
             val abandon = texts(original.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.launch_abandon_request) }
@@ -242,6 +318,200 @@ class WorktreeUiAuthorityTest {
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(record, model.state.value.unknownLaunchIntents.single())
         return record
+    }
+
+    @Test fun savedCopyAndConnectionRetryReadFreshSnapshots(): Unit = runBlocking {
+        withMain { f ->
+            val activity = f.activity
+            val render = DashboardActivity::class.java.getDeclaredMethod("render", MainUiState::class.java)
+                .apply { isAccessible = true }
+            val actor = requireNotNull(f.repository.readContext(Scope()))
+            val scope = RetainedReadScope(actor.custodyOwner, requireNotNull(actor.connectionIncarnation),
+                null, null, null, savedServerRoute = actor.savedServerCustodyRoute())
+            val now = System.currentTimeMillis()
+            val saved = MainUiState(configured = true, paired = true, snapshotFailed = true,
+                savedCopy = SavedCopyProvenance(scope, now - 1000, now + 60000))
+            val model = DashboardActivity::class.java.getDeclaredField("viewModel")
+                .apply { isAccessible = true }.get(activity) as MainViewModel
+            fun retry(id: Int, swipe: Boolean = false) {
+                val count = f.counters[3]
+                val action = activity.findViewById<View>(id)
+                assertEquals(View.VISIBLE, action.visibility)
+                if (swipe) {
+                    val listener = androidx.swiperefreshlayout.widget.SwipeRefreshLayout::class.java
+                        .getDeclaredField("mListener").apply { isAccessible = true }.get(action)
+                    (listener as androidx.swiperefreshlayout.widget.SwipeRefreshLayout.OnRefreshListener).onRefresh()
+                } else assertTrue(action.performClick())
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while ((f.counters[3] == count || model.state.value.refreshing) && System.nanoTime() < deadline) {
+                    shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
+                    Thread.sleep(5)
+                }
+                assertFalse(model.state.value.refreshing)
+                assertTrue("Expected a new snapshot after ${activity.resources.getResourceEntryName(id)}", f.counters[3] > count)
+                awaitCurrentRoot(f)
+            }
+            retry(R.id.swipe_refresh, swipe = true)
+            render.invoke(activity, saved)
+            retry(R.id.dashboard_read_only_banner)
+            val health = DashboardActivity::class.java.getDeclaredField("connectionHealth")
+                .apply { isAccessible = true }.get(activity) as DashboardConnectionHealth
+            val lost = System.currentTimeMillis() - DashboardConnectionHealth.LOST_MS - 1
+            health.markLive(lost)
+            health.markWake(lost)
+            render.invoke(activity, saved.copy(savedCopy = null))
+            retry(R.id.dashboard_connection_retry)
+        }
+    }
+
+    @Test fun dashboardDestinationsAndPanePinsUseTheDisplayedWorkspace(): Unit = runBlocking {
+        val pane = PaneSummary("root:p1", "root", "root", 1, "tab", "codex", AgentStatus.IDLE,
+            "/repo", false, lastSeenAt = 1L)
+        withMain(pane = pane) { f ->
+            val activity = f.activity
+            fun click(id: Int) {
+                val button = activity.findViewById<View>(id)
+                assertTrue(button.isEnabled)
+                assertTrue(button.performClick())
+            }
+            fun destination(type: Class<*>) {
+                val intent = requireNotNull(shadowOf(activity).nextStartedActivity)
+                assertEquals(type.name, intent.component?.className)
+                assertTrue(intent.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION))
+            }
+            click(R.id.dashboard_organize_button)
+            destination(OrganizeSpacesActivity::class.java)
+            click(R.id.new_workflow_button)
+            destination(NewActivity::class.java)
+            click(R.id.dashboard_changes_button)
+            val picker = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+            val list = picker.listView
+            assertEquals("root", list.adapter.getItem(0))
+            assertTrue(list.performItemClick(list.adapter.getView(0, null, list), 0, 0L))
+            destination(ChangesActivity::class.java)
+            val open = DashboardActivity::class.java.getDeclaredMethod("showPanePinAction", PaneSummary::class.java)
+                .apply { isAccessible = true }
+            for (label in listOf(R.string.pane_pin, R.string.pane_unpin)) {
+                open.invoke(activity, pane)
+                val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+                val action = texts(sheet.window!!.decorView).single { it.text.toString() == activity.getString(label) }
+                assertTrue(action.performClick())
+                assertFalse(sheet.isShowing)
+            }
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun machineChoiceOpensEachSpaceFormWithoutDispatchingAWrite(): Unit = runBlocking {
+        withMain(multipleHosts = true) { f ->
+            assertTrue(f.activity.findViewById<View>(R.id.host_switcher).performClick())
+            val hosts = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val details = texts(hosts.window!!.decorView)
+                .single { it.text.toString() == f.activity.getString(R.string.dashboard_pack_details) }
+            assertTrue(generateSequence(details as View) { it.parent as? View }.first { it.isClickable }.performClick())
+            assertFalse(hosts.isShowing)
+            assertEquals(PackActivity::class.java.name, shadowOf(f.activity).nextStartedActivity.component?.className)
+            val action = DashboardActivity::class.java.getDeclaredMethod("showNewSpace").apply { isAccessible = true }
+            for (mode in listOf(R.string.space_mode_plain, R.string.space_mode_worktree)) {
+                action.invoke(f.activity)
+                val chooser = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+                val lead = texts(chooser.window!!.decorView).first { it.text.toString() == "Lead" }
+                val row = generateSequence(lead as View) { it.parent as? View }.first { it.isClickable }
+                assertTrue(row.performClick())
+                val choice = texts(chooser.window!!.decorView).single { it.text.toString() == f.activity.getString(mode) }
+                assertTrue(choice.isEnabled)
+                assertTrue(choice.performClick())
+                shadowOf(Looper.getMainLooper()).idle()
+                val form = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+                assertFalse(chooser.isShowing)
+                assertTrue(form.isShowing)
+                if (mode == R.string.space_mode_worktree) {
+                    assertNotNull(form.findViewById<View>(R.id.worktree_branch_input))
+                    val group = form.findViewById<ViewGroup>(R.id.worktree_repo_group)!!
+                    val second = group.getChildAt(1) as android.widget.Button
+                    assertEquals("second", second.text.toString())
+                    second.performClick()
+                    assertTrue((second as android.widget.Checkable).isChecked)
+                }
+                else assertTrue(texts(form.window!!.decorView).filterIsInstance<EditText>()
+                    .any { it.hint.toString() == f.activity.getString(R.string.space_directory_optional) })
+                form.dismiss()
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            assertEquals(0, f.creates[0])
+            assertEquals(0, f.plain.creates)
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun targetRadioAndConfirmationSendTheChosenWorktreeOnlyOnce(): Unit = runBlocking {
+        withMain { f ->
+            f.activity.startWorktreeFlowForTest()
+            val form = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            form.findViewById<EditText>(R.id.worktree_branch_input)!!.setText("review-branch")
+            texts(form.window!!.decorView).single { it.text.toString() == f.activity.getString(R.string.action_create) }.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val review = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            assertNotSame(form, review)
+            assertEquals(0, f.creates[0])
+            val controls = texts(review.window!!.decorView)
+            val shell = controls.filterIsInstance<android.widget.RadioButton>().single {
+                it.text.toString() == f.activity.getString(R.string.launch_target_shell)
+            }
+            shell.performClick()
+            assertTrue(shell.isChecked)
+            val confirm = controls.single { it.text.toString() == f.activity.getString(R.string.worktree_plan_create) }
+            val gesture = capturedClick(confirm)
+            assertTrue(confirm.performClick())
+            gesture.onClick(confirm)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, f.creates[0])
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun linkedWorktreeRequiresForceReviewAndSeparateFinalConfirmation() = reviewForcedRemoval(true)
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun forceReviewStopsBeforePlanningWhenTheSnapshotWithdrawsPermission() = reviewForcedRemoval(false)
+
+    private fun reviewForcedRemoval(authorized: Boolean): Unit = runBlocking {
+        withMain { f ->
+            f.activity.worktreeLister = { _, _ -> ApiResult.Success(WorktreeListResponse(true, worktrees = listOf(
+                Worktree("/repo/topic", "topic", "linked", linked = true, prunable = false),
+            )), 200) }
+            f.activity.startWorktreeFlowForTest()
+            val form = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            val label = f.activity.getString(R.string.worktree_remove_label, "topic")
+            assertTrue(texts(form.window!!.decorView).single { it.text.toString() == label }.performClick())
+            shadowOf(Looper.getMainLooper()).idle()
+            val force = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+            assertEquals(0, f.removals[0])
+            f.plain.snapshotAuthorized = authorized
+            val snapshotsBeforeReview = f.counters[3]
+            assertFalse(f.repository.writesAllowed())
+            force.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(f.counters[3] > snapshotsBeforeReview)
+            if (!authorized) {
+                assertFalse(f.repository.writesAllowed())
+                assertFalse(f.forcedEntered.isCompleted)
+                assertEquals(0, f.removals[0])
+                assertFalse(force.isShowing)
+                return@withMain
+            }
+            assertTrue(f.forcedEntered.isCompleted)
+            assertTrue(f.repository.writesAllowed())
+            f.forcedReply.complete(WorktreeRemovePlanResponse(true, 1, "linked", "topic", "/repo/topic", "/repo",
+                "topic", 1, true, 0, "force-plan", System.currentTimeMillis() + 50_000, false))
+            shadowOf(Looper.getMainLooper()).idle()
+            val confirm = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+            assertNotSame(force, confirm)
+            assertEquals(0, f.removals[0])
+            confirm.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, f.removals[0])
+        }
     }
 
     @Test fun stoppedActualMainFormWipesRetainedInputsAndOldClickCannotPlanButFreshFormCanRead(): Unit = runBlocking {
@@ -451,6 +721,38 @@ class WorktreeUiAuthorityTest {
             review().performClick()
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals(2, opens)
+        }
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun confirmedNewWorktreeDispatchesOnceAndRetainsLostReplyForRecovery(): Unit = runBlocking {
+        withMain { f ->
+            val screen = newFormScreen(f)
+            try {
+                screen.input("cwd").setText("/repo")
+                screen.toggle.performClick()
+                screen.input("worktreeBranch").setText("review-topic")
+                screen.launch.performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(0, f.creates[0])
+                val review = ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+                review.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(1, f.creates[0])
+                val saved = screen.repository.unresolvedLaunchIntents(Scope()).single()
+                assertEquals("worktree.createAt", saved.intent.operation)
+                assertEquals(com.lateapex.collie.data.LaunchIntentState.unknown, saved.state)
+                assertTrue(saved.intent.canonicalBody.contains("review-topic"))
+                screen.close()
+                val restored = newFormScreen(f)
+                try {
+                    assertEquals(1, f.creates[0])
+                    assertTrue(texts(restored.activity.window.decorView).any {
+                        it.text.toString() == restored.activity.getString(R.string.new_retry_same_intent)
+                    })
+                    assertFalse(restored.launch.isEnabled)
+                } finally { restored.close() }
+            } finally { screen.close() }
         }
     }
 
@@ -717,11 +1019,18 @@ class WorktreeUiAuthorityTest {
         try { awaitCurrentRoot(fresh); action(fresh) } finally { controller.pause().stop().destroy() }
     }
 
-    private suspend fun withMain(holdFolders: Boolean = false, holdLaunch: Boolean = false, action: suspend (Fixture) -> Unit) {
+    private suspend fun withMain(holdFolders: Boolean = false, holdLaunch: Boolean = false, multipleHosts: Boolean = false, pane: PaneSummary? = null, action: suspend (Fixture) -> Unit) {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         val connection = Connection(CollieOrigin("https://worktree-authority.fixture/"), "phone", "paired-fixture")
-        val snapshot = SnapshotResponse("collie", device = DeviceAuthorization(true, "phone", true), agents = emptyList(), shellPanes = emptyList(),
-            workspaces = listOf(WorkspaceSummary("root", 1, "root", false, "tab", 1, 0, repoRoot = "/repo", isWorktree = false, folder = "/repo")), tabs = emptyList(), ts = 1)
+        val snapshot = SnapshotResponse("collie", device = DeviceAuthorization(true, "phone", true), agents = listOfNotNull(pane), shellPanes = emptyList(),
+            servers = if (multipleHosts) listOf(
+                ServerSummary("lead", "Lead", true, true, "ok", lastSeenAt = System.currentTimeMillis()),
+                ServerSummary("peer", "Peer", false, true, "ok", lastSeenAt = System.currentTimeMillis()),
+            ) else null,
+            workspaces = listOf(WorkspaceSummary("root", 1, "root", false, "tab", 1, 0, repoRoot = "/repo", isWorktree = false, folder = "/repo")) +
+                if (multipleHosts) listOf(WorkspaceSummary("second", 2, "second", false, "tab2", 1, 0,
+                    repoRoot = "/second", isWorktree = false, folder = "/second")) else emptyList(),
+            tabs = emptyList(), ts = 1)
         val counters = IntArray(4)
         val plain = PlainSpaceControl(holdFolders, holdLaunch)
         val removals = IntArray(1)
@@ -729,12 +1038,16 @@ class WorktreeUiAuthorityTest {
         val forcedEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
         val forcedReply = kotlinx.coroutines.CompletableDeferred<WorktreeRemovePlanResponse>()
         val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
-            override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<SnapshotResponse> { counters[3]++; return ApiResult.Success(snapshot, 200) }
+            override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<SnapshotResponse> {
+                counters[3]++
+                val current = if (plain.snapshotAuthorized) snapshot else snapshot.copy(device = DeviceAuthorization(true, "phone", false))
+                return ApiResult.Success(current, 200)
+            }
             // Main starts with an explicit refresh before its accepted snapshot. Delegating
             // that call to the real client would contact this deliberately non-routable origin
             // and freeze authority independently of the lifecycle scenario under test.
             override suspend fun refresh(connection: Connection, scope: Scope): ApiResult<ActionResponse> { counters[2]++; return ApiResult.Success(ActionResponse(true), 200) }
-            override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(receiptContextBound = true, control = ControlCapabilityResponse(mapOf("worktreeRemove" to true)), mux = MuxConfigResponse(capabilities = mapOf("removeWorktree" to true))), 200)
+            override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(BridgeConfigResponse(receiptContextBound = true, control = ControlCapabilityResponse(mapOf("worktreeRemove" to true)), mux = MuxConfigResponse(capabilities = mapOf("removeWorktree" to true, "createSpace" to true, "createWorktree" to true))), 200)
             override suspend fun launchers(connection: Connection, scope: Scope) = ApiResult.Success(LaunchersResponse(emptyList(), "/home/op", items = listOf(LauncherItem("agent:codex", StartTarget(harness = "codex"), "agents", "Codex", "harness", false, true, true, harness = "codex"))), 200)
             override suspend fun folders(connection: Connection, scope: Scope): ApiResult<FoldersResponse> {
                 plain.folderCalls++
@@ -744,6 +1057,7 @@ class WorktreeUiAuthorityTest {
             }
             override suspend fun starFolder(connection: Connection, scope: Scope, folder: String, starred: Boolean): ApiResult<FoldersResponse> {
                 plain.stars++
+                plain.starFailure?.let { return ApiResult.Failure(it) }
                 return ApiResult.Success(FoldersResponse(listOf(folder), emptyList(), "/home/op"), 200)
             }
             override suspend fun createWorkspace(connection: Connection, scope: Scope, label: String?, cwd: String?): ApiResult<CreateResponse> {
@@ -851,9 +1165,11 @@ class WorktreeUiAuthorityTest {
         val folderReply = kotlinx.coroutines.CompletableDeferred<FoldersResponse>()
         var folderCalls = 0
         var stars = 0
+        var starFailure: ApiFailure? = null
         var creates = 0
         var createdCwd: String? = null
         var launches = 0
+        var snapshotAuthorized = true
         var refusedPlan = false
         var pairExpired = false
     }

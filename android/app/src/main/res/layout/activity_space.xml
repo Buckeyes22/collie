@@ -8,6 +8,13 @@
 
     <!-- Back arrow and the current space's name; sibling switching lives in the switcher. -->
     <LinearLayout
+        android:id="@+id/space_header"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+    <LinearLayout
+        android:id="@+id/space_header_primary"
         android:layout_width="match_parent"
         android:layout_height="@dimen/collie_header_height"
         android:gravity="center_vertical"
@@ -55,8 +62,19 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/space_header_actions"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="8dp"
+        android:paddingEnd="8dp">
         <TextView
             android:id="@+id/changes_button"
+            android:minHeight="@dimen/collie_touch_target"
             android:layout_width="wrap_content"
             android:layout_height="@dimen/collie_touch_target"
             android:background="?attr/selectableItemBackgroundBorderless"
@@ -104,6 +122,7 @@
             android:contentDescription="@string/connection_settings"
             android:padding="10dp"
             android:src="@drawable/ic_collie_settings" />
+    </LinearLayout>
     </LinearLayout>
 
     <View

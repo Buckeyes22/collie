@@ -15,6 +15,47 @@ import kotlin.math.pow
 @RunWith(RobolectricTestRunner::class)
 class AccessibilityContrastTest {
     private val base = ApplicationProvider.getApplicationContext<Context>()
+    @Test
+    fun disabledMaterialActionsRemainLegibleAndVisiblyDistinct() {
+        for (night in listOf(false, true)) {
+            val button = com.google.android.material.button.MaterialButton(themedContext(night))
+            fun fill() = requireNotNull(button.backgroundTintList).getColorForState(button.drawableState, Color.TRANSPARENT)
+            val enabled = fill()
+            button.isEnabled = false
+            assertTrue("Disabled button must look different", enabled != fill())
+            assertTrue("Disabled label contrast", contrastRatio(button.currentTextColor, fill()) >= 4.5)
+            button.isEnabled = true
+            assertTrue("Re-enabling must restore the original fill", enabled == fill())
+        }
+    }
+
+    @Test
+    fun longServerHeadingLeavesRoomForControlsAtDoubleTextSize() {
+        val config = Configuration(base.resources.configuration).apply {
+            screenWidthDp = 320
+            fontScale = 2f
+        }
+        val context = ContextThemeWrapper(base.createConfigurationContext(config), R.style.Theme_Collie)
+        val header = android.widget.LinearLayout(context)
+        val back = android.widget.ImageButton(context)
+        val title = android.widget.TextView(context).apply {
+            serverHeading("Crew", "Production · https://example.invalid/" + "long/".repeat(50))
+        }
+        val machines = com.google.android.material.button.MaterialButton(context).apply { text = "Machines" }
+        header.addView(back)
+        header.addView(title)
+        header.addView(machines)
+        header.stackCrowdedHeader()
+        val width = (320 * context.resources.displayMetrics.density).toInt()
+        header.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY), 0)
+        header.layout(0, 0, width, header.measuredHeight)
+        assertTrue(title.text.startsWith("Crew"))
+        assertTrue(title.lineCount in 1..2)
+        assertTrue(title.tooltipText == title.text)
+        assertTrue(header.height < width)
+        assertTrue(machines.width > 0 && machines.right <= width && machines.left >= back.right)
+    }
+
 
     @Test
     fun semanticTextAndButtonPairsMeetContrastInLightAndDarkThemes() {

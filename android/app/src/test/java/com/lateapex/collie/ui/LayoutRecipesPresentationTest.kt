@@ -8,6 +8,7 @@ import android.widget.EditText
 import androidx.appcompat.app.AlertDialog
 import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.CollieApplication
+import com.lateapex.collie.R
 import com.lateapex.collie.data.AgentFixtureCipher
 import com.lateapex.collie.data.RegistryMutationResult
 import com.lateapex.collie.data.ScopedReadContext
@@ -40,13 +41,14 @@ import java.util.concurrent.atomic.AtomicInteger
 class LayoutRecipesPresentationTest {
     private val document = """{"workspaceId":"","tabId":"","focusedPaneId":"","zoomed":false,"root":{"type":"split","direction":"right","ratio":0.5,"first":{"type":"pane","label":"private first","command":["codex"]},"second":{"type":"pane","label":"private second","command":["claude"]}}}"""
 
-    private inner class Fixture(private val heldSuffix: String) : AutoCloseable {
+    private inner class Fixture(private val heldSuffix: String, private val exported: String = document) : AutoCloseable {
         val https = MultiEndpointHttpsFixture()
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val heldCalls = AtomicInteger()
         val plans = AtomicInteger()
+        val applied = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
         val controller: org.robolectric.android.controller.ActivityController<LayoutRecipesActivity>
         init {
             installControlReceiptFixtureCipher(app.container)
@@ -66,7 +68,11 @@ class LayoutRecipesPresentationTest {
                             mux = MuxConfigResponse(name = "herdr", capabilities = mapOf("portableLayouts" to true)),
                             control = ControlCapabilityResponse(mapOf("controlOperations" to true))))
                         path.endsWith("/api/snapshot") -> """{"bridge":"connected","agents":[{"paneId":"pane","workspaceId":"ws","workspaceLabel":"private workspace","workspaceNumber":1,"tabId":"tab","agent":"codex","status":"idle","cwd":"/private","focused":true}],"shellPanes":[],"workspaces":[],"tabs":[],"ts":42}"""
-                        path.endsWith("/layout/export") -> """{"ok":true,"schema":1,"layout":$document}"""
+                        path.endsWith("/layout/export") -> """{"ok":true,"schema":1,"layout":$exported}"""
+                        path.endsWith("/layout/split-ratio") -> {
+                            applied += Json.parseToJsonElement(requireNotNull(request.body).utf8()) as JsonObject
+                            return MockResponse.Builder().code(503).body("{}").build()
+                        }
                         path.endsWith("/layout/plan") -> {
                             plans.incrementAndGet()
                             """{"ok":true,"planToken":"original-plan","expiresAt":${System.currentTimeMillis()+30_000},"workspaceId":"","effects":{"starts":[],"stops":[],"replacementClosesOldTabAfterCreation":false,"focusChanges":false}}"""
@@ -84,6 +90,87 @@ class LayoutRecipesPresentationTest {
         }
         override fun close() {
             release.countDown(); controller.pause().stop().destroy(); app.container.serverRuntimeManager.close(); https.close()
+        }
+    }
+
+    @Test fun resumedScreenRefreshesInterruptedCapabilityReadAndRejectsInvalidNodeWithoutPlanning() {
+        Fixture("/api/config").use { f ->
+            val activity = f.controller.get()
+            val scroll = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as android.widget.ScrollView
+            val content = scroll.getChildAt(0) as ViewGroup
+            val notice = content.getChildAt(0) as android.widget.TextView
+            val importButton = content.getChildAt(2)
+            await { f.entered.count == 0L }
+            assertFalse(importButton.isEnabled)
+            f.controller.pause().stop().start().resume()
+            f.release.countDown()
+            await { importButton.isEnabled }
+            assertEquals(activity.getString(com.lateapex.collie.R.string.portable_layout_intro), notice.text.toString())
+            assertLayoutSafeInsets(scroll)
+            assertTrue(importButton.performClick())
+            val dialog = ShadowDialog.getLatestDialog() as AlertDialog
+            fun editor(view: View): EditText? = when (view) {
+                is EditText -> view
+                is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { editor(view.getChildAt(it)) }
+                else -> null
+            }
+            requireNotNull(editor(requireNotNull(dialog.window).decorView)).setText(document.replace("\"split\"", "[]"))
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+            await { notice.text.toString() == activity.getString(com.lateapex.collie.R.string.portable_layout_invalid) }
+            assertEquals(0, f.plans.get())
+        }
+    }
+
+    @Test fun exportAndRatioReviewUseVisibleControlsAndOnlyConfirmedRatioDispatches() =
+        verifySplitPath(document, "", "[]")
+
+    @Test fun nestedSplitReviewDisplaysTheEnteredDigitsAndSendsTheCorrespondingPath() {
+        val nested = document.replace(
+            """{"type":"pane","label":"private second","command":["claude"]}""",
+            """{"type":"split","direction":"down","ratio":0.5,
+                "first":{"type":"pane","label":"second","command":["claude"]},
+                "second":{"type":"pane","label":"third","command":["codex"]}}""",
+        )
+        verifySplitPath(nested, " 1 ", "[true]")
+    }
+
+    private fun verifySplitPath(exported: String, path: String, expectedBits: String) {
+        Fixture("/never-held", exported).use { f ->
+            val activity = f.controller.get()
+            val scroll = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as android.widget.ScrollView
+            val content = scroll.getChildAt(0) as ViewGroup
+            val ratio = content.getChildAt(3)
+            await { ratio.isEnabled }
+            content.getChildAt(1).performClick()
+            var chooser: Intent? = null
+            await { chooser = shadowOf(activity).nextStartedActivity; chooser != null }
+            assertEquals(Intent.ACTION_CHOOSER, chooser!!.action)
+            val share = requireNotNull(chooser!!.extras?.get(Intent.EXTRA_INTENT) as? Intent)
+            assertEquals(Intent.ACTION_SEND, share.action)
+            assertEquals("application/json", share.type)
+            assertTrue(share.getStringExtra(Intent.EXTRA_TEXT)!!.contains("private first"))
+            ratio.performClick()
+            val form = ShadowDialog.getLatestDialog() as AlertDialog
+            fun editors(view: View): List<EditText> = when (view) {
+                is EditText -> listOf(view)
+                is ViewGroup -> (0 until view.childCount).flatMap { editors(view.getChildAt(it)) }
+                else -> emptyList()
+            }
+            editors(form.window!!.decorView).single { it.hint == activity.getString(R.string.portable_layout_path_hint) }.setText(path)
+            editors(form.window!!.decorView).single { it.hint == "0.5" }.setText("0.4")
+            form.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+            await { f.plans.get() == 1 && ShadowDialog.getLatestDialog() !== form && ShadowDialog.getLatestDialog()?.isShowing == true }
+            assertTrue(f.applied.isEmpty())
+            val review = ShadowDialog.getLatestDialog() as AlertDialog
+            val displayPath = path.trim().ifEmpty { activity.getString(R.string.portable_layout_root_path) }
+            val message = review.findViewById<android.widget.TextView>(android.R.id.message)!!.text
+            assertTrue(message.contains(activity.getString(R.string.portable_layout_ratio_effects, displayPath, 0.4)))
+            review.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+            await { f.applied.isNotEmpty() }
+            val body = f.applied.single()
+            assertEquals(Json.parseToJsonElement("0.4"), body["ratio"])
+            assertEquals(Json.parseToJsonElement(expectedBits), body["path"])
+            assertEquals(kotlinx.serialization.json.JsonPrimitive("original-plan"), body["planToken"])
         }
     }
 

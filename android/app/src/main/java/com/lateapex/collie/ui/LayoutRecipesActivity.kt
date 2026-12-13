@@ -34,7 +34,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import java.util.UUID
 
@@ -72,7 +72,7 @@ class LayoutRecipesActivity : AppCompatActivity() {
         val scroll = ScrollView(this)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(16), dp(20), dp(24)) }
         scroll.addView(content)
-        setContentView(scroll)
+        setSafeContentView(scroll)
         notice = text(getString(com.lateapex.collie.R.string.portable_layout_intro))
         content.addView(notice, params())
         button(getString(com.lateapex.collie.R.string.portable_layout_export)) { export() }
@@ -101,7 +101,19 @@ class LayoutRecipesActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    override fun onStart() { super.onStart(); presentationActive = true }
+    override fun onStart() {
+        super.onStart()
+        if (presentationActive) return
+        presentationActive = true
+        if (actor?.let(repository::isCurrent) != true) return
+        // A stopped config read cannot publish on resume. Refresh only read-side state,
+        // never a previous share, plan or apply gesture.
+        notice.setText(com.lateapex.collie.R.string.portable_layout_intro)
+        importButton.isEnabled = false
+        ratioButton.isEnabled = false
+        loadMutationSupport()
+        recoverPending()
+    }
     override fun onStop() {
         presentationGeneration++
         presentationActive = false
@@ -329,7 +341,7 @@ class LayoutRecipesActivity : AppCompatActivity() {
         val intent = PaneLayoutIntent(PaneLayoutIntentOwner.from(captured, address.paneId, captured.savedServerCustodyRoute()), captured.key.connectionGeneration, captured.key.leadEpoch,
             requestId, preview.value.planToken, json.encodeToString(JsonObject.serializer(), action), pane.tabId, pane.workspaceId)
         AlertDialog.Builder(this@LayoutRecipesActivity).setTitle(com.lateapex.collie.R.string.portable_layout_ratio_confirm)
-            .setMessage(withOwner(getString(com.lateapex.collie.R.string.portable_layout_ratio_effects, bits.joinToString(""), amount)))
+            .setMessage(withOwner(getString(com.lateapex.collie.R.string.portable_layout_ratio_effects, pathText.trim().ifEmpty { getString(com.lateapex.collie.R.string.portable_layout_root_path) }, amount)))
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(com.lateapex.collie.R.string.portable_layout_apply) { _, _ ->
                 if (presentationCurrent(generation, captured)) launchPresentation { _ -> applyRatio(captured, intent, pane.tabId, bits, amount) }
@@ -366,7 +378,7 @@ class LayoutRecipesActivity : AppCompatActivity() {
         fun node(element: kotlinx.serialization.json.JsonElement, depth: Int): Boolean {
             if (depth > 12 || ++count > 64) return false
             val row = element as? JsonObject ?: return false
-            return when (row["type"]?.jsonPrimitive?.contentOrNull) {
+            return when ((row["type"] as? JsonPrimitive)?.contentOrNull) {
                 "pane" -> row.keys.all { it in setOf("type", "label", "cwd", "paneId", "command", "env") }
                 "split" -> row.keys == setOf("type", "direction", "ratio", "first", "second") &&
                     row["first"]?.let { node(it, depth + 1) } == true && row["second"]?.let { node(it, depth + 1) } == true

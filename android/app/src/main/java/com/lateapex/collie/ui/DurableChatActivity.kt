@@ -53,6 +53,10 @@ class DurableChatActivity : AppCompatActivity() {
     private lateinit var askCards: LinearLayout
     private lateinit var composer: EditText
     private lateinit var steer: CheckBox
+    private lateinit var historyButton: MaterialButton
+    private lateinit var chatHeader: LinearLayout
+    private lateinit var chatTitle: TextView
+    private lateinit var controlRow: LinearLayout
     private lateinit var sendButton: MaterialButton
     private lateinit var stopButton: MaterialButton
     private lateinit var retryButton: MaterialButton
@@ -191,6 +195,8 @@ class DurableChatActivity : AppCompatActivity() {
                 pendingAnswer = null
                 recoveredIntent = null
                 journalUnreadable = false
+                notice = null
+                status.text = currentPane?.status?.name?.lowercase()?.replaceFirstChar(Char::uppercase)
                 updateControls()
                 updateAskCards()
             }.create()
@@ -239,12 +245,13 @@ class DurableChatActivity : AppCompatActivity() {
             addressedScope,
             addressedPane,
         )
+        // Changing subjects retires the previous navigation generation, even on a fresh lane.
+        repository.selectSubject(address.scope, address.paneId)
         originalActor = repository.readContext(address.scope, address.paneId)
         if (originalActor == null || !repository.isCurrent(originalActor!!)) { destination.showUnavailable(this); return }
         paneTitle = intent.getStringExtra(EXTRA_TITLE)?.trim()?.takeIf(String::isNotEmpty) ?: getString(R.string.durable_chat_title)
         setContentView(buildContent())
         window.applySafeContentInsets(findViewById(ROOT_ID))
-        repository.selectSubject(address.scope, address.paneId)
         retirement = repository.onReadContextRetired { event ->
             val observed = currentActor
             if (event.affects(observed)) acknowledgeChatRetirement {
@@ -309,19 +316,24 @@ class DurableChatActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(8))
         }
-        root.addView(LinearLayout(this).apply {
+        val header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(MaterialButton(this@DurableChatActivity).apply {
                 text = getString(R.string.navigate_back)
                 setOnClickListener { finish() }
                 contentDescription = getString(R.string.navigate_back)
             })
-            addView(TextView(this@DurableChatActivity).apply {
-                text = destination.ownerDisplayName?.let { "$paneTitle · $it" } ?: paneTitle
+            val fullTitle = destination.ownerDisplayName?.let { "$paneTitle · $it" } ?: paneTitle
+            chatTitle = TextView(this@DurableChatActivity).apply {
+                text = fullTitle
+                contentDescription = fullTitle
                 textSize = 20f
                 setPadding(dp(12), 0, 0, 0)
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            addView(chatTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        chatHeader = header
+        root.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         status = TextView(this).apply {
             text = getString(R.string.durable_chat_loading)
             textSize = 13f
@@ -330,7 +342,7 @@ class DurableChatActivity : AppCompatActivity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         root.addView(status)
-        root.addView(MaterialButton(this).apply {
+        historyButton = MaterialButton(this).apply {
             setText(R.string.pane_action_history)
             setOnClickListener {
                 val actor = currentActor ?: return@setOnClickListener
@@ -339,7 +351,8 @@ class DurableChatActivity : AppCompatActivity() {
                     startActivity(destination.putOn(child, NavigationTarget(NavigationTargetKind.HISTORY, address.scope, subjectId = address.paneId)))
                 }
             }
-        })
+        }
+        root.addView(historyButton)
         askCards = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll = ScrollView(this).apply { isFillViewport = false }
         turns = LinearLayout(this).apply {
@@ -369,11 +382,20 @@ class DurableChatActivity : AppCompatActivity() {
         }
         root.addView(steer)
         val controls = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        controlRow = controls
         sendButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_send); setOnClickListener { submitControl(stop = false) } }
         stopButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_stop); setOnClickListener { submitControl(stop = true) } }
         retryButton = MaterialButton(this).apply { text = getString(R.string.durable_chat_retry); isVisible = false; setOnClickListener { retryUnknown() } }
-        controls.addView(sendButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        controls.addView(stopButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        controls.addView(sendButton, LinearLayout.LayoutParams(
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            1f,
+        ))
+        controls.addView(stopButton, LinearLayout.LayoutParams(
+            0,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            1f,
+        ))
         root.addView(controls)
         root.addView(retryButton)
         abandonButton = MaterialButton(this).apply {
@@ -388,24 +410,46 @@ class DurableChatActivity : AppCompatActivity() {
             override fun afterTextChanged(s: android.text.Editable?) = Unit
         })
         steer.setOnCheckedChangeListener { _, _ -> updateControls() }
+        configureResponsiveChatLayout()
         updateControls()
         return root
     }
 
+    internal fun configureResponsiveChatLayout(
+        widthDp: Int = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt(),
+        fontScale: Float = resources.configuration.fontScale,
+    ) {
+        if (!::chatHeader.isInitialized || !::controlRow.isInitialized || !::chatTitle.isInitialized) return
+        val stacked = widthDp <= 360 || fontScale >= 1.5f
+        controlRow.orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        for (button in listOf(sendButton, stopButton)) {
+            button.layoutParams = LinearLayout.LayoutParams(
+                if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else 0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                if (stacked) 0f else 1f,
+            )
+        }
+        composer.minLines = if (stacked) 1 else 2
+        composer.maxLines = if (stacked) 3 else 5
+        chatTitle.maxLines = if (stacked) 2 else Int.MAX_VALUE
+        chatTitle.ellipsize = if (stacked) android.text.TextUtils.TruncateAt.END else null
+    }
+
     private suspend fun refresh() {
         val actor = originalActor?.takeIf(repository::isCurrent) ?: return
-        val snapshot = repository.snapshot(address.scope, actor)
+        val snapshot = repository.paneSnapshot(address.scope, actor)
+        if (!repository.isCurrent(actor)) return
         if (snapshot !is ApiResult.Success) {
             liveReadReady = false
             updateControls()
             updateAskCards()
-            if (currentActor == null) showNotice(getString(R.string.durable_chat_unavailable))
+            status.setText(R.string.durable_chat_unavailable)
             return
         }
-        if (!repository.isCurrent(actor)) return
         val pane = snapshot.value.agents.firstOrNull { matchesAddress(it) }
         if (pane == null || pane.agent != "durable") {
-            showNotice(getString(R.string.durable_chat_unavailable))
+            liveReadReady = false
+            status.setText(R.string.durable_chat_unavailable)
             currentActor = actor
             currentPane = null
             updateAskCards()
@@ -413,22 +457,22 @@ class DurableChatActivity : AppCompatActivity() {
             return
         }
         val configuration = repository.config(address.scope, actor)
+        if (!repository.isCurrent(actor)) return
         val muxName = (configuration as? ApiResult.Success)?.value?.mux?.name
         screenlessVerified = muxName == "durable"
         if (!screenlessVerified) {
             currentActor = actor
             currentPane = null
-            showNotice(getString(R.string.durable_chat_not_durable))
+            liveReadReady = false
+            status.setText(if (configuration is ApiResult.Success) R.string.durable_chat_not_durable else R.string.durable_chat_unavailable)
             updateAskCards()
             updateControls()
             return
         }
-        if (!repository.isCurrent(actor)) return
         currentActor = actor
         currentPane = pane
         liveReadReady = true
         recoverJournal(actor)
-        if (notice == getString(R.string.durable_chat_unavailable) || notice == getString(R.string.durable_chat_not_durable)) notice = null
         pendingControl = pendingControl?.takeIf { repository.isCurrent(it.actor) }
         pendingAnswer = pendingAnswer?.takeIf { repository.isCurrent(it.actor) }
         updateAskCards()
@@ -436,18 +480,22 @@ class DurableChatActivity : AppCompatActivity() {
         when (val history = repository.chat(address, limit = HISTORY_LIMIT, after = liveChat.after, expectedContext = actor)) {
             is ApiResult.Success -> if (repository.isCurrent(actor)) {
                 if (!history.value.available) {
-                    showNotice(getString(R.string.durable_chat_history_unavailable, history.value.reason.orEmpty()))
+                    status.setText(getString(R.string.durable_chat_history_unavailable, history.value.reason.orEmpty()))
                 } else {
-                    if (notice == null) status.text = pane.status.name.lowercase().replaceFirstChar(Char::uppercase)
                     if (liveChat.merge(history.value)) {
+                        status.text = when {
+                            unsettled() -> notice ?: getString(R.string.durable_chat_unknown)
+                            !repository.writesAllowed(address.scope, address.paneId) -> getString(R.string.settings_access_read_only)
+                            else -> notice ?: pane.status.name.lowercase().replaceFirstChar(Char::uppercase)
+                        }
                         entries = liveChat.entries
                         promptContext.showPrompt(liveChat.lastPrompt)
                         renderEntries(actor)
-                    } else showNotice(getString(R.string.durable_chat_history_unavailable, "unreadable chat window"))
+                    } else status.setText(getString(R.string.durable_chat_history_unavailable, "unreadable chat window"))
                 }
             }
             is ApiResult.Failure -> if (repository.isCurrent(actor)) {
-                showNotice(getString(R.string.durable_chat_history_unavailable, history.error.displayText()))
+                status.setText(getString(R.string.durable_chat_history_unavailable, history.error.displayText()))
             }
             is ApiResult.NotModified -> Unit
         }
@@ -465,7 +513,8 @@ class DurableChatActivity : AppCompatActivity() {
         val actor = currentActor
         val asks = pane?.asks.orEmpty()
         val existingPending = pendingAnswer
-        val renderKey = listOf(asks, existingPending?.request, pendingControl?.request, recoveredIntent, journalUnreadable, busy, liveReadReady, actor?.key, lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        val writable = actor != null && repository.isCurrent(actor) && repository.writesAllowed(address.scope, address.paneId)
+        val renderKey = listOf(writable, asks, existingPending?.request, pendingControl?.request, recoveredIntent, journalUnreadable, busy, liveReadReady, actor?.key, lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         if (lastAskRender == renderKey) return
         lastAskRender = renderKey
         wipePluginViews(askCards)
@@ -491,14 +540,14 @@ class DurableChatActivity : AppCompatActivity() {
                 for (option in options) {
                     card.addView(MaterialButton(this).apply {
                         text = option.label
-                        isEnabled = liveReadReady && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !busy && actor != null && repository.isCurrent(actor) && !unsettled()
+                        isEnabled = liveReadReady && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !busy && writable && !unsettled()
                         setOnClickListener { answer(ask.id, ask.revision, option.id) }
                     })
                 }
                 if (existingPending?.askId == ask.id && existingPending.request.revision == ask.revision) {
                     card.addView(MaterialButton(this).apply {
                         text = getString(R.string.durable_chat_retry)
-                        isEnabled = liveReadReady && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !busy && actor?.let { sameActor(it, existingPending.actor) } == true && repository.isCurrent(existingPending.actor)
+                        isEnabled = liveReadReady && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !busy && writable && sameActor(actor, existingPending.actor) && repository.isCurrent(existingPending.actor)
                         setOnClickListener { retryAnswer(existingPending) }
                     })
                 }
@@ -583,9 +632,10 @@ class DurableChatActivity : AppCompatActivity() {
         val receipt = com.lateapex.collie.data.DurableIntentRecord(owner(intent.actor), action, intent.request.requestId,
             body, intent.actor.savedServerCustodyRoute())
         if (!reserveJournal(intent.actor, action, intent.request.requestId, body)) {
-            recoverJournal(intent.actor); updateControls(); return
+            recoverJournal(intent.actor); updateAskCards(); updateControls(); return
         }
         busy = true
+        updateAskCards()
         updateControls()
         lifecycleScope.launch {
             val result = try {
@@ -629,6 +679,7 @@ class DurableChatActivity : AppCompatActivity() {
                     showNotice(getString(R.string.durable_chat_refused, "unexpected response"))
                 }
             }
+            updateAskCards()
             updateControls()
             if (refreshAfter) refresh()
         }
@@ -638,7 +689,7 @@ class DurableChatActivity : AppCompatActivity() {
         when (DurableChatPolicy.reading(outcome)) {
             DurableReading.COMPLETE -> {
                 pendingControl = null
-                if (!intent.stop) {
+                if (!intent.stop && composer.text?.toString() == intent.text) {
                     composer.text?.clear()
                     steer.isChecked = false
                 }
@@ -772,14 +823,16 @@ class DurableChatActivity : AppCompatActivity() {
         val pane = currentPane
         val actor = currentActor
         val target = pane?.let { DurableChatPolicy.target(it.turnId, it.asks) }
-        val active = liveReadReady && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && screenlessVerified && pane != null && actor != null && repository.isCurrent(actor)
+        val readable = liveReadReady && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && screenlessVerified && pane != null && actor != null && repository.isCurrent(actor)
+        historyButton.isEnabled = readable
+        val active = readable && repository.writesAllowed(address.scope, address.paneId)
         steer.isVisible = active && DurableChatPolicy.canSteer(pane.status)
         if (!steer.isVisible) steer.isChecked = false
         sendButton.isEnabled = active && !unsettled() && !busy && composer.text?.toString()?.toByteArray(Charsets.UTF_8)?.size in 1..MAX_SEND_BYTES && target != null
         stopButton.isEnabled = active && !unsettled() && !busy && DurableChatPolicy.canStop(pane.status, target)
         if (::abandonButton.isInitialized) {
             abandonButton.isVisible = unsettled()
-            abandonButton.isEnabled = active && !busy
+            abandonButton.isEnabled = readable && !busy
         }
         val pending = pendingControl
         retryButton.isVisible = pending != null

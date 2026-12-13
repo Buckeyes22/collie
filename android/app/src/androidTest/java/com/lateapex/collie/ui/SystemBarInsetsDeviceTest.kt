@@ -1,13 +1,10 @@
 package com.lateapex.collie.ui
 
-import android.content.Context
-import android.content.Intent
 import android.view.View
 import android.view.ViewGroup
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ActivityScenario
-import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -30,16 +27,7 @@ class SystemBarInsetsDeviceTest {
 
     @Test
     fun paneContentIsPaddedInsidePhysicalSystemBars() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val intent = Intent(context, PaneActivity::class.java).apply {
-            putExtra(PaneActivity.EXTRA_PANE_ID, "inset-test-pane")
-            putExtra(PaneActivity.EXTRA_TITLE, "Inset test")
-            // This isolated fixture has no matching bridge snapshot. Mark it as the same optimistic
-            // bootstrap used by a newly-created pane so closed-pane recovery cannot retire it while
-            // this test measures the window insets.
-            putExtra(PaneActivity.EXTRA_FRESH_PANE, true)
-        }
-        ActivityScenario.launch<PaneActivity>(intent).use { scenario ->
+        withDevicePane { scenario ->
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             scenario.onActivity { activity ->
                 val content = activity.findViewById<ViewGroup>(android.R.id.content)

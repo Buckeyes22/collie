@@ -9,10 +9,14 @@ import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.R
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
-import com.lateapex.collie.network.AgentStatus
-import com.lateapex.collie.network.MuxConfigResponse
-import com.lateapex.collie.network.PaneSummary
-import com.lateapex.collie.network.TabSummary
+import com.lateapex.collie.CollieApplication
+import com.lateapex.collie.domain.CollieOrigin
+import com.lateapex.collie.domain.Connection
+import com.lateapex.collie.domain.PaneAddress
+import com.lateapex.collie.domain.Scope
+import com.lateapex.collie.network.*
+import kotlinx.coroutines.runBlocking
+import org.robolectric.Shadows.shadowOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -163,14 +167,181 @@ class PaneTabStripActivityTest {
         assertFalse(activity.isFinishing)
     }
 
-    private fun renderActionsState(activity: PaneActivity) {
+    @Test fun stripAndReadOnlyMenusDismissWithoutChangingTheSelection() {
+        val controller = Robolectric.buildActivity(PaneActivity::class.java, paneIntent()).create()
+        val activity = controller.get()
+        try {
+            for (writable in listOf(true, false)) {
+                renderActionsState(activity, writable)
+                for ((id, index) in listOf(R.id.tab_items to 1, R.id.pane_items to 0)) {
+                    val selected = activity.findViewById<LinearLayout>(id).getChildAt(index)
+                    selected.performClick()
+                    val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+                    assertTrue(sheet.isShowing)
+                    if (!writable) {
+                        val controls = descendants(sheet.findViewById<View>(R.id.collie_sheet_content)!!)
+                        assertEquals(1, controls.filterIsInstance<MaterialButton>().count())
+                    }
+                    button(sheet, activity.getString(R.string.pane_action_cancel)).performClick()
+                    assertFalse(sheet.isShowing)
+                    assertTrue(selected.isSelected)
+                    assertFalse(activity.isFinishing)
+                }
+            }
+        } finally { controller.destroy() }
+    }
+
+    @Test fun stripTabRenameNeedsNonblankLabelAndSendsOnlyTheTrimmedValue() = verifyStripWrite(false, false)
+    @Test fun stripPaneRenameSendsOnlyTheTrimmedValue() = verifyStripWrite(true, false)
+    @Test fun stripTabCloseRequiresSecondTapAndNavigatesToRemainingPane() = verifyStripWrite(false, true)
+    @Test fun stripPaneCloseRequiresSecondTapAndFinishesCurrentPane() = verifyStripWrite(true, true)
+
+    private fun verifyStripWrite(pane: Boolean, closing: Boolean) = withWritableStrip { activity, writes ->
+        val id = if (pane) R.id.pane_items else R.id.tab_items
+        activity.findViewById<LinearLayout>(id).getChildAt(if (pane) 0 else 1).performClick()
+        val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        if (closing) {
+            val close = button(sheet, activity.getString(if (pane) R.string.pane_action_close else R.string.tab_action_close))
+            close.performClick()
+            assertTrue(sheet.isShowing && writes.isEmpty())
+            close.performClick()
+            assertEquals(listOf(if (pane) "close:p2" else "close:t2"), writes)
+            if (!pane) assertEquals("p1", shadowOf(activity).nextStartedActivity.getStringExtra(PaneActivity.EXTRA_PANE_ID))
+            assertTrue(activity.isFinishing)
+        } else {
+            button(sheet, activity.getString(if (pane) R.string.pane_action_rename else R.string.tab_action_rename)).performClick()
+            val field = descendants(sheet.findViewById<View>(R.id.collie_sheet_content)!!).filterIsInstance<EditText>().single()
+            val save = button(sheet, activity.getString(if (pane) R.string.pane_rename_save else R.string.tab_action_rename))
+            if (!pane) {
+                field.setText("   ")
+                save.performClick()
+                assertTrue(sheet.isShowing && writes.isEmpty())
+            }
+            field.setText("  Project review  ")
+            save.performClick()
+            assertEquals(listOf(if (pane) "rename:p2:Project review" else "rename:t2:Project review"), writes)
+        }
+        assertFalse(sheet.isShowing)
+    }
+
+    @Test fun newTabUsesTheCurrentWorkspaceAndOpensTheReturnedShell() = withWritableStrip { activity, writes ->
+        val create = activity.findViewById<View>(R.id.new_tab_button)
+        assertTrue(create.visibility == View.VISIBLE && create.isEnabled)
+        create.performClick()
+        assertEquals(listOf("create:desk:work:w1"), writes)
+        val child = shadowOf(activity).nextStartedActivity
+        assertEquals("p4", child.getStringExtra(PaneActivity.EXTRA_PANE_ID))
+        assertEquals("t3", child.getStringExtra(PaneActivity.EXTRA_TAB_LABEL))
+        assertEquals("desk", child.getStringExtra(PaneActivity.EXTRA_HOST))
+        assertEquals("work", child.getStringExtra(PaneActivity.EXTRA_SESSION))
+        assertEquals("shell", child.getStringExtra(PaneActivity.EXTRA_AGENT))
+        assertTrue(child.getBooleanExtra(PaneActivity.EXTRA_FRESH_PANE, false))
+        assertTrue(activity.isFinishing)
+    }
+
+    @Test fun paneActionsCloseOnlyAfterTheSeparateConfirmation() = withWritableStrip { activity, writes ->
+        activity.findViewById<View>(R.id.refresh_button).performClick()
+        val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        sheet.findViewById<View>(R.id.pane_action_close_button)!!.performClick()
+        val confirm = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        assertTrue(confirm !== sheet && confirm.isShowing)
+        assertTrue(writes.isEmpty())
+        assertFalse(activity.isFinishing)
+        confirm.findViewById<View>(R.id.pane_close_again)!!.performClick()
+        assertFalse(confirm.isShowing)
+        assertEquals(listOf("close:p2"), writes)
+        assertTrue(activity.isFinishing)
+    }
+
+    @Test fun switcherFoldsShellAndLauncherSectionsAndUsesTheSelectedCommand() = withWritableStrip { activity, writes ->
+        activity.findViewById<View>(R.id.switcher_handle).performClick()
+        val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        fun buttons() = descendants(sheet.findViewById<View>(R.id.collie_sheet_content)!!).filterIsInstance<MaterialButton>()
+        for ((header, label) in listOf(R.string.pane_switcher_shells to "Auxiliary", R.string.pane_switcher_launch to "Fixture command")) {
+            fun fold() = buttons().single { it.text.contains(activity.getString(header)) }.performClick()
+            assertTrue(buttons().any { it.text.contains(label) })
+            fold()
+            assertFalse(buttons().any { it.text.contains(label) })
+            fold()
+            assertTrue(buttons().any { it.text.contains(label) })
+        }
+        buttons().single { it.text.contains("Fixture command") }.performClick()
+        assertEquals(listOf("launch:p2:fixture --review"), writes)
+        assertTrue(sheet.isShowing)
+        buttons().single { it.text.contains("Auxiliary") }.performClick()
+        assertFalse(sheet.isShowing)
+        val child = shadowOf(activity).nextStartedActivity
+        assertEquals("p3", child.getStringExtra(PaneActivity.EXTRA_PANE_ID))
+        assertEquals("desk", child.getStringExtra(PaneActivity.EXTRA_HOST))
+        assertEquals("work", child.getStringExtra(PaneActivity.EXTRA_SESSION))
+    }
+
+    private fun withWritableStrip(action: (PaneActivity, List<String>) -> Unit) {
+        val app = context.applicationContext as CollieApplication
+        val scope = Scope(host = "desk", session = "work")
+        val writes = mutableListOf<String>()
+        val api = object : CollieApi by UnavailableFixtureApi {
+            override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(
+                SnapshotResponse("connected", device = DeviceAuthorization(true, "fixture", true),
+                    agents = listOf(pane("p1", "t1"), pane("p2", "t2")),
+                    shellPanes = listOf(pane("p3", "t2").copy(kind = "shell", paneLabel = "Auxiliary")),
+                    workspaces = listOf(WorkspaceSummary("w1", 1, "project", true, "t2", 2, 3, host = "desk")),
+                    tabs = listOf(tab("t1", 1), tab("t2", 2, 2)), ts = System.currentTimeMillis()), 200)
+            override suspend fun createTab(
+                connection: Connection,
+                scope: Scope,
+                workspaceId: String,
+                label: String?,
+                cwd: String?,
+            ): ApiResult<CreateResponse> {
+                writes += "create:${scope.host}:${scope.session}:$workspaceId"
+                val pane = CreatedPane("p4", workspaceId, "project", "t3", "/home/op/project")
+                return ApiResult.Success(CreateResponse(ok = true, pane = pane), 200)
+            }
+            override suspend fun launchers(connection: Connection, scope: Scope) =
+                ApiResult.Success(LaunchersResponse(listOf(Launcher("fixture --review", "Fixture command")), "/home/op"), 200)
+            override suspend fun launch(connection: Connection, scope: Scope, command: String, besidePaneId: String?): ApiResult<CreateResponse> {
+                writes += "launch:" + besidePaneId + ":" + command
+                return ApiResult.Success(CreateResponse(ok = false, error = "Fixture refusal"), 200)
+            }
+            private fun record(value: String): ApiResult<ActionResponse> {
+                writes += value
+                return ApiResult.Success(ActionResponse(true), 200)
+            }
+            override suspend fun renameTab(connection: Connection, scope: Scope, tabId: String, label: String) =
+                record("rename:" + tabId + ":" + label)
+            override suspend fun renamePane(connection: Connection, address: PaneAddress, label: String) =
+                record("rename:" + address.paneId + ":" + label)
+            override suspend fun closeTab(connection: Connection, scope: Scope, tabId: String) = record("close:" + tabId)
+            override suspend fun closePane(connection: Connection, address: PaneAddress) = record("close:" + address.paneId)
+        }
+        val owner = LegacyFixtureDependencies.captureOwner(app.container,
+            Connection(CollieOrigin("https://pane-strip.fixture/"), "fixture", "fixture-token"), api)
+        val intent = owner.envelope(NavigationTarget(NavigationTargetKind.PANE, scope, subjectId = "p2")).putOn(paneIntent())
+        val controller = Robolectric.buildActivity(PaneActivity::class.java, intent).create()
+        val activity = controller.get()
+        try {
+            val repository = LegacyFixtureDependencies.activityBoundRepository(app.container, owner, activity)
+            val actor = requireNotNull(repository.readContext(scope, "p2"))
+            runBlocking { assertTrue(repository.snapshot(scope, actor) is ApiResult.Success) }
+            assertTrue(repository.writesAllowed(scope, "p2"))
+            renderActionsState(activity)
+            action(activity, writes)
+        } finally {
+            controller.destroy()
+            owner.remove()
+        }
+    }
+
+    private fun renderActionsState(activity: PaneActivity, writable: Boolean = true) {
         val state = PaneUiState(
             loading = false,
-            canWrite = true,
-            panes = listOf(pane("p1", "t1"), pane("p2", "t2"), pane("p3", "t2")),
+            canWrite = writable,
+            panes = listOf(pane("p1", "t1"), pane("p2", "t2"), pane("p3", "t2").copy(kind = "shell", paneLabel = "Auxiliary")),
             tabs = listOf(tab("t1", 1), tab("t2", 2, panes = 2)),
             mux = MuxConfigResponse(
                 capabilities = mapOf(
+                    "createTab" to true,
                     "renameTab" to true,
                     "closeTab" to true,
                     "renamePane" to true,

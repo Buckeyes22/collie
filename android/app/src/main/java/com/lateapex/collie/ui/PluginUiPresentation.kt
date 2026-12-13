@@ -84,6 +84,10 @@ internal fun wipePluginViews(view: View) {
         view.setOnClickListener(null)
         view.setOnLongClickListener(null)
         view.setOnTouchListener(null)
+        // Android enables these flags even when the listener argument is null.
+        // Reused row containers must not expose blank actions to accessibility services.
+        view.isClickable = false
+        view.isLongClickable = false
     }
     if (view is TextView) { view.text = ""; view.hint = "" }
     if (view is android.widget.ImageView) view.setImageDrawable(null)

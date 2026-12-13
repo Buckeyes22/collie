@@ -86,8 +86,11 @@ class LinkImportActivity : AppCompatActivity() {
         root.addView(status, row())
         root.addView(button(R.string.link_import_paste_review, R.id.link_import_review) { review(input.text.toString()) }, row())
         root.addView(button(R.string.link_import_choose_qr, R.id.link_import_qr) {
+            ++generation
+            decodeJob?.cancel()
             releaseOwner()
             clearPreview()
+            status.text = ""
             qrRequestActive = true
             qrPicker.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
         }, row())

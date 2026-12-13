@@ -1,5 +1,7 @@
 package com.lateapex.collie.ui
 
+import android.app.Activity
+import android.content.Intent
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -33,7 +35,6 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
-import org.robolectric.Shadows
 
 @RunWith(RobolectricTestRunner::class)
 class OrganizeSpacesActivityTest {
@@ -64,7 +65,12 @@ class OrganizeSpacesActivityTest {
         assertEquals(exactTitle, title.text)
         assertEquals(exactTitle, title.contentDescription)
         val controls = root.getChildAt(2) as LinearLayout
-        assertTrue(controls.getChildAt(0).minimumHeight >= activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target))
+        val floor = activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target)
+        listOf(R.string.organization_refresh, R.string.organization_reorder).forEach { label ->
+            val button = findButton(controls, activity.getString(label))
+            assertTrue(button.minimumHeight >= floor)
+            assertEquals(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, button.layoutParams.height)
+        }
     }
 
     @Test
@@ -181,6 +187,7 @@ class OrganizeSpacesActivityTest {
             override suspend fun controlOperation(connection: Connection, scope: Scope, requestId: String): ApiResult<ControlOperationResponse> {
                 assertEquals(checkScope, scope)
                 reads++
+                if (receiptState == "offline") return ApiResult.Failure(com.lateapex.collie.network.ApiFailure.Timeout)
                 val now = System.currentTimeMillis()
                 return ApiResult.Success(ControlOperationResponse(true, ControlOperation(1, requestId, receiptState, "workspaceFocus", "a".repeat(64), now, now)), 200)
             }
@@ -188,7 +195,7 @@ class OrganizeSpacesActivityTest {
         val owner = LegacyFixtureDependencies.captureOwner(app.container, initialConnection, api)
         val intent = OrganizeSpacesActivity.intent(context, checkScope)
         owner.envelope(NavigationTarget(NavigationTargetKind.ORGANIZE, checkScope)).putOn(intent)
-        for (state in listOf("succeeded", "refused", "unknown")) {
+        for (state in listOf("succeeded", "refused", "unknown", "offline")) {
             receiptState = state
             val originalController = Robolectric.buildActivity(OrganizeSpacesActivity::class.java, intent).create().start().resume()
             val original = originalController.get()
@@ -230,6 +237,13 @@ class OrganizeSpacesActivityTest {
                 when (state) {
                     "succeeded" -> assertTrue(text.contains(activity.getString(R.string.organization_succeeded)))
                     "refused" -> assertTrue(text.contains(activity.getString(R.string.organization_refused)))
+                    "offline" -> {
+                        val dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+                        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+                        shadowOf(activity.mainLooper).idle()
+                        assertTrue(collectText(activity.findViewById(android.R.id.content)).contains(activity.getString(R.string.organization_ready)))
+                        assertEquals(beforeMutation + 1, writes)
+                    }
                     else -> {
                         assertTrue(text.contains(activity.getString(R.string.organization_unknown_notice)))
                         assertTrue(findButton(activity.findViewById(android.R.id.content), activity.getString(R.string.organization_check_outcome)).isEnabled)
@@ -244,7 +258,22 @@ class OrganizeSpacesActivityTest {
     }
 
     @Test
-    fun transferEntryOpensWholeTabProgressForExactVisibleTabAndOwner() {
+    fun transferEntryOpensWholeTabProgressForExactVisibleTabAndOwner() =
+        checkChildResult(R.string.tab_transfer_open, Activity.RESULT_OK, refresh = true)
+
+    @Test
+    fun cancelledTransferStillRefreshesTheVisibleWorkspace() =
+        checkChildResult(R.string.tab_transfer_open, Activity.RESULT_CANCELED, refresh = true)
+
+    @Test
+    fun completedPaneLayoutRefreshesTheVisibleWorkspace() =
+        checkChildResult(R.string.organization_move_pane, Activity.RESULT_OK, refresh = true)
+
+    @Test
+    fun cancelledPaneLayoutKeepsTheCurrentWorkspaceWithoutRefreshing() =
+        checkChildResult(R.string.organization_move_pane, Activity.RESULT_CANCELED, refresh = false)
+
+    private fun checkChildResult(control: Int, result: Int, refresh: Boolean) {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val app = context.applicationContext as CollieApplication
         val scope = Scope(host = "host-a", session = "session-a")
@@ -255,13 +284,20 @@ class OrganizeSpacesActivityTest {
             tabs = listOf(TabSummary("tab-a", "space-a", 1, "Tab A", true, 1, host = "host-a")),
             ts = System.currentTimeMillis(),
         )
+        val snapshots = mutableListOf<Scope>()
+        var revision = "Original workspace"
         run {
             val initialConnection = Connection(CollieOrigin("https://organization.fixture/"), "fixture", "token")
             val api = object : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {
                 override suspend fun config(connection: Connection, scope: Scope) = ApiResult.Success(
                     BridgeConfigResponse(mux = MuxConfigResponse(capabilities = mapOf("paneMove" to true, "paneLayout" to true, "tabTransfer" to true)), control = ControlCapabilityResponse(mapOf("controlOperations" to true))), 200,
                 )
-                override suspend fun snapshot(connection: Connection, scope: Scope) = ApiResult.Success(state, 200)
+                override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<SnapshotResponse> {
+                    snapshots += scope
+                    return ApiResult.Success(state.copy(
+                        workspaces = listOf(state.workspaces.single().copy(label = revision)),
+                    ), 200)
+                }
             }
             val owner = LegacyFixtureDependencies.captureOwner(app.container, initialConnection, api)
             val intent = OrganizeSpacesActivity.intent(context, scope)
@@ -278,17 +314,35 @@ class OrganizeSpacesActivityTest {
             shadowOf(activity.mainLooper).idle()
             findButton(activity.findViewById(android.R.id.content), activity.getString(R.string.organization_open_tabs)).performClick()
             shadowOf(activity.mainLooper).idle()
-            findButton(activity.findViewById(android.R.id.content), activity.getString(R.string.tab_transfer_open)).performClick()
-            shadowOf(activity.mainLooper).idle()
-            val started = Shadows.shadowOf(activity).nextStartedActivity
-            assertEquals(TabTransferActivity::class.java.name, started.component?.className)
-            assertEquals("tab-a", started.getStringExtra("tab-transfer-tab"))
-            assertEquals("space-a", started.getStringExtra("tab-transfer-workspace"))
-            assertEquals("host-a", started.getStringExtra("tab-transfer-host"))
-            assertEquals("session-a", started.getStringExtra("tab-transfer-session"))
-            activity.finish()
-            shadowOf(activity.mainLooper).idle()
-            owner.remove()
+            try {
+                val root = activity.findViewById<android.view.View>(android.R.id.content)
+                val before = snapshots.size
+                assertTrue(collectText(root).contains("Original workspace"))
+                assertTrue(findButton(root, activity.getString(control)).performClick())
+                shadowOf(activity.mainLooper).idle()
+                val started = requireNotNull(shadowOf(activity).nextStartedActivityForResult).intent
+                if (control == R.string.tab_transfer_open) {
+                    assertEquals(TabTransferActivity::class.java.name, started.component?.className)
+                    assertEquals("tab-a", started.getStringExtra("tab-transfer-tab"))
+                    assertEquals("space-a", started.getStringExtra("tab-transfer-workspace"))
+                    assertEquals("host-a", started.getStringExtra("tab-transfer-host"))
+                    assertEquals("session-a", started.getStringExtra("tab-transfer-session"))
+                } else {
+                    assertEquals(LayoutActivity::class.java.name, started.component?.className)
+                    assertEquals("pane-a", started.getStringExtra(LayoutActivity.EXTRA_PANE_ID))
+                    assertEquals("host-a", started.getStringExtra(LayoutActivity.EXTRA_HOST))
+                    assertEquals("session-a", started.getStringExtra(LayoutActivity.EXTRA_SESSION))
+                }
+                assertEquals(before, snapshots.size)
+                revision = "Updated workspace"
+                shadowOf(activity).receiveResult(started, result, Intent())
+                shadowOf(activity.mainLooper).idle()
+                assertEquals(if (refresh) listOf(scope) else emptyList(), snapshots.drop(before))
+                assertTrue(collectText(root).contains(if (refresh) "Updated workspace" else "Original workspace"))
+            } finally {
+                controller.pause().stop().destroy()
+                owner.remove()
+            }
         }
     }
 

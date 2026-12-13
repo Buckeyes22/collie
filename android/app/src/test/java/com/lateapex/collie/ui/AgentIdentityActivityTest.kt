@@ -304,6 +304,16 @@ class AgentIdentityActivityTest {
             shadowOf(activity.mainLooper).idle()
             assertEquals(2, reads)
             assertTrue(collectText(activity.window.decorView).contains("retry-session"))
+            val manage = arrayListOf<android.view.View>()
+            activity.window.decorView.findViewsWithText(manage,
+                activity.getString(com.lateapex.collie.R.string.agent_identity_manage_integrations),
+                android.view.View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+            assertTrue(manage.single().performClick())
+            val launched = shadowOf(activity).nextStartedActivity
+            assertEquals(IntegrationsActivity::class.java.name, launched.component?.className)
+            val target = (ServerNavigationEnvelope.fromIntent(launched) as NavigationDecodeResult.Valid).envelope.target
+            assertEquals(NavigationTargetKind.INTEGRATIONS, target.kind)
+            assertEquals(Scope(), target.scope)
         } finally {
             controller.destroy()
         }

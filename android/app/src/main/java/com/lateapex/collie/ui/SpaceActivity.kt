@@ -94,6 +94,7 @@ class SpaceActivity : AppCompatActivity() {
         binding = ActivitySpaceBinding.inflate(layoutInflater)
         setContentView(binding.root)
         binding.root.applyAppTypeface()
+        configureAdaptiveHeader()
         window.applySafeContentInsets(binding.root)
 
         val addressed = destination.target
@@ -156,6 +157,39 @@ class SpaceActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) { viewModel.state.collect(::render) }
         }
+    }
+
+    private fun configureAdaptiveHeader() = with(binding) {
+        val actions = spaceHeaderActions
+        val primary = spaceHeaderPrimary
+        if (WorkspaceControlLayout.isCompact(this@SpaceActivity)) {
+            primary.layoutParams = primary.layoutParams.apply { height = ViewGroup.LayoutParams.WRAP_CONTENT }
+            if (this@SpaceActivity.resources.configuration.fontScale >= 1.3f) {
+                actions.orientation = LinearLayout.VERTICAL
+                val changes = changesButton
+                val files = filesButton
+                val new = newWorkflowButton
+                val metadata = metadataButton
+                val settings = settingsButton
+                listOf(changes, files, new, metadata, settings).forEach { control ->
+                    (control.parent as? ViewGroup)?.removeView(control)
+                }
+                actions.addView(changes, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                actions.addView(files, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                val iconRow = LinearLayout(this@SpaceActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
+                listOf(new, metadata, settings).forEach { control ->
+                    iconRow.addView(control, LinearLayout.LayoutParams(0, this@SpaceActivity.resources.getDimensionPixelSize(R.dimen.collie_touch_target), 1f))
+                }
+                actions.addView(iconRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            } else actions.orientation = LinearLayout.HORIZONTAL
+            return@with
+        }
+        while (actions.childCount > 0) {
+            val action = actions.getChildAt(0)
+            actions.removeViewAt(0)
+            primary.addView(action)
+        }
+        actions.isVisible = false
     }
 
     override fun onDestroy() {
@@ -466,22 +500,18 @@ class SpaceActivity : AppCompatActivity() {
         val label = textField(R.string.space_label_optional)
         val cwd = textField(R.string.space_directory_optional)
         val repository = this.repository
-        val folderContext = repository.readContext(scope, workspaceId)
-        var folderResponse: com.lateapex.collie.network.FoldersResponse? = null
+        val folderContext = repository.readContext(scope, workspaceId) ?: return
+        val lease = WorktreeUiLease(this, repository, folderContext)
         lateinit var picker: FolderPickerView
-        picker = FolderPickerView(this, onSelect = { cwd.setText(it.orEmpty()) }, onStar = { folder, starred ->
-            if (folderContext != null) lifecycleScope.launch {
-                when (val result = repository.starFolder(scope, folder, starred)) {
-                    is ApiResult.Success -> if (repository.isCurrent(folderContext)) {
-                        folderResponse = result.value
-                        picker.render(folderResponse, cwd.valueOrNull(), repository.writesAllowed(scope))
+        picker = FolderPickerView(this, onSelect = { if (lease.current()) cwd.setText(it.orEmpty()) }, onStar = { folder, starred ->
+            if (lease.current() && dialog.isShowing) lifecycleScope.launch {
+                if (!lease.current()) return@launch
+                when (val result = repository.starFolder(scope, folder, starred, folderContext)) {
+                    is ApiResult.Success -> if (lease.current()) {
+                        picker.render(result.value, cwd.valueOrNull(), repository.writesAllowed(scope))
                     }
-                    is ApiResult.Failure -> if (repository.isCurrent(folderContext)) {
-                        binding.errorText.text = MainViewModel.describe(resources, result.error)
-                    }
-                    is ApiResult.NotModified -> if (repository.isCurrent(folderContext)) {
-                        binding.errorText.setText(R.string.folder_star_failed_unknown)
-                    }
+                    is ApiResult.Failure -> if (lease.current()) picker.showStarFailure(folder, result.error)
+                    is ApiResult.NotModified -> if (lease.current()) picker.showStarFailure(folder)
                 }
             }
         })
@@ -489,32 +519,42 @@ class SpaceActivity : AppCompatActivity() {
         body.addView(cwd, matchRow(top = 8))
         picker.render(null, cwd.valueOrNull(), repository.writesAllowed(scope))
         body.addView(picker, matchRow(top = 4))
-        if (folderContext != null) lifecycleScope.launch {
-            val result = repository.folders(scope)
-            if (repository.isCurrent(folderContext) && result is ApiResult.Success) {
-                folderResponse = result.value
-                picker.render(folderResponse, cwd.valueOrNull(), repository.writesAllowed(scope))
-            }
-        }
         body.addView(sheetActionButton(getString(R.string.action_create)) {
+            if (creatingSpace || !lease.current() || !dialog.isShowing) return@sheetActionButton
+            val selectedLabel = label.valueOrNull()
+            val selectedCwd = cwd.valueOrNull()
+            lease.handoff(dialog)
             dialog.dismiss()
-            val context = repository.readContext(scope, workspaceId) ?: return@sheetActionButton
-            spaceCreateContext = context
+            spaceCreateContext = folderContext
             creatingSpace = true
             viewModel.state.value.content?.let { renderTabStrip(it, viewModel.state.value) }
             lifecycleScope.launch {
                 try {
-                    handleCreate(currentActorResult { viewModel.createWorkspace(label.valueOrNull(), cwd.valueOrNull()) } ?: return@launch)
+                    if (!lease.current()) return@launch
+                    val result = viewModel.createWorkspace(selectedLabel, selectedCwd, folderContext)
+                    if (lease.current()) handleCreate(result)
                 } finally {
-                    if (repository.isCurrent(context)) {
+                    lease.finish()
+                    if (spaceCreateContext === folderContext) {
+                        spaceCreateContext = null
                         creatingSpace = false
-                        viewModel.state.value.content?.let { renderTabStrip(it, viewModel.state.value) }
+                        if (repository.isCurrent(folderContext)) {
+                            viewModel.state.value.content?.let { renderTabStrip(it, viewModel.state.value) }
+                        }
                     }
                 }
             }
         }, matchRow(top = 12))
         dialog.setSheetContent(body)
+        if (!lease.bind(dialog, body)) return
         dialog.show()
+        lifecycleScope.launch {
+            if (!lease.current()) return@launch
+            val result = repository.folders(scope, folderContext)
+            if (lease.current() && result is ApiResult.Success) {
+                picker.render(result.value, cwd.valueOrNull(), repository.writesAllowed(scope))
+            }
+        }
     }
 
     private fun returnToDashboard() {

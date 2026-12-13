@@ -92,6 +92,7 @@ class SettingsActivity : AppCompatActivity() {
         nativePreferences = NativePreferences(this)
         binding.settingsBackButton.setOnClickListener { returnToDashboard() }
         bindAppearance()
+        configureResponsiveAppearanceChoices()
         localPreferences = SettingsLocalPreferences(this, nativePreferences).also {
             it.bindDisplay(binding.settingsLocalPreferences)
             it.bindBehavior(binding.settingsBehaviorPreferences)
@@ -423,6 +424,23 @@ class SettingsActivity : AppCompatActivity() {
             if (nativePreferences.themeMode == next) return@addOnButtonCheckedListener
             nativePreferences.themeMode = next
             nativePreferences.applyTheme()
+        }
+    }
+
+    internal fun configureResponsiveAppearanceChoices(
+        widthDp: Int = resources.configuration.screenWidthDp,
+        fontScale: Float = resources.configuration.fontScale,
+    ) {
+        if (widthDp !in 1..360 || fontScale < 1.5f) return
+        binding.themeToggle.orientation = android.widget.LinearLayout.VERTICAL
+        val touchHeight = resources.getDimensionPixelSize(R.dimen.collie_touch_target)
+        listOf(binding.themeSystemButton, binding.themeLightButton, binding.themeDarkButton).forEach { button ->
+            button.layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            button.minimumHeight = touchHeight
+            button.isSingleLine = false
         }
     }
 

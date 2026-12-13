@@ -122,6 +122,7 @@ class LayoutActivityTest {
         controller.start().resume()
         try {
             val activity = controller.get()
+            assertLayoutSafeInsets(activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0))
             shadowOf(android.os.Looper.getMainLooper()).idle()
             // The saved row is seeded only after capturing this actual Activity's lane. Explicit
             // refresh now discovers that exact request through the same production owner lookup.
@@ -282,4 +283,13 @@ class LayoutActivityTest {
             return aes.doFinal(envelope.ciphertext)
         }
     }
+}
+
+internal fun assertLayoutSafeInsets(scroll: View) {
+    val insets = androidx.core.view.WindowInsetsCompat.Builder()
+        .setInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars(), androidx.core.graphics.Insets.of(4, 47, 3, 51))
+        .build()
+    androidx.core.view.ViewCompat.dispatchApplyWindowInsets(scroll, insets)
+    assertEquals(47, scroll.paddingTop)
+    assertEquals(51, scroll.paddingBottom)
 }

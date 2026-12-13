@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -78,6 +79,13 @@ class CacheWatchViewModelTest {
             val firstActivity = controller.get()
             val first = explicitViewModel(firstActivity, app, address, repository)
             assertEquals(address, first.address)
+            val refreshCount = fake.snapshotScopes.size
+            val refreshAction = descendants(firstActivity.window.decorView).filterIsInstance<TextView>()
+                .single { it.contentDescription?.toString() == app.getString(com.lateapex.collie.R.string.cache_refresh) }
+            assertTrue("header refresh is an accessible actionable control", refreshAction.isClickable)
+            refreshAction.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("header refresh requests a fresh scoped snapshot", fake.snapshotScopes.size > refreshCount)
             val watchSwitch = findWatchSwitch(firstActivity.window.decorView)!!
             assertFalse(watchSwitch.isChecked)
             assertTrue(watchSwitch.isEnabled)
@@ -99,8 +107,49 @@ class CacheWatchViewModelTest {
             assertEquals(address, restored.address)
             restored.refresh()
             shadowOf(Looper.getMainLooper()).idle()
-            assertEquals(listOf(address.scope, address.scope), fake.snapshotScopes)
-            assertEquals(listOf(address, address), fake.watchReads)
+            assertTrue("refresh and recreation preserve the captured peer scope", fake.snapshotScopes.size >= 2 && fake.snapshotScopes.all { it == address.scope })
+            assertEquals("every pane refresh is paired with its watch read", fake.snapshotScopes.size, fake.watchReads.size)
+            assertEquals(address, fake.watchReads.last())
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun cacheWatchSwitchExposesItsLabelAndCheckedStateAndDisablesWhileSaving() {
+        val app = ApplicationProvider.getApplicationContext<CollieApplication>()
+        val address = PaneAddress(Scope(host = "peer-east", session = "work"), "w2:p7")
+        val pendingWrite = CompletableDeferred<ApiResult<CacheWatchResponse>>()
+        val fake = FakeApi(app, address).apply { pendingSetResult = pendingWrite }
+        legacyActivityFixture.installRepository(repository(fake))
+        val controller = Robolectric.buildActivity(
+            CacheWatchActivity::class.java,
+            CacheWatchActivity.intent(app, address),
+        ).create().start().resume()
+        try {
+            shadowOf(Looper.getMainLooper()).idle()
+            val activity = controller.get()
+            val watchSwitch = findWatchSwitch(activity.window.decorView)!!
+            val node = watchSwitch.createAccessibilityNodeInfo()
+            assertEquals(app.getString(com.lateapex.collie.R.string.cache_watch_label), node.text.toString())
+            assertTrue("Material switch exposes a checkable accessibility control", node.isCheckable)
+            assertFalse(node.isChecked)
+            assertTrue(watchSwitch.isClickable)
+            assertTrue("Switch retains a 48dp minimum touch height", watchSwitch.minHeight >=
+                (48 * activity.resources.displayMetrics.density).toInt())
+
+            watchSwitch.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(address to true), fake.watchWrites)
+            assertFalse("A pending write cannot be toggled repeatedly", watchSwitch.isEnabled)
+
+            pendingWrite.complete(ApiResult.Success(
+                CacheWatchResponse(on = true, global = false, watchable = true, warnSeconds = 75), 200,
+            ))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(watchSwitch.isChecked)
+            assertTrue(watchSwitch.isEnabled)
+            assertTrue(watchSwitch.createAccessibilityNodeInfo().isChecked)
         } finally {
             controller.pause().stop().destroy()
         }
@@ -435,6 +484,11 @@ class CacheWatchViewModelTest {
         if (root is MaterialSwitch && root.text.toString() == "Watch this pane") return root
         if (root is ViewGroup) for (index in 0 until root.childCount) findWatchSwitch(root.getChildAt(index))?.let { return it }
         return null
+    }
+
+    private fun descendants(root: View): Sequence<View> = sequence {
+        yield(root)
+        if (root is ViewGroup) repeat(root.childCount) { yieldAll(descendants(root.getChildAt(it))) }
     }
 
     private class FakeApi(app: CollieApplication, private val address: PaneAddress) : CollieApi by com.lateapex.collie.network.UnavailableFixtureApi {

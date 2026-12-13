@@ -48,6 +48,92 @@ class LaunchRecipeActivityTest {
 
     @org.junit.After fun releaseLegacyActivityDestinationFixture() { legacyActivityFixture.close() }
 
+    @Test fun tabsRunCheckAndRecipeOptionConfirmationRequireSeparateGesturesAndReuseLostAdd() {
+        val fixture = fixture(runEnabled = true, recipes = true)
+        try {
+            val activity = fixture.activity
+            fun button(id: Int) = allViews(activity.window.decorView).filterIsInstance<MaterialButton>()
+                .first { it.text == activity.getString(id) }
+            val editor = allViews(activity.window.decorView).filterIsInstance<EditText>()
+                .first { it.hint == activity.getString(R.string.recipes_run_input) }
+            button(R.string.recipes_tab).performClick()
+            assertFalse(editor.isShown)
+            button(R.string.run_tab).performClick()
+            assertTrue(editor.isShown)
+            editor.setText("echo test")
+            button(R.string.recipes_check).performClick()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500))
+            assertEquals("echo test", fixture.api.checked)
+            assertEquals(0, fixture.api.runDispatches)
+            button(R.string.recipes_tab).performClick()
+            button(R.string.recipes_add).performClick()
+            latestDialog().listView.performItemClick(null, 0, 0L)
+            val options = latestDialog()
+            options.listView.performItemClick(android.widget.CheckedTextView(activity), 0, 0L)
+            options.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+            val confirm = latestDialog()
+            assertEquals(0, fixture.api.addDispatches)
+            confirm.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+            awaitMain { fixture.api.addDispatches == 1 }
+            val original = requireNotNull(fixture.api.addBody)
+            val recipe = Json.parseToJsonElement(original).jsonObject.getValue("recipe").jsonObject
+            assertEquals("codex", recipe.getValue("harness").jsonPrimitive.content)
+            assertEquals(Json.parseToJsonElement("""["auto"]"""), recipe.getValue("options"))
+            assertFalse(button(R.string.recipes_retry_same_add).isEnabled)
+            button(R.string.recipes_reload).performClick()
+            awaitMain {
+                allViews(activity.window.decorView).filterIsInstance<MaterialButton>().any {
+                    it.text == activity.getString(R.string.recipes_retry_same_add) && it.isShown && it.isEnabled
+                }
+            }
+            assertEquals(1, fixture.api.addDispatches)
+            button(R.string.recipes_retry_same_add).performClick()
+            awaitMain { fixture.api.addDispatches == 2 }
+            assertEquals(original, fixture.api.addBody)
+        } finally { fixture.controller.pause().stop().destroy() }
+    }
+
+    @Test fun typedAgentRequiresACommandAndUsesTheSelectedHarness() {
+        val fixture = fixture(runEnabled = true, recipes = true)
+        try {
+            val activity = fixture.activity
+            fun tap(id: Int) = allViews(activity.window.decorView).filterIsInstance<MaterialButton>()
+                .first { it.text == activity.getString(id) }.performClick()
+            tap(R.string.recipes_tab)
+            tap(R.string.recipes_add_text)
+            latestDialog().listView.performItemClick(null, 0, 0L)
+            val form = latestDialog()
+            val views = allViews(form.window!!.decorView)
+            val command = views.filterIsInstance<EditText>().single { it.hint == activity.getString(R.string.recipes_command) }
+            form.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+            assertEquals(activity.getString(R.string.recipes_check_problem_empty), command.error.toString())
+            assertEquals(0, fixture.api.addDispatches)
+            command.setText("claude --help")
+            views.filterIsInstance<android.widget.Spinner>().single().setSelection(1)
+            form.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+            awaitMain { fixture.api.addDispatches == 1 }
+            val request = Json.parseToJsonElement(fixture.api.addBody!!).jsonObject
+            assertEquals("claude", request.getValue("harness").jsonPrimitive.content)
+            assertEquals("agent", request.getValue("kind").jsonPrimitive.content)
+            assertEquals("claude --help", request.getValue("text").jsonPrimitive.content)
+        } finally { fixture.controller.pause().stop().destroy() }
+    }
+
+    @Test fun disabledRecipeRowCanBeRemovedByItsOwnIdentity() {
+        val fixture = fixture(runEnabled = true, recipes = true)
+        try {
+            val activity = fixture.activity
+            fun buttons() = allViews(activity.window.decorView).filterIsInstance<MaterialButton>()
+            buttons().single { it.text == activity.getString(R.string.recipes_tab) }.performClick()
+            buttons().last { it.text == activity.getString(R.string.recipes_remove) }.performClick()
+            val confirm = latestDialog()
+            assertTrue(confirm.findViewById<TextView>(android.R.id.message)!!.text.contains("Disabled recipe"))
+            confirm.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+            awaitMain { fixture.api.removeLauncherDispatches == 1 }
+            assertEquals("disabled-id", fixture.api.removed)
+        } finally { fixture.controller.pause().stop().destroy() }
+    }
+
     @Test
     fun historySelectionOnlyFillsExactCommandAndNeverDispatchesAutomatically() {
         val fixture = fixture(runEnabled = true)
@@ -306,11 +392,11 @@ class LaunchRecipeActivityTest {
         val store: TestStore,
     ) { val activity: LaunchRecipeActivity get() = controller.get() }
 
-    private fun fixture(runEnabled: Boolean, noPrompts: Boolean = false): Fixture {
+    private fun fixture(runEnabled: Boolean, noPrompts: Boolean = false, recipes: Boolean = false): Fixture {
         val app = ApplicationProvider.getApplicationContext<CollieApplication>()
         app.getSharedPreferences("collie_launch_intents", Context.MODE_PRIVATE).edit().clear().commit()
         val connection = Connection(CollieOrigin("https://collie.example/"), "phone", "test-token")
-        val api = TestApi(runEnabled, noPrompts)
+        val api = TestApi(runEnabled, noPrompts, recipes)
         val store = TestStore(connection)
         val repository = CollieRepository(
             api, store, OriginValidator(), launchIntentStore = LaunchIntentStore(app, TestCipher(), Json), intentJson = Json,
@@ -359,7 +445,9 @@ class LaunchRecipeActivityTest {
         override fun decrypt(envelope: CipherEnvelope) = envelope.ciphertext.map { (it.toInt() xor 0x35).toByte() }.toByteArray()
     }
 
-    private class TestApi(private val runEnabled: Boolean, private val noPrompts: Boolean) : CollieApi {
+    private class TestApi(private val runEnabled: Boolean, private val noPrompts: Boolean, private val recipes: Boolean) : CollieApi {
+        var removed: String? = null
+        var checked: String? = null
         var runDispatches = 0
         var runBody: String? = null
         var firstRunBody: String? = null
@@ -386,11 +474,16 @@ class LaunchRecipeActivityTest {
         override suspend fun launchers(connection: Connection, scope: Scope): ApiResult<LaunchersResponse> = ApiResult.Success(
             LaunchersResponse(
                 launchers = listOf(Launcher("agent --safe", "Phone-added", source = "added", id = "row-id", addedBy = "phone", addedAs = "command")), home = "/home/operator",
-                adding = LaunchersAdding(true, true, runEnabled, "launchers.toml", 0, 20, emptyList()),
+                adding = LaunchersAdding(true, true, runEnabled, "launchers.toml", 0, 20,
+                    if (recipes) listOf(RecipeWire("codex", "Codex", "codex", listOf(
+                        RecipeOptionWire("auto", "Auto", "--auto", noPrompts = true))),
+                        RecipeWire("claude", "Claude", "claude", emptyList())) else emptyList(),
+                    off = if (recipes) listOf(AddedOffWire("disabled-id", "Disabled recipe", "disabled", "command", reason = "disabled")) else emptyList()),
                 recentRuns = listOf(RecentRun("printf '%s' \"${'$'}HOME/a b\"", "/work tree", 1_700_000_000_000, false, true)),
             ), 200,
         )
         override suspend fun checkRun(connection: Connection, scope: Scope, run: String): ApiResult<LaunchCheckResponse> {
+            checked = run
             return ApiResult.Success(LaunchCheckResponse(ok = true, noPrompts = noPrompts), 200)
         }
         override suspend fun startRunFrozen(connection: Connection, scope: Scope, canonicalBody: String): ApiResult<CreateResponse> {
@@ -409,6 +502,7 @@ class LaunchRecipeActivityTest {
             return ApiResult.Success(AddedLauncherResponse(ok = true), 200)
         }
         override suspend fun removeAddedLauncher(connection: Connection, scope: Scope, id: String): ApiResult<AddedLauncherMutationResponse> {
+            removed = id
             removeLauncherDispatches++
             return ApiResult.Success(AddedLauncherMutationResponse(ok = true, removed = 1), 200)
         }

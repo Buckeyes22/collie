@@ -95,7 +95,7 @@ class CacheWatchActivity : AppCompatActivity() {
         header.addView(actionText(getString(R.string.cache_back)) { finish() },
             LinearLayout.LayoutParams(dp(72), dp(48)))
         header.addView(TextView(this).apply {
-            text = destination.ownerDisplayName?.let { "${getString(R.string.cache_title)} · $it" } ?: getString(R.string.cache_title)
+            serverHeading(getString(R.string.cache_title), destination.ownerDisplayName)
             textSize = 18f
             setTextColor(getColor(R.color.collie_foreground))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -103,6 +103,7 @@ class CacheWatchActivity : AppCompatActivity() {
         header.addView(actionText(getString(R.string.cache_refresh)) { viewModel.refresh() },
             LinearLayout.LayoutParams(dp(88), dp(48)))
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        header.stackCrowdedHeader()
         root.addView(header)
         val scroll = ScrollView(this).apply { addView(content) }
         root.addView(scroll, LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -392,6 +393,7 @@ class CacheWatchActivity : AppCompatActivity() {
     private fun actionText(label: String, action: () -> Unit) = TextView(this).apply {
         text = label
         gravity = Gravity.CENTER
+        minimumWidth = dp(64)
         minHeight = dp(48)
         isFocusable = true
         isClickable = true

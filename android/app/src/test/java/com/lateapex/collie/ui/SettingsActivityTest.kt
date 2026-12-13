@@ -1,5 +1,6 @@
 package com.lateapex.collie.ui
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -15,6 +16,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.lateapex.collie.BuildConfig
 import com.lateapex.collie.R
 import com.lateapex.collie.LegacyCompatibilityTestApplication
+import com.lateapex.collie.diagnostics.DiagnosticsExport
 import com.lateapex.collie.domain.Scope
 import com.lateapex.collie.network.*
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +65,135 @@ class SettingsActivityTest {
         AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
     }
 
+    private fun matchingButton(root: View, label: String): android.widget.Button {
+        val matches = mutableListOf<android.widget.Button>()
+        fun walk(view: View) {
+            if (view is android.widget.Button && view.text.toString() == label) matches += view
+            if (view is ViewGroup) for (i in 0 until view.childCount) walk(view.getChildAt(i))
+        }
+        walk(root)
+        return matches.single()
+    }
+
+    @Test fun savedSettingsActionsRetainTheServerOnlyForServerDestinations() {
+        val fixture = openSavedSettings()
+        val activity = fixture.activity
+        fun route(button: View, target: Class<*>, kind: NavigationTargetKind? = null) {
+            assertTrue(button.isEnabled)
+            assertTrue(button.performClick())
+            val launch = requireNotNull(shadowOf(activity).nextStartedActivity)
+            assertEquals(target.name, launch.component?.className)
+            if (kind == null) assertFalse(launch.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION))
+            else {
+                val envelope = (ServerNavigationEnvelope.fromIntent(launch) as NavigationDecodeResult.Valid).envelope
+                assertEquals(fixture.owner.serverId, envelope.serverId)
+                assertEquals(kind, envelope.target.kind)
+            }
+        }
+        fun button(label: Int) = matchingButton(activity.window.decorView, activity.getString(label))
+        route(activity.findViewById(R.id.settings_import_link), LinkImportActivity::class.java)
+        route(button(R.string.settings_manage_launchers), LaunchRecipeActivity::class.java, NavigationTargetKind.NEW_LAUNCH)
+        route(button(R.string.android_updates_title), AndroidAppUpdatesActivity::class.java)
+        route(button(R.string.native_notifications_title), NativeNotificationsActivity::class.java, NavigationTargetKind.NOTIFICATION_ENROLLMENT)
+        route(activity.findViewById(R.id.settings_agent_catalog_button), AgentCatalogActivity::class.java, NavigationTargetKind.CATALOG)
+        route(activity.findViewById(R.id.settings_licenses_button), LicensesActivity::class.java)
+    }
+
+    @Test fun snoozeDurationsAndResumeUseTheSameServerAndRefreshTheControls() {
+        val calls = java.util.concurrent.CopyOnWriteArrayList<Long?>()
+        val base = settingsApi(listOf(device("S25U-native", current = true)))
+        val api = object : CollieApi by base {
+            override suspend fun snapshot(connection: Connection, scope: Scope): ApiResult<SnapshotResponse> {
+                val snapshot = (base.snapshot(connection, scope) as ApiResult.Success).value
+                return ApiResult.Success(snapshot.copy(notifications = NotificationState(calls.lastOrNull())), 200)
+            }
+            override suspend fun setNotificationSnooze(connection: Connection, snoozedUntil: Long?): ApiResult<NotificationState> {
+                calls.add(snoozedUntil)
+                return ApiResult.Success(NotificationState(snoozedUntil), 200)
+            }
+        }
+        val activity = openSavedSettings(api = api).activity
+        fun waitFor(id: Int): View {
+            val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            do {
+                shadowOf(activity.mainLooper).idle()
+                val button = activity.findViewById<View>(id)
+                if (button != null && button.isEnabled) return button
+                Thread.sleep(5)
+            } while (System.nanoTime() < end)
+            error("Snooze control did not refresh for $id")
+        }
+        for ((id, minutes) in listOf(R.id.settings_snooze_30 to 30L, R.id.settings_snooze_60 to 60L,
+            R.id.settings_snooze_240 to 240L)) {
+            val button = waitFor(id)
+            val start = System.currentTimeMillis()
+            assertTrue(button.performClick())
+            val resume = waitFor(R.id.settings_snooze_resume)
+            val scheduled = requireNotNull(calls.last()) - minutes * 60_000
+            assertTrue(scheduled in start..System.currentTimeMillis())
+            assertTrue(resume.performClick())
+            waitFor(id)
+            assertNull(calls.last())
+        }
+        assertEquals(6, calls.size)
+    }
+
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun phoneMaintenanceActionsStayLocalAndLegacyDiscardRequiresConfirmation() {
+        val controller = Robolectric.buildActivity(SettingsActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        try {
+            fun tap(label: Int) {
+                assertTrue(matchingButton(activity.window.decorView, activity.getString(label)).performClick())
+            }
+            tap(R.string.android_updates_title)
+            val launch = requireNotNull(shadowOf(activity).nextStartedActivity)
+            assertEquals(AndroidAppUpdatesActivity::class.java.name, launch.component?.className)
+            assertFalse(launch.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION))
+            tap(R.string.offline_migrate_drafts)
+            assertTrue(allText(activity.window.decorView).contains(activity.getString(R.string.offline_migration_owner_required)))
+            tap(R.string.offline_clear_reads)
+            tap(R.string.offline_clear_drafts)
+            tap(R.string.offline_discard_legacy)
+            val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+            assertTrue(sheet.isShowing)
+            assertTrue(matchingButton(sheet.window!!.decorView, activity.getString(R.string.offline_discard_legacy)).performClick())
+            assertFalse(sheet.isShowing)
+            assertNull(shadowOf(activity).nextStartedActivity)
+            assertFalse(NativePreferences(activity).offlineContentStore.draftsEnabled)
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun dashboardActionsCarryTheChosenServerToNewAndOrganize() {
+        val fixture = openSavedSettings()
+        val intent = fixture.owner.envelope(NavigationTarget(NavigationTargetKind.SERVER_HOME))
+            .putOn(Intent(context, DashboardActivity::class.java))
+        val controller = Robolectric.buildActivity(DashboardActivity::class.java, intent).create()
+        val activity = controller.get()
+        try {
+            for ((id, kind) in listOf(R.id.new_workflow_button to NavigationTargetKind.NEW_LAUNCH,
+                R.id.dashboard_organize_button to NavigationTargetKind.ORGANIZE,
+                R.id.setup_settings_button to NavigationTargetKind.SERVER_SETTINGS)) {
+                assertTrue(activity.findViewById<View>(id).performClick())
+                val launch = requireNotNull(shadowOf(activity).nextStartedActivity)
+                val route = (ServerNavigationEnvelope.fromIntent(launch) as NavigationDecodeResult.Valid).envelope
+                assertEquals(fixture.owner.serverId, route.serverId)
+                assertEquals(kind, route.target.kind)
+            }
+            assertTrue(activity.findViewById<View>(R.id.dashboard_changes_button).performClick())
+            assertNull("No workspace snapshot can authorize navigation", shadowOf(activity).nextStartedActivity)
+        } finally { controller.destroy() }
+    }
+
+    @Test fun licensesBackClosesOnlyTheLicenseScreen() {
+        val controller = Robolectric.buildActivity(LicensesActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        assertTrue(activity.findViewById<View>(R.id.licenses_back_button).performClick())
+        assertTrue(activity.isFinishing)
+        assertNull(shadowOf(activity).nextStartedActivity)
+        controller.pause().stop().destroy()
+    }
+
     @Test
     fun settingsIsSecureScrollableAndShowsHonestDisconnectedState() {
         val activity = Robolectric.buildActivity(SettingsActivity::class.java).create().start().resume().get()
@@ -100,6 +231,15 @@ class SettingsActivityTest {
             R.id.theme_toggle,
         )
         assertEquals(R.id.theme_dark_button, themes.checkedButtonId)
+        for ((id, mode) in listOf(
+            R.id.theme_light_button to NativePreferences.ThemeMode.LIGHT,
+            R.id.theme_dark_button to NativePreferences.ThemeMode.DARK,
+            R.id.theme_system_button to NativePreferences.ThemeMode.SYSTEM,
+        )) {
+            activity.findViewById<View>(id).performClick()
+            assertEquals(id, themes.checkedButtonId)
+            assertEquals(mode, NativePreferences(context).themeMode)
+        }
 
         val haptics = activity.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(
             R.id.haptics_switch,
@@ -109,6 +249,36 @@ class SettingsActivityTest {
         assertFalse(NativePreferences(context).hapticsEnabled)
         assertSame("Changing a phone preference leaves the exact saved credential untouched",
             fixture.owner.connection, fixture.owner.checkCurrent().activeConnection)
+    }
+
+    @Test
+    fun narrowLargeTextShowsFullThemeChoiceLabelsInReachableRows() {
+        val activity = openSavedSettings().activity
+        val toggle = activity.findViewById<com.google.android.material.button.MaterialButtonToggleGroup>(R.id.theme_toggle)
+
+        activity.configureResponsiveAppearanceChoices(widthDp = 320, fontScale = 2f)
+
+        assertEquals(ViewGroup.LayoutParams.WRAP_CONTENT, toggle.layoutParams.height)
+        toggle.measure(
+            View.MeasureSpec.makeMeasureSpec((272 * activity.resources.displayMetrics.density).toInt(), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        assertEquals("Large text uses a vertical choice group so labels are not ellipsized",
+            LinearLayout.VERTICAL, toggle.orientation)
+        val floor = activity.resources.getDimensionPixelSize(R.dimen.collie_touch_target)
+        listOf(
+            R.id.theme_system_button to R.string.settings_theme_system,
+            R.id.theme_light_button to R.string.settings_theme_light,
+            R.id.theme_dark_button to R.string.settings_theme_dark,
+        ).forEach { (viewId, stringId) ->
+            val button = activity.findViewById<com.google.android.material.button.MaterialButton>(viewId)
+            assertEquals(activity.getString(stringId), button.text.toString())
+            assertTrue("Every choice has a measured touch target", button.measuredHeight >= floor)
+            assertTrue("Each full-label theme choice keeps a touch target", button.minimumHeight >= floor)
+            assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, button.layoutParams.width)
+            assertFalse(button.isSingleLine)
+        }
+        assertEquals("The selected theme remains visible after reflow", R.id.theme_system_button, toggle.checkedButtonId)
     }
 
     @Test
@@ -132,7 +302,28 @@ class SettingsActivityTest {
         assertNotNull(button)
         button.performClick()
 
-        assertTrue(ShadowDialog.getLatestDialog() is CollieBottomSheetDialog)
+        val sheet = ShadowDialog.getLatestDialog() as CollieBottomSheetDialog
+        assertTrue(sheet.isShowing)
+        assertNull(shadowOf(activity).nextStartedActivity)
+        assertTrue(matchingButton(sheet.window!!.decorView, activity.getString(R.string.settings_diagnostics_send_title)).performClick())
+        assertFalse(sheet.isShowing)
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        while (shadowOf(activity).peekNextStartedActivity() == null && System.nanoTime() < deadline) {
+            shadowOf(activity.mainLooper).idle()
+            Thread.sleep(5)
+        }
+        val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+        val chooser = requireNotNull(shadowOf(activity).nextStartedActivity)
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        val share = requireNotNull(chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java))
+        assertEquals(Intent.ACTION_SEND, share.action)
+        assertEquals("application/zip", share.type)
+        assertEquals("content", share.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)?.scheme)
+        assertTrue(share.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+        val export = DiagnosticsExport.exportDir(activity.cacheDir)
+        assertTrue(export.listFiles().orEmpty().any { it.isFile && it.length() > 0L })
+        assertTrue(activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_CANCELED, null))
+        assertFalse("Returning from the chooser must remove the diagnostic archive", export.exists())
     }
 
     @Test
@@ -305,6 +496,11 @@ class SettingsActivityTest {
             Intent(context, DashboardActivity::class.java).putExtra(DashboardActivity.EXTRA_LOCAL_HOME, true))
             .create().start().resume().visible()
         val activity = controller.get()
+        assertTrue(matchingButton(activity.window.decorView, activity.getString(R.string.startup_storage_recovery_updates)).performClick())
+        val updates = requireNotNull(shadowOf(activity).nextStartedActivity)
+        assertEquals(AndroidAppUpdatesActivity::class.java.name, updates.component?.className)
+        assertFalse(updates.hasExtra(ServerNavigationEnvelope.EXTRA_SERVER_NAVIGATION))
+        assertTrue(matchingButton(activity.window.decorView, activity.getString(R.string.ms029_servers_title)).performClick())
         val settingsLabel = activity.getString(R.string.startup_storage_recovery_settings)
         fun findText(view: View): List<View> = when (view) {
             is TextView -> if (view.text.toString() == settingsLabel) listOf(view) else emptyList()
@@ -566,6 +762,57 @@ class SettingsActivityTest {
         assertEquals(View.VISIBLE, card.visibility)
         val host = activity.findViewById<LinearLayout>(R.id.settings_pairing_host)
         assertEquals(R.id.settings_parity_pairing_card, host.getChildAt(0).id)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun choosingShippedTypefaceCancelsPendingOperatorDownloadAndKeepsTheNewChoice() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val face = OperatorFontRow("Fixture Face", "fixture-face.woff2", "400")
+        val held = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val requests = mutableListOf<OperatorFontRow>()
+        var cancelled = false
+        val api = object : CollieApi by settingsApi(emptyList(), listOf(face)) {
+            override suspend fun operatorFont(connection: Connection, row: OperatorFontRow): ApiResult<ByteArray> {
+                requests.add(row)
+                try {
+                    held.await()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    cancelled = true
+                    throw e
+                }
+                return ApiResult.Failure(ApiFailure.Timeout)
+            }
+        }
+        val fixture = openSavedSettings(api = api, awaitDevices = false)
+        try {
+            runCurrent()
+            val activity = fixture.activity
+            val button = activity.findViewById<TextView>(R.id.settings_ui_typeface_value)
+            fun choose(label: String) {
+                assertTrue(button.performClick())
+                val sheet = requireNotNull(ShadowDialog.getLatestDialog())
+                assertTrue(matchingButton(sheet.window!!.decorView, label).performClick())
+                assertFalse(sheet.isShowing)
+            }
+            choose(face.family)
+            runCurrent()
+            assertEquals(listOf(face), requests)
+            assertFalse(cancelled)
+            val shipped = activity.getString(R.string.settings_ui_typeface_grotesk)
+            choose(shipped)
+            runCurrent()
+            assertTrue("Selecting the shipped face must cancel the previous fetch", cancelled)
+            held.complete(Unit)
+            runCurrent()
+            assertEquals(shipped, button.text.toString())
+            assertNull(NativePreferences(context).operatorTypefaceSelection)
+            assertEquals(NativePreferences.UiTypeface.GROTESK, NativePreferences(context).uiTypeface)
+        } finally {
+            held.complete(Unit)
+            fixture.close()
+            Dispatchers.resetMain()
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
